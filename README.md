@@ -12,12 +12,12 @@ inspection; always keep backups of your `.kap` files.
 
 ## Status
 
-MVP under construction. The goal is a practical open replacement for the
-day-to-day operations on an existing `.kap` project:
+MVP works and is tested against a real 48 MB `.kap` project (132 tests pass).
+It covers the day-to-day operations on an existing `.kap` project:
 
 - open a `.kap` project read-only or read/write;
 - browse the cluster tree and the results tree;
-- search phrases, groups and URLs;
+- search phrases and groups;
 - create/rename/move/delete groups and phrases;
 - import keyword lists from CSV/XLSX;
 - export groups and phrases to CSV/XLSX;
@@ -25,7 +25,9 @@ day-to-day operations on an existing `.kap` project:
 - validate the database and vacuum it;
 - run everything from a CLI or a local web UI.
 
-SERP-based clustering and Wordstat loading are on the roadmap.
+Not implemented yet: SERP-overlap clustering and Wordstat loading. The format
+layer, editing and language tools are complete; clustering is the next
+milestone (see [docs/roadmap.md](docs/roadmap.md)).
 
 ## Install
 

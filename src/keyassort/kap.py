@@ -1,0 +1,1651 @@
+"""High level read/write API for KeyAssort ``.kap`` projects.
+
+``KapProject`` is the single entry point used by the CLI and the web UI.  It
+implements the contract from ``docs/architecture.md``:
+
+* reading the results tree (``ResTable``) and the cluster tree (``Clusters``);
+* reading phrases together with their ``ParValueImp`` metadata;
+* creating, renaming, moving and deleting groups and phrases;
+* CSV/XLSX import and export;
+* language detection, language grouping and mixed-language splitting;
+* integrity validation and vacuuming.
+
+Safety model:
+
+* every write runs inside a transaction and is rolled back on error;
+* destructive operations (delete, split, language grouping, vacuum) first
+  create a ``<kap>.bak-<timestamp>`` copy of the project;
+* a project opened with ``readonly=True`` refuses all writes.
+
+Invariants preserved on write (see ``docs/architecture.md``):
+
+* group ``SortOrder`` is 1-based and contiguous within a parent;
+* phrase ``SortOrder`` is 0-based and contiguous within a group;
+* ``PhraseID`` always points at a real ``Phrases`` row;
+* ``ResTable.idTab`` is ``2``, ``BackColor`` is ``-1``, ``Disabled`` is ``0``
+  and ``idUrlSite`` is ``-1``.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Sequence
+
+from . import crypto, db, exporter, importer, languages
+from .db import (
+    CLUSTER_TAB,
+    CLUSTER_TAB_ID,
+    RESULT_TAB,
+    RESULT_TAB_ID,
+    KapDatabaseError,
+    KapError,
+    transaction,
+)
+from .models import Cluster, Group, Phrase, ProjectInfo
+from .validate import validate_database
+
+__all__ = ["KapProject", "KapError", "KapDatabaseError"]
+
+_RESULT_GROUP_SQL = (
+    "SELECT id, parentID, NameGroup, Phrase, PhraseID, SortOrder, BackColor, Disabled, "
+    "Comment, idTab FROM ResTable WHERE isGroup = 1 ORDER BY parentID, SortOrder, id"
+)
+_CLUSTER_GROUP_SQL = (
+    "SELECT Id AS id, ParentID AS parentID, Name AS NameGroup, SortOrder, Visible, "
+    "StrongClustering, BackColor, Disabled, idTab FROM Clusters ORDER BY ParentID, SortOrder, Id"
+)
+_PARAM_PREFIX = "P_"
+
+
+@dataclass(slots=True)
+class _GroupNode:
+    """Mutable tree node used while assembling :meth:`KapProject.tree`."""
+
+    group: Group
+    children: list["_GroupNode"]
+
+
+class KapProject:
+    """Read/write access to a KeyAssort ``.kap`` project.
+
+    Args:
+        path: Path to the ``.kap`` file.
+        readonly: Open the database with ``mode=ro`` and reject writes.
+
+    Raises:
+        KapDatabaseError: If the file is missing or is not a ``.kap`` project.
+
+    Example:
+        >>> with KapProject("project.kap") as project:  # doctest: +SKIP
+        ...     for group in project.tree():
+        ...         print(group.name, group.phrase_count)
+    """
+
+    def __init__(self, path: str | os.PathLike[str], readonly: bool = False) -> None:
+        self.path = Path(path).expanduser().resolve()
+        self.readonly = bool(readonly)
+        self._lock = threading.RLock()
+        self._closed = False
+        self._conn = db.open_connection(self.path, readonly=self.readonly)
+        try:
+            missing = db.missing_tables(self._conn)
+            if missing:
+                raise KapDatabaseError(
+                    f"{self.path.name} is not a KeyAssort project; missing tables: "
+                    + ", ".join(missing)
+                )
+            self._param_columns = [
+                name
+                for name in db.table_columns(self._conn, "ParValueImp")
+                if name.startswith(_PARAM_PREFIX)
+            ]
+            self._tables: set[str] | None = None
+        except Exception:
+            self._conn.close()
+            self._closed = True
+            raise
+
+    # ------------------------------------------------------------------
+    # lifecycle
+    # ------------------------------------------------------------------
+    def close(self) -> None:
+        """Close the database connection.  Safe to call more than once."""
+        with self._lock:
+            if self._closed:
+                return
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            self._conn.close()
+            self._closed = True
+
+    def __enter__(self) -> "KapProject":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging helper
+        mode = "read-only" if self.readonly else "read-write"
+        return f"KapProject({str(self.path)!r}, {mode})"
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """Return the underlying connection (read-only use is recommended)."""
+        return self._connection()
+
+    def _connection(self) -> sqlite3.Connection:
+        if self._closed:
+            raise KapError("project is closed")
+        return self._conn
+
+    def _require_write(self) -> sqlite3.Connection:
+        conn = self._connection()
+        if self.readonly:
+            raise KapError(f"{self.path.name} is opened read-only")
+        return conn
+
+    def make_backup(self, tag: str = "") -> Path:
+        """Create a ``.bak`` copy of the project and return its path.
+
+        Args:
+            tag: Optional label inserted into the backup file name.
+        """
+        self._connection()
+        return db.make_backup(self.path, tag)
+
+    # ------------------------------------------------------------------
+    # read: project level
+    # ------------------------------------------------------------------
+    def info(self) -> ProjectInfo:
+        """Return a summary of the project (counts, tabs, version, languages)."""
+        conn = self._connection()
+        stat = self.path.stat()
+        properties: dict[str, str] = {}
+        try:
+            for row in conn.execute(
+                "SELECT PropertyName, PropertyValue FROM Properties WHERE PropertyName IN "
+                "('VersionProjectDB', 'CntTOP', 'WDevice', 'ydxRegion')"
+            ):
+                properties[str(row[0])] = str(row[1])
+        except sqlite3.Error:
+            properties = {}
+        tabs: list[dict[str, Any]] = []
+        if db.table_exists(conn, "Tabs"):
+            for row in conn.execute("SELECT id, Name, TypeTab, Position, Disabled FROM Tabs ORDER BY id"):
+                tabs.append(
+                    {
+                        "id": int(row["id"]),
+                        "name": str(row["Name"]),
+                        "type": int(row["TypeTab"]),
+                        "position": int(row["Position"]),
+                        "disabled": bool(row["Disabled"]),
+                    }
+                )
+        counts = {
+            "groups": self._count("SELECT count(*) FROM ResTable WHERE isGroup = 1"),
+            "phrases": self._count("SELECT count(*) FROM ResTable WHERE isGroup = 0"),
+            "clusters": self._count("SELECT count(*) FROM Clusters"),
+            "phrases_table": self._count("SELECT count(*) FROM Phrases"),
+            "urls": self._count("SELECT count(*) FROM UrlsAll") if db.table_exists(conn, "UrlsAll") else 0,
+        }
+        return ProjectInfo(
+            path=str(self.path),
+            name=self.path.name,
+            size_bytes=int(stat.st_size),
+            modified=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+            readonly=self.readonly,
+            version=properties.get("VersionProjectDB", ""),
+            tabs=tabs,
+            counts=counts,
+            languages=self._language_totals(),
+            properties=properties,
+        )
+
+    def stats(self) -> dict[str, Any]:
+        """Return aggregate statistics used by the CLI and the web dashboard."""
+        conn = self._connection()
+        groups = self.groups(tab=RESULT_TAB)
+        clusters = self.groups(tab=CLUSTER_TAB)
+        empty_groups = self._count(
+            "SELECT count(*) FROM ResTable g WHERE g.isGroup = 1 AND NOT EXISTS ("
+            "SELECT 1 FROM ResTable c WHERE c.parentID = g.id)"
+        )
+        return {
+            "path": str(self.path),
+            "name": self.path.name,
+            "readonly": self.readonly,
+            "size_bytes": int(self.path.stat().st_size),
+            "groups": len(groups),
+            "top_level_groups": sum(1 for group in groups if group.parent_id == 0),
+            "empty_groups": empty_groups,
+            "max_depth": max((group.depth for group in groups), default=0),
+            "phrases": self._count("SELECT count(*) FROM ResTable WHERE isGroup = 0"),
+            "clusters": len(clusters),
+            "cluster_phrases": self._count("SELECT count(*) FROM Phrases WHERE Cluster <> 0"),
+            "clustered_phrases": self._count("SELECT count(*) FROM Phrases WHERE Cluster > 0"),
+            "unclustered_phrases": self._count("SELECT count(*) FROM Phrases WHERE Cluster = -1"),
+            "phrases_table": self._count("SELECT count(*) FROM Phrases"),
+            "urls": self._count("SELECT count(*) FROM UrlsAll") if db.table_exists(conn, "UrlsAll") else 0,
+            "languages": self._language_totals(),
+            "tabs": [
+                {"name": RESULT_TAB, "table": "ResTable", "groups": len(groups)},
+                {"name": CLUSTER_TAB, "table": "Clusters", "groups": len(clusters)},
+            ],
+        }
+
+    def _count(self, sql: str, params: Sequence[Any] = ()) -> int:
+        row = self._connection().execute(sql, tuple(params)).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def _language_totals(self) -> dict[str, int]:
+        totals: dict[str, int] = {}
+        try:
+            rows = self._connection().execute(
+                "SELECT v.P_S3 AS language, count(*) AS n FROM ResTable r "
+                "JOIN Phrases p ON p.Id = r.PhraseID "
+                "LEFT JOIN ParValueImp v ON v.ID = p.Id "
+                "WHERE r.isGroup = 0 GROUP BY v.P_S3 ORDER BY n DESC"
+            ).fetchall()
+        except sqlite3.Error:
+            return totals
+        for row in rows:
+            code = str(row["language"] or "")
+            if code:
+                totals[code] = int(row["n"])
+        return totals
+
+    # ------------------------------------------------------------------
+    # read: groups
+    # ------------------------------------------------------------------
+    def _load_group_rows(self, tab: str) -> list[sqlite3.Row]:
+        conn = self._connection()
+        sql = _RESULT_GROUP_SQL if tab == RESULT_TAB else _CLUSTER_GROUP_SQL
+        return conn.execute(sql).fetchall()
+
+    def _direct_phrase_counts(self, tab: str) -> dict[int, int]:
+        conn = self._connection()
+        if tab == RESULT_TAB:
+            rows = conn.execute(
+                "SELECT parentID AS gid, count(*) AS n FROM ResTable WHERE isGroup = 0 "
+                "GROUP BY parentID"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT Cluster AS gid, count(*) AS n FROM Phrases WHERE Cluster <> 0 "
+                "GROUP BY Cluster"
+            ).fetchall()
+        return {int(row["gid"]): int(row["n"]) for row in rows}
+
+    def _group_language_counts(self) -> dict[int, dict[str, int]]:
+        """Return ``{group_id: {language: phrase_count}}`` for result groups."""
+        conn = self._connection()
+        rows = conn.execute(
+            "SELECT r.parentID AS gid, v.P_S3 AS language, count(*) AS n FROM ResTable r "
+            "JOIN Phrases p ON p.Id = r.PhraseID "
+            "LEFT JOIN ParValueImp v ON v.ID = p.Id "
+            "WHERE r.isGroup = 0 AND r.parentID > 0 GROUP BY r.parentID, v.P_S3"
+        ).fetchall()
+        counts: dict[int, dict[str, int]] = defaultdict(dict)
+        for row in rows:
+            code = str(row["language"] or "")
+            if code:
+                counts[int(row["gid"])][code] = int(row["n"])
+        return counts
+
+    def _language_category_ids(self) -> dict[str, int]:
+        """Return ``{language_code: group_id}`` for top-level language groups."""
+        categories: dict[str, int] = {}
+        for row in self._load_group_rows(RESULT_TAB):
+            if int(row["parentID"]) != 0:
+                continue
+            name = crypto.decrypt_cached(str(row["NameGroup"])) or crypto.decrypt_cached(
+                str(row["Phrase"])
+            )
+            code = languages.is_language_category(name)
+            if code and code not in categories:
+                categories[code] = int(row["id"])
+        return categories
+
+    def _group_languages(self) -> dict[int, str]:
+        """Return the effective language code for every result group."""
+        rows = self._load_group_rows(RESULT_TAB)
+        counts = self._group_language_counts()
+        categories = self._language_category_ids()
+        parents = {int(row["id"]): int(row["parentID"]) for row in rows}
+        result: dict[int, str] = {}
+        for row in rows:
+            gid = int(row["id"])
+            name = self._row_name(row)
+            parent = parents.get(gid, 0)
+            parent_code = None
+            seen = 0
+            while parent and seen < 64:
+                if parent in categories.values():
+                    parent_code = next(code for code, cid in categories.items() if cid == parent)
+                    break
+                parent = parents.get(parent, 0)
+                seen += 1
+            result[gid] = parent_code or languages.detect_language(name, counts.get(gid, {}))
+        return result
+
+    @staticmethod
+    def _row_name(row: sqlite3.Row) -> str:
+        keys = row.keys()
+        name = crypto.decrypt_cached(str(row["NameGroup"] or ""))
+        if not name and "Phrase" in keys:
+            name = crypto.decrypt_cached(str(row["Phrase"] or ""))
+        return name
+
+    def _group_models(
+        self,
+        tab: str,
+        rows: Sequence[sqlite3.Row] | None = None,
+    ) -> tuple[dict[int, Group], dict[int, list[int]]]:
+        """Build flat group models plus a parent to children index."""
+        tab = db.normalize_tab(tab)
+        rows = list(rows if rows is not None else self._load_group_rows(tab))
+        counts = self._direct_phrase_counts(tab)
+        languages_map = self._group_languages() if tab == RESULT_TAB else {}
+        parents = {int(row["id"]): int(row["parentID"]) for row in rows}
+        children: dict[int, list[int]] = defaultdict(list)
+        for gid, parent in parents.items():
+            children[parent].append(gid)
+
+        models: dict[int, Group] = {}
+        for row in rows:
+            gid = int(row["id"])
+            model = Group(
+                id=gid,
+                name=self._row_name(row),
+                parent_id=int(row["parentID"]),
+                sort_order=int(row["SortOrder"]),
+                tab=tab,
+                phrase_count=counts.get(gid, 0),
+                child_count=len(children.get(gid, ())),
+                language=languages_map.get(gid),
+                back_color=int(row["BackColor"]),
+                disabled=bool(row["Disabled"]),
+                comment=str(row["Comment"]) if "Comment" in row.keys() else "",
+            )
+            models[gid] = model
+
+        # depth and path
+        for gid, model in models.items():
+            chain: list[Group] = []
+            current = gid
+            guard = 0
+            while current in models and guard < 256:
+                node = models[current]
+                chain.append(node)
+                current = node.parent_id
+                guard += 1
+            chain.reverse()
+            model.depth = max(0, len(chain) - 1)
+            model.path = " / ".join(node.name for node in chain)
+
+        # subtree phrase totals
+        totals = {gid: 0 for gid in models}
+        for gid, model in models.items():
+            current = gid
+            guard = 0
+            while current in models and guard < 256:
+                totals[current] = totals.get(current, 0) + model.phrase_count
+                current = models[current].parent_id
+                guard += 1
+        for gid, model in models.items():
+            model.total_phrase_count = totals.get(gid, model.phrase_count)
+
+        return models, children
+
+    def tree(self, tab: str = RESULT_TAB) -> list[Group]:
+        """Return the full group tree for ``tab``.
+
+        Args:
+            tab: ``"results"`` (``ResTable``) or ``"clusters"`` (``Clusters``).
+
+        Returns:
+            Top-level groups with populated ``children`` lists, ordered by
+            ``SortOrder``.  Groups whose parent is missing (dangling rows) are
+            appended at the end of the top level so nothing disappears.
+        """
+        with self._lock:
+            tab = db.normalize_tab(tab)
+            models, children = self._group_models(tab)
+            roots: list[Group] = []
+            visited: set[int] = set()
+
+            def attach(group_id: int) -> Group | None:
+                if group_id in visited:
+                    return None
+                visited.add(group_id)
+                model = models[group_id]
+                for child_id in sorted(
+                    children.get(group_id, ()),
+                    key=lambda cid: (models[cid].sort_order, models[cid].id),
+                ):
+                    child = attach(child_id)
+                    if child is not None:
+                        model.children.append(child)
+                return model
+
+            for group_id in sorted(
+                children.get(0, ()), key=lambda gid: (models[gid].sort_order, models[gid].id)
+            ):
+                node = attach(group_id)
+                if node is not None:
+                    roots.append(node)
+            orphans = [gid for gid in models if gid not in visited]
+            for group_id in sorted(orphans, key=lambda gid: (models[gid].parent_id, models[gid].id)):
+                node = attach(group_id)
+                if node is not None:
+                    roots.append(node)
+            return roots
+
+    def groups(
+        self,
+        parent_id: int | None = None,
+        tab: str = RESULT_TAB,
+        *,
+        language: str | None = None,
+    ) -> list[Group]:
+        """Return groups as a flat list.
+
+        Args:
+            parent_id: Only return direct children of this group; ``None``
+                returns every group.
+            tab: ``"results"`` or ``"clusters"``.
+            language: Optional language code filter (results tab only).
+
+        Returns:
+            Groups ordered by parent, ``SortOrder`` and id.
+        """
+        with self._lock:
+            tab = db.normalize_tab(tab)
+            models, children = self._group_models(tab)
+            if parent_id is None:
+                selected = list(models.values())
+            else:
+                selected = [models[gid] for gid in children.get(int(parent_id), ()) if gid in models]
+            if language:
+                wanted = language.strip().lower()
+                selected = [
+                    group for group in selected if (group.language or "").lower() == wanted
+                ]
+            selected.sort(key=lambda group: (group.parent_id, group.sort_order, group.id))
+            return selected
+
+    def group(self, group_id: int, tab: str = RESULT_TAB) -> Group:
+        """Return a single group.
+
+        Args:
+            group_id: Row id of the group.
+            tab: ``"results"`` or ``"clusters"``.
+
+        Raises:
+            KapError: If the group does not exist in ``tab``.
+        """
+        with self._lock:
+            tab = db.normalize_tab(tab)
+            models, _ = self._group_models(tab)
+            model = models.get(int(group_id))
+            if model is None:
+                raise KapError(f"group {group_id} not found in {tab}")
+            return model
+
+    def group_path(self, group_id: int, tab: str = RESULT_TAB) -> str:
+        """Return the ``"A / B / C"`` path of a group."""
+        return self.group(group_id, tab=tab).path
+
+    def clusters(self) -> list[Cluster]:
+        """Return all clusters as a flat list with phrase counts.
+
+        The cluster tree is read-only in the MVP; phrases are attached to a
+        cluster through ``Phrases.Cluster``.
+        """
+        with self._lock:
+            conn = self._connection()
+            models, _ = self._group_models(CLUSTER_TAB)
+            counts = self._direct_phrase_counts(CLUSTER_TAB)
+            extra = {
+                int(row["Id"]): (bool(row["Visible"]), int(row["StrongClustering"]))
+                for row in conn.execute("SELECT Id, Visible, StrongClustering FROM Clusters")
+            }
+            result: list[Cluster] = []
+            for gid in sorted(
+                models, key=lambda item: (models[item].parent_id, models[item].sort_order, item)
+            ):
+                model = models[gid]
+                visible, strong = extra.get(gid, (True, 0))
+                result.append(
+                    Cluster(
+                        id=gid,
+                        name=model.name,
+                        parent_id=model.parent_id,
+                        sort_order=model.sort_order,
+                        visible=visible,
+                        strong_clustering=strong,
+                        phrase_count=counts.get(gid, 0),
+                        path=model.path,
+                    )
+                )
+            return result
+
+    def _descendant_ids(self, group_id: int, tab: str) -> list[int]:
+        models, children = self._group_models(tab)
+        if group_id not in models:
+            return []
+        result: list[int] = []
+        stack = [group_id]
+        seen: set[int] = set()
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            result.append(current)
+            stack.extend(children.get(current, ()))
+        return result
+
+    # ------------------------------------------------------------------
+    # read: phrases
+    # ------------------------------------------------------------------
+    def _phrase_select(self) -> str:
+        params = ", ".join(f"v.{name} AS {name}" for name in self._param_columns)
+        return (
+            "SELECT r.id AS row_id, r.PhraseID AS phrase_id, "
+            "COALESCE(NULLIF(r.Phrase, ''), p.Phrase) AS cipher, "
+            "r.parentID AS group_id, r.SortOrder AS sort_order, "
+            f"{params} FROM ResTable r "
+            "LEFT JOIN Phrases p ON p.Id = r.PhraseID "
+            "LEFT JOIN ParValueImp v ON v.ID = p.Id "
+            "WHERE r.isGroup = 0"
+        )
+
+    def _phrase_from_row(self, row: sqlite3.Row) -> Phrase:
+        params: dict[str, Any] = {}
+        for name in self._param_columns:
+            value = row[name]
+            if value not in (None, ""):
+                params[name] = value
+        volume = row["P_N1"] if "P_N1" in row.keys() else None
+        language = row["P_S3"] if "P_S3" in row.keys() else None
+        return Phrase(
+            row_id=int(row["row_id"]),
+            phrase_id=int(row["phrase_id"] or 0),
+            text=crypto.decrypt_cached(str(row["cipher"] or "")),
+            group_id=int(row["group_id"]),
+            sort_order=int(row["sort_order"] or 0),
+            tab=RESULT_TAB,
+            language=str(language) if language else None,
+            volume=float(volume) if isinstance(volume, (int, float)) else None,
+            params=params,
+        )
+
+    def phrases(
+        self,
+        group_id: int | None = None,
+        search: str | None = None,
+        limit: int = 500,
+        offset: int = 0,
+        *,
+        language: str | None = None,
+        recursive: bool = False,
+        tab: str = RESULT_TAB,
+    ) -> list[Phrase]:
+        """Return phrases, optionally filtered by group, text or language.
+
+        Phrase texts are encrypted in the database, so ``search`` is evaluated
+        in Python after decryption.  Without ``search`` the query is paged in
+        SQL and stays cheap on large projects.
+
+        Args:
+            group_id: Restrict to a group.  With ``recursive=True`` the whole
+                subtree is included.
+            search: Case-insensitive substring of the decrypted phrase.
+            limit: Maximum number of phrases to return; ``0`` or negative
+                means "no limit".
+            offset: Number of matching phrases to skip.
+            language: Restrict to a ``ParValueImp.P_S3`` language code.
+            recursive: Include descendant groups of ``group_id``.
+            tab: ``"results"`` or ``"clusters"``.
+
+        Returns:
+            Phrases ordered by group, ``SortOrder`` and row id.
+        """
+        with self._lock:
+            tab = db.normalize_tab(tab)
+            if tab == CLUSTER_TAB:
+                return self.cluster_phrases(
+                    group_id, search=search, limit=limit, offset=offset, recursive=recursive
+                )
+            sql = self._phrase_select()
+            params: list[Any] = []
+            if group_id is not None:
+                ids = self._descendant_ids(int(group_id), RESULT_TAB) if recursive else [int(group_id)]
+                if not ids:
+                    return []
+                placeholders = ",".join("?" * len(ids))
+                sql += f" AND r.parentID IN ({placeholders})"
+                params.extend(ids)
+            if language:
+                sql += " AND lower(coalesce(v.P_S3, '')) = ?"
+                params.append(language.strip().lower())
+            sql += " ORDER BY r.parentID, r.SortOrder, r.id"
+            if search is None:
+                if limit and limit > 0:
+                    sql += " LIMIT ? OFFSET ?"
+                    params.extend([int(limit), max(0, int(offset))])
+                elif offset:
+                    sql += " LIMIT -1 OFFSET ?"
+                    params.append(max(0, int(offset)))
+                rows = self._connection().execute(sql, params).fetchall()
+                return [self._phrase_from_row(row) for row in rows]
+
+            needle = search.strip().casefold()
+            if not needle:
+                return self.phrases(
+                    group_id, None, limit, offset, language=language, recursive=recursive, tab=tab
+                )
+            results: list[Phrase] = []
+            skipped = 0
+            for row in self._connection().execute(sql, params):
+                phrase = self._phrase_from_row(row)
+                if needle not in phrase.text.casefold():
+                    continue
+                if skipped < max(0, int(offset)):
+                    skipped += 1
+                    continue
+                results.append(phrase)
+                if limit and limit > 0 and len(results) >= int(limit):
+                    break
+            return results
+
+    def search_phrases(self, query: str, limit: int = 100) -> list[Phrase]:
+        """Convenience wrapper around :meth:`phrases` with ``search``."""
+        return self.phrases(search=query, limit=limit)
+
+    def cluster_phrases(
+        self,
+        cluster_id: int | None = None,
+        search: str | None = None,
+        limit: int = 500,
+        offset: int = 0,
+        *,
+        recursive: bool = False,
+    ) -> list[Phrase]:
+        """Return phrases assigned to a cluster (``Phrases.Cluster``).
+
+        Args:
+            cluster_id: Cluster id; ``None`` returns phrases of every cluster.
+            search: Case-insensitive substring of the decrypted phrase.
+            limit: Maximum number of phrases; ``0`` means no limit.
+            offset: Number of matches to skip.
+            recursive: Include descendant clusters.
+        """
+        params: list[Any] = []
+        sql = (
+            "SELECT p.Id AS phrase_id, p.Phrase AS cipher, p.Cluster AS group_id, "
+            "p.SortOrder AS sort_order FROM Phrases p"
+        )
+        if cluster_id is None:
+            # ``Clusters.Id = -1`` is KeyAssort's "not grouped" bucket; when no
+            # cluster is requested only real clusters are listed.
+            sql += " WHERE p.Cluster > 0"
+        else:
+            ids = (
+                self._descendant_ids(int(cluster_id), CLUSTER_TAB)
+                if recursive
+                else [int(cluster_id)]
+            )
+            if not ids:
+                return []
+            sql += f" WHERE p.Cluster IN ({','.join('?' * len(ids))})"
+            params.extend(ids)
+        sql += " ORDER BY p.Cluster, p.SortOrder, p.Id"
+        needle = search.strip().casefold() if search else None
+        results: list[Phrase] = []
+        skipped = 0
+        for row in self._connection().execute(sql, params):
+            text = crypto.decrypt_cached(str(row["cipher"] or ""))
+            if needle and needle not in text.casefold():
+                continue
+            if skipped < max(0, int(offset)):
+                skipped += 1
+                continue
+            results.append(
+                Phrase(
+                    row_id=int(row["phrase_id"]),
+                    phrase_id=int(row["phrase_id"]),
+                    text=text,
+                    group_id=int(row["group_id"]),
+                    sort_order=int(row["sort_order"] or 0),
+                    tab=CLUSTER_TAB,
+                )
+            )
+            if limit and limit > 0 and len(results) >= int(limit):
+                break
+        return results
+
+    # ------------------------------------------------------------------
+    # write: internal helpers
+    # ------------------------------------------------------------------
+    def _fetch_group_row(self, group_id: int, tab: str) -> sqlite3.Row:
+        conn = self._connection()
+        if tab == RESULT_TAB:
+            row = conn.execute(
+                "SELECT id, parentID, SortOrder FROM ResTable WHERE id = ? AND isGroup = 1",
+                (int(group_id),),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT Id AS id, ParentID AS parentID, SortOrder FROM Clusters WHERE Id = ?",
+                (int(group_id),),
+            ).fetchone()
+        if row is None:
+            raise KapError(f"group {group_id} not found in {tab}")
+        return row
+
+    def _next_group_sort(self, tab: str, parent_id: int) -> int:
+        conn = self._connection()
+        if tab == RESULT_TAB:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(SortOrder), 0) FROM ResTable WHERE isGroup = 1 AND parentID = ?",
+                (int(parent_id),),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(SortOrder), 0) FROM Clusters WHERE ParentID = ?",
+                (int(parent_id),),
+            ).fetchone()
+        return int(row[0]) + 1
+
+    def _next_phrase_sort(self, group_id: int) -> int:
+        row = self._connection().execute(
+            "SELECT COALESCE(MAX(SortOrder), -1) FROM ResTable WHERE isGroup = 0 AND parentID = ?",
+            (int(group_id),),
+        ).fetchone()
+        return int(row[0]) + 1
+
+    def _renumber_groups(self, tab: str, parent_id: int) -> None:
+        conn = self._connection()
+        if tab == RESULT_TAB:
+            rows = conn.execute(
+                "SELECT id FROM ResTable WHERE isGroup = 1 AND parentID = ? "
+                "ORDER BY SortOrder, id",
+                (int(parent_id),),
+            ).fetchall()
+            for index, row in enumerate(rows, start=1):
+                conn.execute(
+                    "UPDATE ResTable SET SortOrder = ? WHERE id = ?", (index, int(row["id"]))
+                )
+        else:
+            rows = conn.execute(
+                "SELECT Id FROM Clusters WHERE ParentID = ? ORDER BY SortOrder, Id",
+                (int(parent_id),),
+            ).fetchall()
+            for index, row in enumerate(rows, start=1):
+                conn.execute("UPDATE Clusters SET SortOrder = ? WHERE Id = ?", (index, int(row["Id"])))
+
+    def _renumber_phrases(self, group_id: int) -> None:
+        conn = self._connection()
+        rows = conn.execute(
+            "SELECT id FROM ResTable WHERE isGroup = 0 AND parentID = ? ORDER BY SortOrder, id",
+            (int(group_id),),
+        ).fetchall()
+        for index, row in enumerate(rows):
+            conn.execute("UPDATE ResTable SET SortOrder = ? WHERE id = ?", (index, int(row["id"])))
+
+    def _insert_group(self, name: str, parent_id: int, tab: str) -> int:
+        conn = self._connection()
+        encrypted = crypto.encrypt(name)
+        sort_order = self._next_group_sort(tab, parent_id)
+        if tab == RESULT_TAB:
+            cursor = conn.execute(
+                "INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, BackColor, "
+                "Disabled, SortOrder, idUrlSite, idTab, Comment) "
+                "VALUES (?, 1, ?, ?, 0, -1, 0, ?, -1, ?, '')",
+                (int(parent_id), encrypted, encrypted, sort_order, RESULT_TAB_ID),
+            )
+        else:
+            cursor = conn.execute(
+                "INSERT INTO Clusters (ParentID, Name, Visible, BackColor, PhraseID, Disabled, "
+                "idUrlSite, idTab, StrongClustering, SortOrder) "
+                "VALUES (?, ?, 1, -1, 0, 0, -1, ?, 0, ?)",
+                (int(parent_id), encrypted, CLUSTER_TAB_ID, sort_order),
+            )
+        return int(cursor.lastrowid or 0)
+
+    def _next_phrase_store_sort(self) -> int:
+        """Return the next ``Phrases.SortOrder`` inside the ungrouped bucket."""
+        row = self._connection().execute(
+            "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases WHERE Cluster = -1"
+        ).fetchone()
+        return int(row[0]) + 1
+
+    def _ensure_phrase(self, text: str) -> int:
+        """Return the ``Phrases.Id`` for ``text``, creating the row if needed.
+
+        New master rows follow the KeyAssort invariants: ``Cluster = -1``
+        (not grouped) and ``Visible = 0`` (the phrase is placed in
+        ``ResTable`` right after this call).  A reused row is hidden the same
+        way, because KeyAssort only shows ``Visible = 1`` phrases in the
+        cluster tab.
+        """
+        conn = self._connection()
+        encrypted = crypto.encrypt(text)
+        row = conn.execute("SELECT Id FROM Phrases WHERE Phrase = ? LIMIT 1", (encrypted,)).fetchone()
+        if row is not None:
+            phrase_id = int(row[0])
+            conn.execute(
+                "UPDATE Phrases SET Visible = 0 WHERE Id = ? AND Visible <> 0", (phrase_id,)
+            )
+            return phrase_id
+        next_id = int(
+            conn.execute("SELECT COALESCE(MAX(Id), 0) FROM Phrases").fetchone()[0]
+        ) + 1
+        conn.execute(
+            "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, BackColor, Disabled, "
+            "idTab, SortOrder) VALUES (?, ?, -1, 0, 0, -1, 0, 1, ?)",
+            (next_id, encrypted, self._next_phrase_store_sort()),
+        )
+        has_meta = conn.execute(
+            "SELECT 1 FROM ParValueImp WHERE ID = ? LIMIT 1", (next_id,)
+        ).fetchone()
+        if has_meta is None:
+            conn.execute(
+                "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)", (next_id, encrypted)
+            )
+        return next_id
+
+    def _existing_tables(self) -> set[str]:
+        """Return the table names present in the project (cached)."""
+        if self._tables is None:
+            self._tables = {
+                str(row[0])
+                for row in self._connection().execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+        return self._tables
+
+    def _purge_phrases(self, phrase_ids: Iterable[int]) -> int:
+        """Delete master ``Phrases`` rows and every table that references them.
+
+        Mirrors ``kap_delete_groups.py``: ``SprUrls``, ``ResTable`` leaves,
+        ``PhrasesWordstat``, ``PhraseYandexIds``, ``RelevantURL``,
+        ``Positions``, ``ParValueImp`` and ``Phrases`` are cleaned together so
+        no orphan rows are left behind.
+
+        Returns:
+            Number of ``Phrases`` rows removed.
+        """
+        conn = self._connection()
+        ids = sorted({int(value) for value in phrase_ids if value})
+        if not ids:
+            return 0
+        tables = self._existing_tables()
+        purged = 0
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            if "SprUrls" in tables:
+                conn.execute(f"DELETE FROM SprUrls WHERE id_phrase IN ({placeholders})", chunk)
+            conn.execute(
+                f"DELETE FROM ResTable WHERE isGroup = 0 AND PhraseID IN ({placeholders})", chunk
+            )
+            if "PhrasesWordstat" in tables:
+                conn.execute(f"DELETE FROM PhrasesWordstat WHERE Id IN ({placeholders})", chunk)
+            if "PhraseYandexIds" in tables:
+                conn.execute(
+                    f"DELETE FROM PhraseYandexIds WHERE PhraseId IN ({placeholders})", chunk
+                )
+            if "RelevantURL" in tables:
+                conn.execute(f"DELETE FROM RelevantURL WHERE PhraseId IN ({placeholders})", chunk)
+            if "Positions" in tables:
+                conn.execute(f"DELETE FROM Positions WHERE PhraseId IN ({placeholders})", chunk)
+            conn.execute(f"DELETE FROM ParValueImp WHERE ID IN ({placeholders})", chunk)
+            purged += int(
+                conn.execute(f"DELETE FROM Phrases WHERE Id IN ({placeholders})", chunk).rowcount
+                or 0
+            )
+        return purged
+
+    def _release_phrases(self, phrase_ids: Iterable[int]) -> dict[str, int]:
+        """Unhide master rows that are still used, purge the ones that are not.
+
+        A master ``Phrases`` row survives when another ``ResTable`` row still
+        points at it, or when it belongs to a real cluster (``Cluster > 0``).
+        Only ungrouped rows that lost their last ``ResTable`` leaf are purged,
+        together with their ``ParValueImp`` and SERP rows.
+
+        Args:
+            phrase_ids: ``Phrases.Id`` values whose ``ResTable`` leaves were
+                just deleted.
+
+        Returns:
+            ``{"released": n, "purged": n}``.
+        """
+        conn = self._connection()
+        ids = sorted({int(value) for value in phrase_ids if value})
+        if not ids:
+            return {"released": 0, "purged": 0}
+        referenced: set[int] = set()
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            referenced.update(
+                int(row[0])
+                for row in conn.execute(
+                    f"SELECT DISTINCT PhraseID FROM ResTable WHERE isGroup = 0 "
+                    f"AND PhraseID IN ({placeholders})",
+                    chunk,
+                )
+            )
+        orphaned = [value for value in ids if value not in referenced]
+        clustered: set[int] = set()
+        for start in range(0, len(orphaned), 500):
+            chunk = orphaned[start : start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            clustered.update(
+                int(row[0])
+                for row in conn.execute(
+                    f"SELECT Id FROM Phrases WHERE Cluster > 0 AND Id IN ({placeholders})", chunk
+                )
+            )
+        survivors = sorted(referenced | clustered)
+        released = 0
+        for start in range(0, len(survivors), 500):
+            chunk = survivors[start : start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            released += int(
+                conn.execute(
+                    f"UPDATE Phrases SET Visible = 1 WHERE Id IN ({placeholders})", chunk
+                ).rowcount
+                or 0
+            )
+        purge = [value for value in orphaned if value not in clustered]
+        return {"released": released, "purged": self._purge_phrases(purge)}
+
+    def _insert_phrase(self, group_id: int, text: str) -> int:
+        conn = self._connection()
+        phrase_id = self._ensure_phrase(text)
+        sort_order = self._next_phrase_sort(group_id)
+        cursor = conn.execute(
+            "INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, BackColor, "
+            "Disabled, SortOrder, idUrlSite, idTab, Comment) "
+            "VALUES (?, 0, '', ?, ?, -1, 0, ?, -1, ?, '')",
+            (int(group_id), crypto.encrypt(text), phrase_id, sort_order, RESULT_TAB_ID),
+        )
+        return int(cursor.lastrowid or 0)
+
+    def _assert_parent_ok(self, parent_id: int, tab: str) -> None:
+        if int(parent_id) == 0:
+            return
+        self._fetch_group_row(int(parent_id), tab)
+
+    # ------------------------------------------------------------------
+    # write: groups
+    # ------------------------------------------------------------------
+    def create_group(self, name: str, parent_id: int = 0, tab: str = RESULT_TAB) -> int:
+        """Create a group and return its id.
+
+        Args:
+            name: Group name (stored encrypted).
+            parent_id: Parent group id; ``0`` creates a top-level group.
+            tab: ``"results"`` or ``"clusters"``.
+
+        Raises:
+            KapError: If the name is empty, the parent is missing, or the
+                project is read-only.
+        """
+        with self._lock:
+            conn = self._require_write()
+            tab = db.normalize_tab(tab)
+            clean = (name or "").strip()
+            if not clean:
+                raise KapError("group name must not be empty")
+            self._assert_parent_ok(int(parent_id), tab)
+            with transaction(conn):
+                return self._insert_group(clean, int(parent_id), tab)
+
+    def rename_group(self, group_id: int, name: str, tab: str = RESULT_TAB) -> None:
+        """Rename a group.
+
+        Raises:
+            KapError: If the group is missing, the name is empty, or the
+                project is read-only.
+        """
+        with self._lock:
+            conn = self._require_write()
+            tab = db.normalize_tab(tab)
+            clean = (name or "").strip()
+            if not clean:
+                raise KapError("group name must not be empty")
+            self._fetch_group_row(int(group_id), tab)
+            encrypted = crypto.encrypt(clean)
+            with transaction(conn):
+                if tab == RESULT_TAB:
+                    conn.execute(
+                        "UPDATE ResTable SET NameGroup = ?, Phrase = ? WHERE id = ? AND isGroup = 1",
+                        (encrypted, encrypted, int(group_id)),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE Clusters SET Name = ? WHERE Id = ?", (encrypted, int(group_id))
+                    )
+
+    def move_group(self, group_id: int, new_parent_id: int, tab: str = RESULT_TAB) -> None:
+        """Move a group under another parent, appending it as the last child.
+
+        The group is renumbered in its old and new parent so that
+        ``SortOrder`` stays 1-based and contiguous.
+
+        Raises:
+            KapError: If the group or the new parent is missing, if the move
+                would create a cycle, or if the project is read-only.
+        """
+        with self._lock:
+            conn = self._require_write()
+            tab = db.normalize_tab(tab)
+            group_id = int(group_id)
+            new_parent_id = int(new_parent_id)
+            row = self._fetch_group_row(group_id, tab)
+            if new_parent_id == group_id:
+                raise KapError("cannot move a group into itself")
+            self._assert_parent_ok(new_parent_id, tab)
+            if new_parent_id != 0:
+                models, _ = self._group_models(tab)
+                current = new_parent_id
+                guard = 0
+                while current and guard < 512:
+                    if current == group_id:
+                        raise KapError(
+                            f"cannot move group {group_id} into its own descendant {new_parent_id}"
+                        )
+                    current = models[current].parent_id if current in models else 0
+                    guard += 1
+            old_parent = int(row["parentID"])
+            with transaction(conn):
+                sort_order = self._next_group_sort(tab, new_parent_id)
+                if tab == RESULT_TAB:
+                    conn.execute(
+                        "UPDATE ResTable SET parentID = ?, SortOrder = ? WHERE id = ? AND isGroup = 1",
+                        (new_parent_id, sort_order, group_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE Clusters SET ParentID = ?, SortOrder = ? WHERE Id = ?",
+                        (new_parent_id, sort_order, group_id),
+                    )
+                self._renumber_groups(tab, old_parent)
+                self._renumber_groups(tab, new_parent_id)
+
+    def delete_group(
+        self,
+        group_id: int,
+        recursive: bool = False,
+        tab: str = RESULT_TAB,
+    ) -> None:
+        """Delete a group.
+
+        Args:
+            group_id: Group id.
+            recursive: Delete the whole subtree.  With ``False`` a group that
+                still has children or phrases is refused.
+            tab: ``"results"`` or ``"clusters"``.
+
+        Raises:
+            KapError: If the group is missing, is not empty and ``recursive``
+                is ``False``, or if the project is read-only.
+
+        Note:
+            A ``.bak`` copy of the project is created before deletion.  Master
+            ``Phrases`` rows that are no longer referenced by any ``ResTable``
+            row are purged together with their ``ParValueImp`` and SERP rows;
+            rows that are still used elsewhere are only made visible again.
+        """
+        with self._lock:
+            conn = self._require_write()
+            tab = db.normalize_tab(tab)
+            group_id = int(group_id)
+            row = self._fetch_group_row(group_id, tab)
+            if tab == CLUSTER_TAB and group_id == -1:
+                raise KapError(
+                    "cluster -1 is KeyAssort's 'not grouped' sentinel and cannot be deleted"
+                )
+            if tab == RESULT_TAB:
+                children = self._count(
+                    "SELECT count(*) FROM ResTable WHERE parentID = ? AND isGroup = 1", (group_id,)
+                )
+                phrases = self._count(
+                    "SELECT count(*) FROM ResTable WHERE parentID = ? AND isGroup = 0", (group_id,)
+                )
+            else:
+                children = self._count("SELECT count(*) FROM Clusters WHERE ParentID = ?", (group_id,))
+                phrases = self._count("SELECT count(*) FROM Phrases WHERE Cluster = ?", (group_id,))
+            if not recursive and (children or phrases):
+                raise KapError(
+                    f"group {group_id} is not empty ({children} subgroup(s), {phrases} phrase(s)); "
+                    "use recursive=True to delete the subtree"
+                )
+            self.make_backup()
+            ids = self._descendant_ids(group_id, tab) if recursive else [group_id]
+            placeholders = ",".join("?" * len(ids))
+            parent = int(row["parentID"])
+            with transaction(conn):
+                if tab == RESULT_TAB:
+                    phrase_ids = [
+                        int(item[0])
+                        for item in conn.execute(
+                            f"SELECT DISTINCT PhraseID FROM ResTable WHERE isGroup = 0 "
+                            f"AND parentID IN ({placeholders})",
+                            ids,
+                        )
+                    ]
+                    conn.execute(
+                        f"DELETE FROM ResTable WHERE isGroup = 0 AND parentID IN ({placeholders})",
+                        ids,
+                    )
+                    conn.execute(
+                        f"DELETE FROM ResTable WHERE isGroup = 1 AND id IN ({placeholders})", ids
+                    )
+                    self._release_phrases(phrase_ids)
+                else:
+                    conn.execute(
+                        f"UPDATE Phrases SET Cluster = -1 WHERE Cluster IN ({placeholders})", ids
+                    )
+                    conn.execute(f"DELETE FROM Clusters WHERE Id IN ({placeholders})", ids)
+                self._renumber_groups(tab, parent)
+
+    # ------------------------------------------------------------------
+    # write: phrases
+    # ------------------------------------------------------------------
+    def add_phrase(self, group_id: int, text: str) -> int:
+        """Add a phrase to a group and return the new ``ResTable`` row id.
+
+        The keyword is linked to an existing ``Phrases`` row when the same
+        text is already known to the project, otherwise a ``Phrases`` and a
+        ``ParValueImp`` row are created.
+
+        Raises:
+            KapError: If the group is missing, the text is empty, or the
+                project is read-only.
+        """
+        with self._lock:
+            conn = self._require_write()
+            group_id = int(group_id)
+            self._fetch_group_row(group_id, RESULT_TAB)
+            clean = (text or "").strip()
+            if not clean:
+                raise KapError("phrase text must not be empty")
+            with transaction(conn):
+                return self._insert_phrase(group_id, clean)
+
+    def add_phrases(self, group_id: int, texts: Iterable[str]) -> dict[str, Any]:
+        """Bulk add phrases, skipping duplicates already present in the group.
+
+        Args:
+            group_id: Target group.
+            texts: Phrase candidates.
+
+        Returns:
+            ``{"added": n, "added_row_ids": [...], "skipped": n, "skipped_texts": [...]}``.
+        """
+        with self._lock:
+            conn = self._require_write()
+            group_id = int(group_id)
+            self._fetch_group_row(group_id, RESULT_TAB)
+            existing = {
+                crypto.decrypt_cached(str(row[0]))
+                for row in conn.execute(
+                    "SELECT COALESCE(NULLIF(Phrase, ''), '') FROM ResTable "
+                    "WHERE isGroup = 0 AND parentID = ?",
+                    (group_id,),
+                )
+            }
+            added: list[int] = []
+            skipped: list[str] = []
+            with transaction(conn):
+                for raw in texts:
+                    clean = (raw or "").strip()
+                    if not clean:
+                        continue
+                    if clean in existing:
+                        skipped.append(clean)
+                        continue
+                    added.append(self._insert_phrase(group_id, clean))
+                    existing.add(clean)
+            return {
+                "added": len(added),
+                "added_row_ids": added,
+                "skipped": len(skipped),
+                "skipped_texts": skipped[:50],
+            }
+
+    def delete_phrase(self, phrase_row_id: int) -> None:
+        """Delete a phrase row from ``ResTable``.
+
+        The remaining phrases in the group are renumbered so ``SortOrder``
+        stays 0-based and contiguous.  A ``.bak`` copy is created first.
+
+        The master ``Phrases`` row is purged together with ``ParValueImp``,
+        ``SprUrls`` and other phrase-level tables when no other ``ResTable``
+        row references it; otherwise it is only made visible again so the
+        cluster tab keeps showing it.
+
+        Raises:
+            KapError: If the row is missing or the project is read-only.
+        """
+        with self._lock:
+            conn = self._require_write()
+            row = conn.execute(
+                "SELECT id, parentID, PhraseID FROM ResTable WHERE id = ? AND isGroup = 0",
+                (int(phrase_row_id),),
+            ).fetchone()
+            if row is None:
+                raise KapError(f"phrase row {phrase_row_id} not found")
+            group_id = int(row["parentID"])
+            phrase_id = int(row["PhraseID"] or 0)
+            self.make_backup()
+            with transaction(conn):
+                conn.execute("DELETE FROM ResTable WHERE id = ? AND isGroup = 0", (int(phrase_row_id),))
+                self._renumber_phrases(group_id)
+                if phrase_id:
+                    self._release_phrases([phrase_id])
+
+    def move_phrase(self, phrase_row_id: int, new_group_id: int) -> None:
+        """Move a phrase row to another group, appending it at the end.
+
+        Raises:
+            KapError: If the phrase or the target group is missing, or if the
+                project is read-only.
+        """
+        with self._lock:
+            conn = self._require_write()
+            row = conn.execute(
+                "SELECT id, parentID FROM ResTable WHERE id = ? AND isGroup = 0",
+                (int(phrase_row_id),),
+            ).fetchone()
+            if row is None:
+                raise KapError(f"phrase row {phrase_row_id} not found")
+            new_group_id = int(new_group_id)
+            self._fetch_group_row(new_group_id, RESULT_TAB)
+            old_group = int(row["parentID"])
+            if old_group == new_group_id:
+                return
+            with transaction(conn):
+                sort_order = self._next_phrase_sort(new_group_id)
+                conn.execute(
+                    "UPDATE ResTable SET parentID = ?, SortOrder = ? WHERE id = ? AND isGroup = 0",
+                    (new_group_id, sort_order, int(phrase_row_id)),
+                )
+                self._renumber_phrases(old_group)
+                self._renumber_phrases(new_group_id)
+
+    # ------------------------------------------------------------------
+    # bulk: export / import
+    # ------------------------------------------------------------------
+    def _export_rows(self, group_id: int | None = None, recursive: bool = True) -> Iterator[dict[str, Any]]:
+        models, _ = self._group_models(RESULT_TAB)
+        phrases = self.phrases(
+            group_id=group_id,
+            limit=0,
+            recursive=recursive,
+        )
+        for phrase in phrases:
+            group = models.get(phrase.group_id)
+            yield {
+                "group_id": phrase.group_id,
+                "group_path": group.path if group else "",
+                "group_name": group.name if group else "",
+                "phrase": phrase.text,
+                "language": phrase.language or "",
+                "region": phrase.params.get("P_S2", ""),
+                "intent": phrase.params.get("P_S1", ""),
+                "topic": phrase.params.get("P_S4", ""),
+                "volume": phrase.volume if phrase.volume is not None else "",
+                "phrase_id": phrase.phrase_id,
+                "sort_order": phrase.sort_order,
+            }
+
+    def export_csv(
+        self,
+        path: str | os.PathLike[str],
+        group_id: int | None = None,
+        *,
+        recursive: bool = True,
+    ) -> int:
+        """Export phrases to CSV and return the number of rows written.
+
+        Args:
+            path: Destination file.
+            group_id: Restrict the export to a group subtree.
+            recursive: Include descendant groups of ``group_id``.
+        """
+        with self._lock:
+            return exporter.write_csv(path, self._export_rows(group_id, recursive))
+
+    def export_xlsx(
+        self,
+        path: str | os.PathLike[str],
+        group_id: int | None = None,
+        *,
+        recursive: bool = True,
+    ) -> int:
+        """Export phrases to XLSX and return the number of rows written."""
+        with self._lock:
+            return exporter.write_xlsx(path, self._export_rows(group_id, recursive))
+
+    def import_csv(
+        self,
+        path: str | os.PathLike[str],
+        group_id: int,
+        column: str | int = 0,
+    ) -> int:
+        """Import phrases from a CSV file into ``group_id``.
+
+        Args:
+            path: CSV file path.
+            group_id: Target group.
+            column: Zero-based index or header name of the phrase column.
+
+        Returns:
+            Number of phrases added (duplicates are skipped).
+        """
+        with self._lock:
+            self._require_write()
+            phrases = importer.read_phrases(path, column=column, fmt="csv")
+            result = self.add_phrases(group_id, phrases)
+            return int(result["added"])
+
+    def import_xlsx(
+        self,
+        path: str | os.PathLike[str],
+        group_id: int,
+        column: str | int = 0,
+        sheet: str | None = None,
+    ) -> int:
+        """Import phrases from an XLSX workbook into ``group_id``.
+
+        Returns:
+            Number of phrases added (duplicates are skipped).
+        """
+        with self._lock:
+            self._require_write()
+            phrases = importer.read_phrases(path, column=column, fmt="xlsx", sheet=sheet)
+            result = self.add_phrases(group_id, phrases)
+            return int(result["added"])
+
+    def import_phrases(
+        self,
+        path: str | os.PathLike[str],
+        group_id: int,
+        column: str | int = 0,
+        fmt: str | None = None,
+        sheet: str | None = None,
+    ) -> dict[str, Any]:
+        """Import phrases from CSV or XLSX and return a detailed summary."""
+        with self._lock:
+            self._require_write()
+            phrases = importer.read_phrases(path, column=column, fmt=fmt, sheet=sheet)
+            return self.add_phrases(group_id, phrases)
+
+    # ------------------------------------------------------------------
+    # languages
+    # ------------------------------------------------------------------
+    def _language_groups_info(self) -> tuple[list[languages.GroupLanguageInfo], dict[str, int]]:
+        categories = self._language_category_ids()
+        category_ids = set(categories.values())
+        counts = self._group_language_counts()
+        rows = self._load_group_rows(RESULT_TAB)
+        parents = {int(row["id"]): int(row["parentID"]) for row in rows}
+        infos: list[languages.GroupLanguageInfo] = []
+        for row in rows:
+            gid = int(row["id"])
+            if gid in category_ids:
+                continue
+            name = self._row_name(row)
+            parent = parents.get(gid, 0)
+            assigned = None
+            for code, cid in categories.items():
+                if cid == parent:
+                    assigned = code
+                    break
+            infos.append(
+                languages.GroupLanguageInfo(
+                    id=gid,
+                    name=name,
+                    parent_id=parent,
+                    assigned=assigned,
+                    counts=counts.get(gid, {}),
+                )
+            )
+        return infos, categories
+
+    def split_mixed_languages(self, min_phrases: int = 5) -> dict[str, Any]:
+        """Split groups that mix several languages into per-language subgroups.
+
+        This is a port of ``kap_split_mixed_groups.py``.  A subgroup is only
+        created when it would hold at least ``min_phrases`` phrases and the
+        source group keeps at least ``min_phrases`` phrases in its own
+        language; small slices stay where they are.
+
+        When the project already uses top-level language categories
+        (``АНГЛИЙСКИЙ`` …), the new subgroups are placed under the matching
+        category and missing categories are created.  Otherwise the subgroups
+        are created next to the source group.
+
+        Args:
+            min_phrases: Minimum size of a created or remaining group.
+
+        Returns:
+            A summary with ``groups_split``, ``groups_created``,
+            ``phrases_moved`` and the executed ``plans``.
+
+        Raises:
+            KapError: If a post-condition fails (the transaction is rolled
+                back) or the project is read-only.
+        """
+        with self._lock:
+            conn = self._require_write()
+            if min_phrases < 1:
+                raise KapError("min_phrases must be >= 1")
+            infos, categories = self._language_groups_info()
+            plans = languages.plan_split(infos, min_phrases=min_phrases)
+            summary: dict[str, Any] = {
+                "min_phrases": int(min_phrases),
+                "groups_examined": len(infos),
+                "groups_split": len(plans),
+                "groups_created": 0,
+                "phrases_moved": 0,
+                "created_categories": {},
+                "plans": [plan.to_dict() for plan in plans],
+            }
+            if not plans:
+                return summary
+
+            use_categories = bool(categories)
+            before_phrases = self._count("SELECT count(*) FROM ResTable WHERE isGroup = 0")
+            backup = self.make_backup()
+            summary["backup"] = str(backup)
+
+            new_groups: dict[tuple[int, str], int] = {}
+            with transaction(conn):
+                if use_categories:
+                    needed = {
+                        code for plan in plans for code in plan.targets if code not in categories
+                    }
+                    for code in languages.LANG_ORDER:
+                        if code not in needed:
+                            continue
+                        created = self._insert_group(languages.language_label(code), 0, RESULT_TAB)
+                        categories[code] = created
+                        summary["created_categories"][code] = created
+                for plan in plans:
+                    source_row = self._fetch_group_row(plan.group_id, RESULT_TAB)
+                    source_parent = int(source_row["parentID"])
+                    for code, expected in plan.targets.items():
+                        target_parent = categories.get(code) if use_categories else None
+                        if target_parent is None:
+                            target_parent = source_parent
+                        key = (target_parent, code, plan.group_id)
+                        if key not in new_groups:
+                            new_groups[key] = self._insert_group(
+                                plan.new_group_name(code), target_parent, RESULT_TAB
+                            )
+                            summary["groups_created"] += 1
+                        new_id = new_groups[key]
+                        row_ids = [
+                            int(row[0])
+                            for row in conn.execute(
+                                "SELECT r.id FROM ResTable r JOIN Phrases p ON p.Id = r.PhraseID "
+                                "LEFT JOIN ParValueImp v ON v.ID = p.Id "
+                                "WHERE r.isGroup = 0 AND r.parentID = ? AND v.P_S3 = ?",
+                                (plan.group_id, code),
+                            )
+                        ]
+                        for start in range(0, len(row_ids), 500):
+                            chunk = row_ids[start : start + 500]
+                            conn.execute(
+                                f"UPDATE ResTable SET parentID = ? WHERE id IN "
+                                f"({','.join('?' * len(chunk))})",
+                                [new_id, *chunk],
+                            )
+                        summary["phrases_moved"] += len(row_ids)
+                        if len(row_ids) != expected:
+                            raise KapError(
+                                f"split of group {plan.group_id}: expected {expected} {code} phrases, "
+                                f"moved {len(row_ids)}"
+                            )
+                        self._renumber_phrases(new_id)
+                    self._renumber_phrases(plan.group_id)
+
+                after_phrases = self._count("SELECT count(*) FROM ResTable WHERE isGroup = 0")
+                if after_phrases != before_phrases:
+                    raise KapError(
+                        f"phrase count changed during split: {before_phrases} -> {after_phrases}"
+                    )
+                for plan in plans:
+                    remaining = self._count(
+                        "SELECT count(*) FROM ResTable WHERE isGroup = 0 AND parentID = ?",
+                        (plan.group_id,),
+                    )
+                    if remaining < min_phrases:
+                        raise KapError(
+                            f"group {plan.group_id} left with {remaining} phrases "
+                            f"(< {min_phrases}) after split"
+                        )
+            summary["backup"] = str(backup)
+            return summary
+
+    def organize_by_language(self, dry_run: bool = False) -> dict[str, Any]:
+        """Group top-level result groups by language.
+
+        This is a port of ``kap_language_groups.py``: every top-level group
+        that is not already a language category is moved under the category of
+        its detected language, creating missing categories.
+
+        Args:
+            dry_run: Only compute the plan and do not write anything.
+
+        Returns:
+            A summary with the planned and performed moves.
+        """
+        with self._lock:
+            tab = RESULT_TAB
+            categories = self._language_category_ids()
+            rows = self._load_group_rows(tab)
+            counts = self._group_language_counts()
+            moves: list[dict[str, Any]] = []
+            for row in rows:
+                gid = int(row["id"])
+                if int(row["parentID"]) != 0 or gid in categories.values():
+                    continue
+                name = self._row_name(row)
+                code = languages.detect_language(name, counts.get(gid, {}))
+                moves.append(
+                    {
+                        "group_id": gid,
+                        "name": name,
+                        "language": code,
+                        "label": languages.language_label(code),
+                    }
+                )
+            distribution: dict[str, int] = defaultdict(int)
+            for move in moves:
+                distribution[move["language"]] += 1
+            summary: dict[str, Any] = {
+                "dry_run": bool(dry_run),
+                "groups": len(moves),
+                "distribution": dict(distribution),
+                "missing_categories": [
+                    code for code in languages.LANG_ORDER if code not in categories
+                ],
+                "moves": moves,
+            }
+            if dry_run or not moves:
+                return summary
+
+            conn = self._require_write()
+            backup = self.make_backup()
+            summary["backup"] = str(backup)
+            created: dict[str, int] = {}
+            with transaction(conn):
+                for code in languages.LANG_ORDER:
+                    if code in categories:
+                        continue
+                    created[code] = self._insert_group(
+                        languages.language_label(code), 0, RESULT_TAB
+                    )
+                    categories[code] = created[code]
+                for index, code in enumerate(languages.LANG_ORDER, start=1):
+                    conn.execute(
+                        "UPDATE ResTable SET SortOrder = ? WHERE id = ? AND isGroup = 1",
+                        (index, categories[code]),
+                    )
+                per_language: dict[str, int] = defaultdict(int)
+                for move in moves:
+                    code = move["language"]
+                    per_language[code] += 1
+                    conn.execute(
+                        "UPDATE ResTable SET parentID = ?, SortOrder = ? WHERE id = ? AND isGroup = 1",
+                        (categories[code], per_language[code], move["group_id"]),
+                    )
+                for parent in categories.values():
+                    self._renumber_groups(RESULT_TAB, parent)
+            summary["created_categories"] = created
+            summary["moved"] = len(moves)
+            return summary
+
+    # ------------------------------------------------------------------
+    # maintenance
+    # ------------------------------------------------------------------
+    def validate(self) -> dict[str, Any]:
+        """Run integrity and invariant checks and return the report."""
+        with self._lock:
+            return validate_database(self._connection(), path=str(self.path))
+
+    def vacuum(self) -> None:
+        """Rebuild the database file, reclaiming free pages.
+
+        A ``.bak`` copy is created first.  ``VACUUM`` cannot run inside a
+        transaction, so any open transaction is committed beforehand.
+
+        Raises:
+            KapError: If the project is read-only or ``VACUUM`` fails.
+        """
+        with self._lock:
+            conn = self._require_write()
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+            self.make_backup()
+            try:
+                conn.execute("VACUUM")
+            except sqlite3.Error as exc:
+                raise KapError(f"vacuum failed: {exc}") from exc

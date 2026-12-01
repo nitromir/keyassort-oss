@@ -1,0 +1,57 @@
+"""Shared pytest fixtures for keyassort-oss.
+
+The suite never touches the reference ``bozzone.kap``: it is copied to a
+temporary directory first.  Most tests run against a synthetic project built
+from the real KeyAssort schema (see ``_kap_fixture.py``).
+"""
+
+from __future__ import annotations
+
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from keyassort.kap import KapProject  # noqa: E402
+from _kap_fixture import build_project  # noqa: E402
+
+#: Reference project used for compatibility tests when it is available.
+REAL_KAP = (
+    ROOT.parent / "vikna-apk" / "docs" / "keyword-research" / "bozzone.kap"
+)
+
+
+@pytest.fixture()
+def kap_path(tmp_path: Path) -> Path:
+    """Path to a freshly built synthetic ``.kap`` project."""
+    return build_project(tmp_path / "sample.kap")
+
+
+@pytest.fixture()
+def project(kap_path: Path):
+    """An open read/write :class:`KapProject` for the synthetic project."""
+    with KapProject(kap_path) as instance:
+        yield instance
+
+
+@pytest.fixture()
+def readonly_project(kap_path: Path):
+    """An open read-only :class:`KapProject` for the synthetic project."""
+    with KapProject(kap_path, readonly=True) as instance:
+        yield instance
+
+
+@pytest.fixture(scope="session")
+def real_kap_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A writable temporary copy of the reference project (skipped if absent)."""
+    if not REAL_KAP.exists():
+        pytest.skip(f"reference project not found: {REAL_KAP}")
+    target = tmp_path_factory.mktemp("real") / "bozzone.kap"
+    shutil.copy2(REAL_KAP, target)
+    return target

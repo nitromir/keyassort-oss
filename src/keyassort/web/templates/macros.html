@@ -6,7 +6,7 @@
 <li class="node">
   <div class="node-row" style="--depth: {{ depth }}">
     <a class="node-name" href="{{ group_url(item.id, tab) }}">{{ item.name or "Без названия" }}</a>
-    <span class="badge" title="Фраз в группе">{{ item.count|num }}</span>
+    <span class="badge" title="Фраз в группе и подгруппах">{{ item.total|num }}</span>
     <span class="node-id mono muted">#{{ item.id }}</span>
   </div>
   {% if item.children %}

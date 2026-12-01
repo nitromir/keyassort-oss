@@ -329,6 +329,17 @@ def _assemble(nodes: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
             roots.append(node)
     for node in nodes:
         node["children"] = children.get(node["id"], [])
+        node["total"] = node.get("count", 0)
+
+    def add_totals(node: dict[str, Any]) -> int:
+        total = node.get("count", 0)
+        for child in node.get("children") or []:
+            total += add_totals(child)
+        node["total"] = total
+        return total
+
+    for root in roots:
+        add_totals(root)
     return roots
 
 
@@ -492,6 +503,14 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
     )
     app.state.kap_path = project_path
     app.state.readonly = bool(readonly)
+    try:
+        asset_mtime = max(
+            (STATIC_DIR / "app.css").stat().st_mtime,
+            (STATIC_DIR / "app.js").stat().st_mtime,
+        )
+        app.state.asset_version = str(int(asset_mtime))
+    except OSError:
+        app.state.asset_version = "1"
 
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     templates.env.trim_blocks = True
@@ -511,6 +530,7 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             "readonly": request.app.state.readonly,
             "kap_path": str(request.app.state.kap_path),
             "kap_name": request.app.state.kap_path.name,
+            "asset_version": request.app.state.asset_version,
             "tabs": TABS,
             "tab_labels": TAB_LABELS,
             "flash": flash,
@@ -666,13 +686,19 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         stat = None
         with contextlib.suppress(OSError):
             stat = project_path.stat()
+        # The overview opens a read-only connection for inspection; report the
+        # mode the app was actually started with, not that connection's flag.
+        info_map = _as_mapping(info)
+        stats_map = _as_mapping(stats)
+        info_map["readonly"] = request.app.state.readonly
+        stats_map["readonly"] = request.app.state.readonly
         return render(
             request,
             "index.html",
             {
                 "active": "overview",
-                "info_rows": _rows(_as_mapping(info)),
-                "stats_rows": _rows(_as_mapping(stats)),
+                "info_rows": _rows(info_map),
+                "stats_rows": _rows(stats_map),
                 "integrity": integrity,
                 "counts": counts,
                 "file_size": stat.st_size if stat else None,

@@ -347,7 +347,7 @@ def cmd_web(args: argparse.Namespace) -> int:
         )
         return 2
     try:
-        application = factory(str(project_path))
+        application = factory(str(project_path), readonly=args.readonly)
     except TypeError:
         application = factory()
     try:
@@ -497,6 +497,11 @@ def build_parser() -> argparse.ArgumentParser:
     web.add_argument("--host", default="127.0.0.1")
     web.add_argument("--port", type=int, default=8765)
     web.add_argument("--reload", action="store_true")
+    web.add_argument(
+        "--readonly",
+        action="store_true",
+        help="open the project read-only and hide edit controls",
+    )
     web.set_defaults(func=cmd_web)
 
     return parser

@@ -149,8 +149,9 @@ a:hover { text-decoration: underline; }
 
 /* --- tree ------------------------------------------------------------- */
 
-.tree, .tree ul { list-style: none; margin: 0; padding: 0; }
-.node-children { margin-left: 18px; border-left: 1px dashed var(--border); padding-left: 10px; }
+.tree, .tree ul { list-style: none; }
+.tree { margin: 0; padding: 0; }
+.tree .node-children { margin: 0 0 0 18px; padding: 0 0 0 10px; border-left: 1px dashed var(--border); }
 .node-row {
   display: flex;
   align-items: center;

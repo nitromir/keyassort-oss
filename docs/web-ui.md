@@ -6,14 +6,15 @@ built on the public `KapProject` API only and never touches SQLite directly.
 ## Run
 
 ```bash
-python -m keyassort.web.app path/to/project.kap
-# or
 ka web path/to/project.kap
+# equivalent:
+python -m keyassort.web.app path/to/project.kap
 ```
 
 Open <http://127.0.0.1:8765>. Options:
 
 ```bash
+ka web project.kap --port 8766 --readonly
 python -m keyassort.web.app project.kap --port 8766 --readonly
 ```
 

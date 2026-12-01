@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}keyassort{% endblock %} · keyassort-oss</title>
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/app.css?v={{ asset_version }}">
 </head>
 <body>
 <header class="topbar">
@@ -17,7 +17,7 @@
   <form class="nav-search" action="/search" method="get" role="search">
     <input type="search" name="q" placeholder="Фраза, группа…" aria-label="Глобальный поиск"
            value="{% if request.url.path == '/search' %}{{ request.query_params.get('q', '') }}{% endif %}">
-    <button type="submit">Найти</button>
+    <button class="btn" type="submit">Найти</button>
   </form>
   {% if readonly %}<span class="pill pill-warn" title="Изменения отключены">Только чтение</span>{% endif %}
 </header>
@@ -34,6 +34,6 @@
   <span class="mono">{{ kap_name }}</span>
   <span class="muted mono" title="{{ kap_path }}">{{ kap_path }}</span>
 </footer>
-<script src="/static/app.js" defer></script>
+<script src="/static/app.js?v={{ asset_version }}" defer></script>
 </body>
 </html>

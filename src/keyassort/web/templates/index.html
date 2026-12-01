@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Обзор{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Обзор проекта</h1>
+  <p class="muted mono">{{ kap_path }}</p>
+</div>
+
+<section class="cards">
+  {% for tab, data in counts.items() %}
+  <article class="card">
+    <h2>{{ data.label }}</h2>
+    <dl class="kv">
+      <dt>Группы</dt><dd>{{ data.groups|num }}</dd>
+      <dt>Фразы</dt><dd>{{ data.phrases|num }}</dd>
+    </dl>
+    <a class="btn" href="/tree?tab={{ tab }}">Открыть дерево</a>
+  </article>
+  {% endfor %}
+  <article class="card">
+    <h2>Файл</h2>
+    <dl class="kv">
+      <dt>Имя</dt><dd class="mono">{{ kap_name }}</dd>
+      <dt>Размер</dt><dd>{{ file_size|num if file_size is not none else "—" }} Б</dd>
+      <dt>Режим</dt><dd>{{ "только чтение" if readonly else "чтение и запись" }}</dd>
+    </dl>
+    {{ ui.export_links() }}
+  </article>
+</section>
+
+<section class="panel">
+  <h2>Целостность</h2>
+  {% if integrity.empty %}
+    <p class="muted">Проверка не вернула данных.</p>
+  {% else %}
+    <p>
+      {% if integrity.ok %}
+      <span class="pill pill-ok">База в порядке</span>
+      {% else %}
+      <span class="pill pill-error">Обнаружены проблемы</span>
+      {% endif %}
+    </p>
+    {% if integrity.problems %}
+    <ul class="problems">
+      {% for problem in integrity.problems %}<li>{{ problem }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+    <table class="table compact">
+      <tbody>
+        {% for row in integrity.rows %}
+        <tr><th>{{ row.label }}</th><td class="mono">{{ row.value }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% endif %}
+</section>
+
+<div class="grid-2">
+  <section class="panel">
+    <h2>Информация о проекте</h2>
+    {% if info_rows %}
+    <table class="table compact">
+      <tbody>
+        {% for row in info_rows %}
+        <tr><th>{{ row.label }}</th><td class="mono">{{ row.value }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="muted">Нет данных.</p>
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <h2>Статистика</h2>
+    {% if stats_rows %}
+    <table class="table compact">
+      <tbody>
+        {% for row in stats_rows %}
+        <tr><th>{{ row.label }}</th><td class="mono">{{ row.value }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="muted">Нет данных.</p>
+    {% endif %}
+  </section>
+</div>
+
+<section class="panel">
+  <h2>Быстрые действия</h2>
+  <div class="row-actions">
+    <a class="btn" href="/tree?tab=results">Результаты</a>
+    <a class="btn" href="/tree?tab=clusters">Кластеры</a>
+    <a class="btn" href="/search">Поиск</a>
+    <a class="btn btn-ghost" href="/export.csv">Экспорт всех фраз в CSV</a>
+    <a class="btn btn-ghost" href="/export.xlsx">Экспорт всех фраз в XLSX</a>
+  </div>
+</section>
+{% endblock %}

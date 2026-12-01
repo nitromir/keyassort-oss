@@ -1,0 +1,43 @@
+{# Reusable UI macros. #}
+
+{% macro group_url(group_id, tab) %}/groups/{{ group_id }}{% if tab and tab != 'results' %}?tab={{ tab }}{% endif %}{% endmacro %}
+
+{% macro tree_node(item, depth, tab) %}
+<li class="node">
+  <div class="node-row" style="--depth: {{ depth }}">
+    <a class="node-name" href="{{ group_url(item.id, tab) }}">{{ item.name or "Без названия" }}</a>
+    <span class="badge" title="Фраз в группе">{{ item.count|num }}</span>
+    <span class="node-id mono muted">#{{ item.id }}</span>
+  </div>
+  {% if item.children %}
+  <ul class="node-children">
+    {% for child in item.children %}{{ tree_node(child, depth + 1, tab) }}{% endfor %}
+  </ul>
+  {% endif %}
+</li>
+{% endmacro %}
+
+{% macro group_select(name, options, selected, label) %}
+<select name="{{ name }}" aria-label="{{ label }}">
+  <option value="0"{% if not selected %} selected{% endif %}>— корень —</option>
+  {% for option in options %}
+  <option value="{{ option.id }}"{% if option.id == selected %} selected{% endif %}>{{ '—' * option.depth }} {{ option.name }}</option>
+  {% endfor %}
+</select>
+{% endmacro %}
+
+{% macro group_picker(options) %}
+<select name="new_group_id" aria-label="Целевая группа" required>
+  {% for option in options %}
+  <option value="{{ option.id }}">{{ '—' * option.depth }} {{ option.name }} (#{{ option.id }})</option>
+  {% endfor %}
+</select>
+{% endmacro %}
+
+{% macro export_links(group_id=None) %}
+<div class="export">
+  <span class="muted">Экспорт{% if group_id %} группы{% endif %}:</span>
+  <a class="btn btn-ghost" href="/export.csv{% if group_id %}?group_id={{ group_id }}{% endif %}">CSV</a>
+  <a class="btn btn-ghost" href="/export.xlsx{% if group_id %}?group_id={{ group_id }}{% endif %}">XLSX</a>
+</div>
+{% endmacro %}

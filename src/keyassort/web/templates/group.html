@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% import "macros.html" as ui %}
+{% block title %}{{ group.name or "Группа" }}{% endblock %}
+{% block content %}
+
+<nav class="crumbs">
+  <a href="/tree?tab={{ tab }}">Дерево · {{ tab_label }}</a>
+  {% for crumb in breadcrumbs %}
+  <span class="sep">/</span>
+  <a href="{{ ui.group_url(crumb.id, tab) }}">{{ crumb.name or ("Группа " ~ crumb.id) }}</a>
+  {% endfor %}
+  <span class="sep">/</span>
+  <span class="current">{{ group.name or ("Группа " ~ group.id) }}</span>
+</nav>
+
+<div class="page-head">
+  <h1>{{ group.name or "Без названия" }} <span class="mono muted">#{{ group.id }}</span></h1>
+  <p class="muted">
+    Родитель: {% if parent %}<a href="{{ ui.group_url(parent.id, tab) }}">{{ parent.name or parent.id }}</a>{% else %}корень{% endif %}
+    · Фраз: {{ group.count|num }}
+    · Вкладка: {{ tab_label }}
+    {% if group.language %}· Язык: {{ group.language }}{% endif %}
+  </p>
+  {{ ui.export_links(export_group_id) }}
+</div>
+
+{% if not readonly %}
+<div class="grid-2">
+  <section class="panel">
+    <h2>Переименовать</h2>
+    <form class="form-inline" method="post" action="/groups/{{ group.id }}/rename">
+      <input type="hidden" name="next" value="{{ back_url }}">
+      <input type="hidden" name="tab" value="{{ tab }}">
+      <input type="text" name="name" value="{{ group.name }}" required maxlength="500" aria-label="Новое название">
+      <button class="btn" type="submit">Сохранить</button>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>Переместить</h2>
+    <form class="form-inline" method="post" action="/groups/{{ group.id }}/move">
+      <input type="hidden" name="next" value="{{ back_url }}">
+      <input type="hidden" name="tab" value="{{ tab }}">
+      {{ ui.group_select("new_parent_id", group_options, group.parent_id, "Новый родитель") }}
+      <button class="btn" type="submit">Переместить</button>
+    </form>
+  </section>
+</div>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Действия</h2>
+  </div>
+  <div class="row-actions">
+    <form class="form-inline" method="post" action="/groups" >
+      <input type="hidden" name="parent_id" value="{{ group.id }}">
+      <input type="hidden" name="tab" value="{{ tab }}">
+      <input type="hidden" name="next" value="{{ back_url }}">
+      <label>Новая подгруппа
+        <input type="text" name="name" required maxlength="500" placeholder="Название подгруппы">
+      </label>
+      <button class="btn" type="submit">Создать</button>
+    </form>
+
+    <form class="form-inline" method="post" action="/groups/{{ group.id }}/delete"
+          data-confirm="Удалить группу «{{ group.name }}»?">
+      <input type="hidden" name="next" value="{% if parent %}{{ ui.group_url(parent.id, tab) }}{% else %}/tree?tab={{ tab }}{% endif %}">
+      <input type="hidden" name="tab" value="{{ tab }}">
+      <label class="check">
+        <input type="checkbox" name="recursive" value="1">
+        вместе с подгруппами и фразами
+      </label>
+      <button class="btn btn-danger" type="submit">Удалить группу</button>
+    </form>
+  </div>
+</section>
+
+{% if tab == "results" %}
+<section class="panel">
+  <h2>Добавить фразу</h2>
+  <form class="form-inline" method="post" action="/phrases">
+    <input type="hidden" name="group_id" value="{{ group.id }}">
+    <input type="hidden" name="next" value="{{ back_url }}">
+    <input type="text" name="text" required maxlength="2000" placeholder="Текст фразы" class="grow">
+    <button class="btn btn-primary" type="submit">Добавить</button>
+  </form>
+</section>
+{% else %}
+<p class="muted">Фразы кластеров доступны только для чтения; редактирование выполняется на вкладке «Результаты».</p>
+{% endif %}
+{% endif %}
+
+{% if children %}
+<section class="panel">
+  <h2>Подгруппы ({{ children|length }})</h2>
+  <ul class="plain-list">
+    {% for child in children %}
+    <li>
+      <a href="{{ ui.group_url(child.id, tab) }}">{{ child.name or ("Группа " ~ child.id) }}</a>
+      <span class="badge">{{ child.count|num }}</span>
+      <span class="mono muted">#{{ child.id }}</span>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+{% include "partials/phrase_table.html" %}
+{% endblock %}

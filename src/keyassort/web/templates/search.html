@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Поиск{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Глобальный поиск</h1>
+  <p class="muted">Поиск по названиям групп и текстам фраз во всех вкладках.</p>
+</div>
+
+<section class="panel">
+  <form class="form-inline" method="get" action="/search">
+    <input type="search" name="q" value="{{ query }}" placeholder="Например: купить окна" class="grow" aria-label="Поисковый запрос">
+    <button class="btn btn-primary" type="submit">Найти</button>
+  </form>
+</section>
+
+{% if query %}
+<section class="panel">
+  <h2>Группы <span class="muted">({{ groups|length }})</span></h2>
+  {% if groups %}
+  <ul class="plain-list">
+    {% for item in groups %}
+    <li>
+      <a href="{{ ui.group_url(item.id, item.tab) }}">{{ item.name or ("Группа " ~ item.id) }}</a>
+      <span class="pill">{{ tab_labels[item.tab] if item.tab in tab_labels else item.tab }}</span>
+      <span class="badge">{{ item.count|num }}</span>
+      <span class="mono muted">#{{ item.id }}</span>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">Группы не найдены.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>Фразы <span class="muted">({{ phrases|length }}{% if truncated %}+{% endif %})</span></h2>
+  {% if phrases %}
+  <table class="table">
+    <thead>
+      <tr><th class="col-id">ID</th><th>Фраза</th><th class="col-id">Группа</th><th class="col-num">Частота</th></tr>
+    </thead>
+    <tbody>
+      {% for phrase in phrases %}
+      <tr>
+        <td class="mono muted">{{ phrase.id }}</td>
+        <td class="phrase">{{ phrase.text }}</td>
+        <td class="mono">{% if phrase.group_id %}<a href="/groups/{{ phrase.group_id }}">#{{ phrase.group_id }}</a>{% endif %}</td>
+        <td class="col-num">{% if phrase.frequency is not none %}{{ phrase.frequency|num }}{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if truncated %}
+  <p class="muted">Показаны первые {{ limit|num }} совпадений.</p>
+  {% endif %}
+  {% else %}
+  <p class="muted">Фразы не найдены.</p>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

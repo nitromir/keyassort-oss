@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}keyassort{% endblock %} · keyassort-oss</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/">keyassort<span>oss</span></a>
+  <nav class="nav">
+    <a href="/" class="{% if active == 'overview' %}active{% endif %}">Обзор</a>
+    <a href="/tree?tab=results" class="{% if active == 'tree' %}active{% endif %}">Дерево</a>
+    <a href="/search" class="{% if active == 'search' %}active{% endif %}">Поиск</a>
+  </nav>
+  <form class="nav-search" action="/search" method="get" role="search">
+    <input type="search" name="q" placeholder="Фраза, группа…" aria-label="Глобальный поиск"
+           value="{% if request.url.path == '/search' %}{{ request.query_params.get('q', '') }}{% endif %}">
+    <button type="submit">Найти</button>
+  </form>
+  {% if readonly %}<span class="pill pill-warn" title="Изменения отключены">Только чтение</span>{% endif %}
+</header>
+
+{% if flash %}
+<div class="flash flash-{{ flash.kind }}" role="status" data-flash>{{ flash.message }}</div>
+{% endif %}
+
+<main class="page">
+{% block content %}{% endblock %}
+</main>
+
+<footer class="footer">
+  <span class="mono">{{ kap_name }}</span>
+  <span class="muted mono" title="{{ kap_path }}">{{ kap_path }}</span>
+</footer>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

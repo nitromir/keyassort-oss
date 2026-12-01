@@ -1,0 +1,67 @@
+# Web UI
+
+Local, single-project, server-rendered interface for a `.kap` project. It is
+built on the public `KapProject` API only and never touches SQLite directly.
+
+## Run
+
+```bash
+python -m keyassort.web.app path/to/project.kap
+# or
+ka web path/to/project.kap
+```
+
+Open <http://127.0.0.1:8765>. Options:
+
+```bash
+python -m keyassort.web.app project.kap --port 8766 --readonly
+```
+
+`--readonly` opens the project without write access: all forms disappear and
+every `POST` answers `403`. The server binds to `127.0.0.1` by default, has no
+authentication and serves no external assets, so it works fully offline.
+
+## What the UI does
+
+| Page | Route | Notes |
+| --- | --- | --- |
+| Overview | `GET /` | project path, group/phrase counts, integrity report, exports |
+| Tree | `GET /tree?tab=results\|clusters` | both tabs, nested groups, create group |
+| Group | `GET /groups/{id}` | name, parent, phrase count, subgroups, phrase table |
+| Phrase table | `GET /groups/{id}/phrases` | pagination (`page`, `limit`), in-group search (`search`) |
+| Global search | `GET /search?q=` | matches group names and phrase texts |
+| Export | `GET /export.csv`, `GET /export.xlsx` | optional `group_id` |
+
+Write operations are `POST` + redirect (`303`): `POST /groups`,
+`POST /groups/{id}/rename`, `POST /groups/{id}/move`,
+`POST /groups/{id}/delete`, `POST /phrases`, `POST /phrases/{id}/delete`,
+`POST /phrases/{id}/move`. The result is reported through a flash message
+(success or error) on the following page.
+
+Destructive forms ask for confirmation in the browser. `delete_group` without
+the "recursive" checkbox refuses to remove a non-empty group — the error is
+shown as a flash message and nothing is deleted.
+
+## Behaviour details
+
+- Every page is rendered on the server with Jinja2; the only JavaScript is a
+  small local file that adds confirmation dialogs and refreshes the phrase
+  table in place. Without JavaScript the same URLs return full pages.
+- Pagination and search links return a full page unless the request is a
+  fragment request (`X-Requested-With: fetch`, `HX-Request: true` or
+  `?fragment=1`), in which case the phrase-table fragment is returned.
+- Core errors are converted into an error page or a flash message with the
+  original text, never an unhandled `500`.
+- Exports are written to a temporary file and streamed; the file is deleted
+  after the response.
+
+## Tests
+
+```bash
+PYTHONPATH=src python -m pytest tests/test_web.py -q
+```
+
+The tests copy a real `.kap` project to a temporary directory and never modify
+the source. Set `KEYASSORT_TEST_KAP=/path/to/project.kap` to choose the sample;
+otherwise `examples/bozzone.kap`, `docs/keyword-research/bozzone.kap` and
+`../vikna-apk/docs/keyword-research/bozzone.kap` are probed.

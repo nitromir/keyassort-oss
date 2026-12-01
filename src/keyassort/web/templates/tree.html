@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Дерево · {{ tab_label }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Дерево групп</h1>
+  <p class="muted">Всего групп: {{ total_groups|num }}, глубина: {{ max_depth }}</p>
+</div>
+
+<nav class="tabs">
+  {% for tab in tabs %}
+  <a href="/tree?tab={{ tab }}" class="tab {% if tab == request.query_params.get('tab', 'results') %}active{% endif %}">{{ tab_labels[tab] }}</a>
+  {% endfor %}
+</nav>
+
+{% if not readonly %}
+<section class="panel">
+  <h2>Создать группу</h2>
+  <form class="form-inline" method="post" action="/groups">
+    <input type="hidden" name="tab" value="{{ tab }}">
+    <input type="hidden" name="next" value="/tree?tab={{ tab }}">
+    <label>Название
+      <input type="text" name="name" required maxlength="500" placeholder="Новая группа">
+    </label>
+    <label>Родитель
+      {{ ui.group_select("parent_id", group_options, 0, "Родительская группа") }}
+    </label>
+    <button class="btn btn-primary" type="submit">Создать</button>
+  </form>
+</section>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>{{ tab_label }}</h2>
+    {{ ui.export_links() }}
+  </div>
+  {% if nodes %}
+  <ul class="tree">
+    {% for item in nodes %}{{ ui.tree_node(item, 0, tab) }}{% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">В этой вкладке нет групп.</p>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Ошибка {{ status }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Ошибка {{ status }}</h1>
+</div>
+<section class="panel">
+  <p class="error-text">{{ message }}</p>
+  <div class="row-actions">
+    <a class="btn" href="/">На главную</a>
+    <a class="btn btn-ghost" href="/tree?tab=results">К дереву</a>
+    <button class="btn btn-ghost" type="button" onclick="history.back()">Назад</button>
+  </div>
+</section>
+{% endblock %}

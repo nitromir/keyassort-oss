@@ -1,0 +1,81 @@
+{% set ctx = phrases_ctx %}
+{% set back = ctx.base_url ~ "?page=" ~ ctx.page ~ "&limit=" ~ ctx.limit ~ ctx.tab_query %}{% if ctx.search %}{% set back = back ~ "&search=" ~ (ctx.search|urlencode) %}{% endif %}
+<div id="phrases-panel" class="panel" data-base="{{ ctx.base_url }}">
+  <div class="panel-head">
+    <h2>Фразы
+      <span class="muted">
+        {% if ctx.search %}найдено на странице: {{ ctx.phrases|length }}{% else %}всего: {{ ctx.total|num }}{% endif %}
+      </span>
+    </h2>
+    <form class="form-inline js-fragment" method="get" action="{{ ctx.base_url }}" data-target="#phrases-panel">
+      <input type="hidden" name="limit" value="{{ ctx.limit }}">
+      {% if ctx.tab_query %}<input type="hidden" name="tab" value="{{ group.tab }}">{% endif %}
+      <input type="search" name="search" value="{{ ctx.search }}" placeholder="Поиск в группе" aria-label="Поиск в группе">
+      <button class="btn" type="submit">Искать</button>
+      {% if ctx.search %}
+      <a class="btn btn-ghost" href="{{ ctx.base_url }}?limit={{ ctx.limit }}{{ ctx.tab_query }}" data-fragment-link>Сбросить</a>
+      {% endif %}
+    </form>
+  </div>
+
+  {% if ctx.search %}
+  <p class="muted">Фильтр: «{{ ctx.search }}»</p>
+  {% endif %}
+
+  {% if ctx.phrases %}
+  <table class="table">
+    <thead>
+      <tr>
+        <th class="col-id">ID</th>
+        <th>Фраза</th>
+        <th class="col-num">Частота</th>
+        {% if not readonly and ctx.editable %}<th class="col-actions">Действия</th>{% endif %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for phrase in ctx.phrases %}
+      <tr>
+        <td class="mono muted">{{ phrase.id }}</td>
+        <td class="phrase">{{ phrase.text }}</td>
+        <td class="col-num">{% if phrase.frequency is not none %}{{ phrase.frequency|num }}{% endif %}</td>
+        {% if not readonly and ctx.editable %}
+        <td class="col-actions">
+          <form class="inline" method="post" action="/phrases/{{ phrase.id }}/delete"
+                data-confirm="Удалить фразу «{{ phrase.text }}»?">
+            <input type="hidden" name="group_id" value="{{ ctx.group.id }}">
+            <input type="hidden" name="next" value="{{ back }}">
+            <button class="btn btn-danger btn-sm" type="submit">Удалить</button>
+          </form>
+          <form class="inline" method="post" action="/phrases/{{ phrase.id }}/move">
+            <input type="hidden" name="group_id" value="{{ ctx.group.id }}">
+            <input type="hidden" name="next" value="{{ back }}">
+            <input class="input-id" type="number" name="new_group_id" min="1" required
+                   placeholder="ID группы" aria-label="ID целевой группы" title="ID целевой группы">
+            <button class="btn btn-sm" type="submit" title="Переместить в группу">→</button>
+          </form>
+        </td>
+        {% endif %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">{% if ctx.search %}Ничего не найдено.{% else %}В группе нет фраз.{% endif %}</p>
+  {% endif %}
+
+  <nav class="pager" aria-label="Постраничная навигация">
+    {% if ctx.has_prev %}
+    <a class="btn btn-ghost" data-fragment-link
+       href="{{ ctx.base_url }}?page={{ ctx.page - 1 }}&limit={{ ctx.limit }}{{ ctx.tab_query }}{% if ctx.search %}&search={{ ctx.search|urlencode }}{% endif %}">← Назад</a>
+    {% else %}
+    <span class="btn btn-ghost disabled">← Назад</span>
+    {% endif %}
+    <span class="muted">Страница {{ ctx.page }}{% if not ctx.search and ctx.total %} из {{ ((ctx.total - 1) // ctx.limit) + 1 if ctx.total else 1 }}{% endif %}</span>
+    {% if ctx.has_next %}
+    <a class="btn btn-ghost" data-fragment-link
+       href="{{ ctx.base_url }}?page={{ ctx.page + 1 }}&limit={{ ctx.limit }}{{ ctx.tab_query }}{% if ctx.search %}&search={{ ctx.search|urlencode }}{% endif %}">Вперёд →</a>
+    {% else %}
+    <span class="btn btn-ghost disabled">Вперёд →</span>
+    {% endif %}
+  </nav>
+</div>

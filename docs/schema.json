@@ -1,0 +1,1967 @@
+{
+  "format": "keyassort-kap",
+  "format_version": 1,
+  "description": "Schema map of a KeyAssort .kap keyword-research project (SQLite 3 container).",
+  "source": {
+    "file": "bozzone.kap",
+    "bytes": 51060736,
+    "keyassort_version": "3.2.5",
+    "properties_version_project_db": "16",
+    "sqlite_library_used_for_analysis": "3.50.4",
+    "sha256": "0497d374ddadb9e79973daf775391f4cf349a25634f41cc381deb4e3b37780d8"
+  },
+  "container": {
+    "magic": "SQLite format 3 (16 bytes, NUL-terminated)",
+    "page_size": 4096,
+    "page_count": 12466,
+    "text_encoding": "UTF-8",
+    "journal_mode": "delete",
+    "auto_vacuum": 0,
+    "user_version": 0,
+    "application_id": 0,
+    "schema_version": 41,
+    "write_version": 1,
+    "read_version": 1,
+    "freelist_count": 0,
+    "has_views": false,
+    "has_triggers": false
+  },
+  "crypto": {
+    "algorithm": "AES-128-CBC",
+    "padding": "PKCS7",
+    "key_hex": "63377044486334434a36000000000000",
+    "key_ascii": "c7pDHc4CJ6",
+    "key_padding": "6 NUL bytes appended to reach the 16-byte AES-128 key size",
+    "iv_ascii": "karatedoshotokan",
+    "encoding": "base64 (standard alphabet, with padding)",
+    "deterministic": true,
+    "note": "Fixed key and IV: identical plaintext always yields identical ciphertext, so the same blob appears in every table that stores that text.",
+    "encrypted_columns": [
+      "Clusters.Name",
+      "Phrases.Phrase",
+      "ParValueImp.Phrase",
+      "ResTable.NameGroup",
+      "ResTable.Phrase"
+    ],
+    "plaintext_columns": [
+      "Tabs.Name",
+      "Properties.*",
+      "ColumnsSettings.*",
+      "ColumnsSettingsByTabs.*",
+      "UrlsAll.url",
+      "UrlsAll.host",
+      "UrlsAll.LocalPath",
+      "UrlsAll.Protocol",
+      "Log.*",
+      "ParValueImp.P_S1..P_S10",
+      "ParValueImp.P_N*Date",
+      "ResTable.Comment",
+      "StopWords.Name",
+      "StopWordsTab.Name",
+      "PhraseYandexIds.Device",
+      "PhraseYandexIds.IdTime"
+    ]
+  },
+  "enums": {
+    "ResTable.isGroup": {
+      "0": "phrase leaf",
+      "1": "group"
+    },
+    "Tabs.TypeTab": {
+      "0": "clusters tab (owns Clusters/Phrases)",
+      "1": "results tab (owns ResTable)"
+    },
+    "idTab": {
+      "1": "clusters tab",
+      "2": "results tab"
+    },
+    "Phrases.Cluster": {
+      "-1": "ungrouped, points at the Clusters sentinel row"
+    },
+    "SprUrls.SearchSystem": {
+      "1": "Yandex",
+      "2": "Google"
+    },
+    "ParValueImp.P_S1": {
+      "Low": "low competition",
+      "Medium": "medium",
+      "High": "high",
+      "": "unknown"
+    },
+    "GeoMatches*": {
+      "255": "not computed",
+      "0-100": "percent"
+    },
+    "BackColor": {
+      "-1": "no fill",
+      "other": "signed ARGB int"
+    },
+    "idUrlSite/TargetURLId": {
+      "-1": "none",
+      "other": "UrlsAll.id"
+    }
+  },
+  "tables": [
+    {
+      "name": "Clusters",
+      "role": "clusters-tree",
+      "row_count_sample": 565,
+      "columns": [
+        {
+          "name": "Id",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "Cluster id. -1 is the reserved 'НЕ СГРУППИРОВАНО' sentinel row."
+        },
+        {
+          "name": "ParentID",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Parent cluster id; 0 = root level."
+        },
+        {
+          "name": "Name",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "aes-base64",
+          "semantics": "Cluster name ciphertext."
+        },
+        {
+          "name": "Visible",
+          "type": "BOOLEAN",
+          "notnull": false,
+          "default": "1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Tree visibility, 0/1."
+        },
+        {
+          "name": "BackColor",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "-1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Signed ARGB colour, -1 = no fill."
+        },
+        {
+          "name": "PhraseID",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Phrases.Id of the cluster key phrase, 0 = none."
+        },
+        {
+          "name": "Disabled",
+          "type": "BOOLEAN",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0/1, excluded from export when 1."
+        },
+        {
+          "name": "idUrlSite",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "-1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "UrlsAll.id of the cluster target URL, -1 = none."
+        },
+        {
+          "name": "idTab",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Tabs.id of the owning tab (1 = clusters tab)."
+        },
+        {
+          "name": "StrongClustering",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Cluster strength level; 0 on the sentinel, 2..3 observed."
+        },
+        {
+          "name": "SortOrder",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Sibling order; duplicates occur at ParentID=0."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idxTabClusters",
+          "unique": false,
+          "origin": "c"
+        },
+        {
+          "name": "ind_parcluster",
+          "unique": false,
+          "origin": "c"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "ListUrls",
+      "role": "url-list",
+      "row_count_sample": 1,
+      "columns": [
+        {
+          "name": "id_url",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "UrlsAll.id pinned into the list view."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idxIdUListUrls",
+          "unique": false,
+          "origin": "c"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "ParValueImp",
+      "role": "phrase-metrics",
+      "row_count_sample": 13889,
+      "columns": [
+        {
+          "name": "ID",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "Phrases.Id, 1:1 mirror."
+        },
+        {
+          "name": "Phrase",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "aes-base64",
+          "semantics": "Duplicate of Phrases.Phrase, identical ciphertext."
+        },
+        {
+          "name": "P_S1",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Competition: Low/Medium/High/''."
+        },
+        {
+          "name": "P_S2",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Market: ISO-3166 alpha-2 country code."
+        },
+        {
+          "name": "P_S3",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Language: ISO-639-1 code."
+        },
+        {
+          "name": "P_S4",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Vertical / niche label."
+        },
+        {
+          "name": "P_S5",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Reserved, empty."
+        },
+        {
+          "name": "P_S6",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Reserved, empty."
+        },
+        {
+          "name": "P_S7",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Reserved, empty."
+        },
+        {
+          "name": "P_S8",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Reserved, empty."
+        },
+        {
+          "name": "P_S9",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Reserved, empty."
+        },
+        {
+          "name": "P_S10",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Reserved, empty."
+        },
+        {
+          "name": "P_N1",
+          "type": "REAL",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Min search volume."
+        },
+        {
+          "name": "P_N2",
+          "type": "REAL",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Max search volume."
+        },
+        {
+          "name": "P_N3",
+          "type": "REAL",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Competition index, 0..100."
+        },
+        {
+          "name": "P_N4",
+          "type": "REAL",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "CPC, decimal."
+        },
+        {
+          "name": "P_N5",
+          "type": "REAL",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Reserved, 0."
+        },
+        {
+          "name": "P_N6",
+          "type": "REAL",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Reserved, 0."
+        },
+        {
+          "name": "P_N7",
+          "type": "REAL",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Reserved, 0."
+        },
+        {
+          "name": "P_N8",
+          "type": "REAL",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Reserved, 0."
+        },
+        {
+          "name": "P_N9",
+          "type": "REAL",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Reserved, 0."
+        },
+        {
+          "name": "P_N10",
+          "type": "REAL",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Reserved, 0."
+        },
+        {
+          "name": "P_N1Date",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "'1900-01-01 00:00:00'",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": ""
+        },
+        {
+          "name": "P_N2Date",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "'1900-01-01 00:00:00'",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": ""
+        },
+        {
+          "name": "P_N3Date",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "'1900-01-01 00:00:00'",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": ""
+        },
+        {
+          "name": "P_N4Date",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "'1900-01-01 00:00:00'",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": ""
+        },
+        {
+          "name": "P_N5Date",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "'1900-01-01 00:00:00'",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": ""
+        },
+        {
+          "name": "P_N6Date",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "'1900-01-01 00:00:00'",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": ""
+        },
+        {
+          "name": "P_N7Date",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "'1900-01-01 00:00:00'",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": ""
+        },
+        {
+          "name": "P_N8Date",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "'1900-01-01 00:00:00'",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": ""
+        },
+        {
+          "name": "P_N9Date",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "'1900-01-01 00:00:00'",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": ""
+        },
+        {
+          "name": "P_N10Date",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "'1900-01-01 00:00:00'",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": ""
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "name": "Phrases",
+      "role": "phrase-store",
+      "row_count_sample": 13889,
+      "columns": [
+        {
+          "name": "Id",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "Phrase id."
+        },
+        {
+          "name": "Phrase",
+          "type": "TEXT",
+          "notnull": false,
+          "default": null,
+          "pk": 0,
+          "encrypted": "aes-base64",
+          "semantics": "Phrase text ciphertext."
+        },
+        {
+          "name": "Cluster",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Clusters.Id of the owning cluster; -1 = ungrouped."
+        },
+        {
+          "name": "Visible",
+          "type": "BOOLEAN",
+          "notnull": false,
+          "default": "1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0/1; 0 for every phrase placed in ResTable."
+        },
+        {
+          "name": "Marker",
+          "type": "BOOLEAN",
+          "notnull": false,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Bookmark flag."
+        },
+        {
+          "name": "BackColor",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "-1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Signed ARGB colour, -1 = no fill."
+        },
+        {
+          "name": "Disabled",
+          "type": "BOOLEAN",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0/1."
+        },
+        {
+          "name": "CntMainPage_Y",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Main pages found in Yandex."
+        },
+        {
+          "name": "CntMainPage_G",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Main pages found in Google."
+        },
+        {
+          "name": "idTab",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Tabs.id of the owning tab (1 = clusters tab)."
+        },
+        {
+          "name": "idKK",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "External keyword id (KeyCollector), 0 = none."
+        },
+        {
+          "name": "idUrlRelevantPage_Y",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "RelevantURL.id for Yandex, -1/0 = none."
+        },
+        {
+          "name": "idUrlRelevantPage_G",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "RelevantURL.id for Google, -1/0 = none."
+        },
+        {
+          "name": "SortOrder",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Order inside the cluster, 1-based in the sample."
+        },
+        {
+          "name": "GeoMatchesYandex",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "255",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Geo-dependency percent, 255 = not computed."
+        },
+        {
+          "name": "GeoMatchesGoogle",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "255",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Geo-dependency percent, 255 = not computed."
+        },
+        {
+          "name": "TargetURLId",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "-1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "UrlsAll.id of the phrase target URL, -1 = none."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idxTabPhrases",
+          "unique": false,
+          "origin": "c"
+        },
+        {
+          "name": "ind_cluster",
+          "unique": false,
+          "origin": "c"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "Properties",
+      "role": "project-settings",
+      "row_count_sample": 45,
+      "columns": [
+        {
+          "name": "PropertyName",
+          "type": "TEXT",
+          "notnull": true,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "Setting key."
+        },
+        {
+          "name": "PropertyValue",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Setting value, plain text."
+        },
+        {
+          "name": "Description",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Optional human description, plain text."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "sqlite_autoindex_Properties_1",
+          "unique": true,
+          "origin": "pk"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "ResTable",
+      "role": "results-tree",
+      "row_count_sample": 12708,
+      "columns": [
+        {
+          "name": "parentID",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Parent group id in ResTable; 0 = root."
+        },
+        {
+          "name": "isGroup",
+          "type": "BOOLEAN",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "1 = group, 0 = phrase leaf."
+        },
+        {
+          "name": "NameGroup",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "aes-base64",
+          "semantics": "Group name ciphertext; '' on phrase rows."
+        },
+        {
+          "name": "Phrase",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "aes-base64",
+          "semantics": "Group: copy of NameGroup (may be ''); phrase row: copy of Phrases.Phrase."
+        },
+        {
+          "name": "PhraseID",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0 on groups, Phrases.Id on phrase rows."
+        },
+        {
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "Row id."
+        },
+        {
+          "name": "BackColor",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "-1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Signed ARGB colour, -1 = no fill."
+        },
+        {
+          "name": "Disabled",
+          "type": "BOOLEAN",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0/1."
+        },
+        {
+          "name": "SortOrder",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Sibling order; unique and contiguous per parent in the sample, 0- or 1-based."
+        },
+        {
+          "name": "idUrlSite",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "-1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "UrlsAll.id of the group target URL, -1 = none."
+        },
+        {
+          "name": "idTab",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "2",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Tabs.id of the owning tab (2 = results tab)."
+        },
+        {
+          "name": "Comment",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Free text, plain, empty in the sample."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idxTabResTable",
+          "unique": false,
+          "origin": "c"
+        },
+        {
+          "name": "idxPhraseID",
+          "unique": false,
+          "origin": "c"
+        },
+        {
+          "name": "idxParID",
+          "unique": false,
+          "origin": "c"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "ColumnsSettings",
+      "role": "column-registry",
+      "row_count_sample": 15,
+      "columns": [
+        {
+          "name": "ParamName",
+          "type": "TEXT",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Legacy display label."
+        },
+        {
+          "name": "ParamType",
+          "type": "TEXT",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "'строковое' or 'числовое'."
+        },
+        {
+          "name": "NameIn",
+          "type": "TEXT",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Data column name; unique."
+        },
+        {
+          "name": "ParamNameNew",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Current display label."
+        },
+        {
+          "name": "GrOper",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Group operation expression."
+        },
+        {
+          "name": "prImp",
+          "type": "BOOLEAN",
+          "notnull": true,
+          "default": "1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "1 = column is filled by the importer."
+        },
+        {
+          "name": "WSType",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Wordstat value type."
+        },
+        {
+          "name": "Position",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Display order."
+        },
+        {
+          "name": "Visible",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Default visibility."
+        },
+        {
+          "name": "ColumnType",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Cell renderer id (0 numeric, 1 text, 2 phrase)."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "IdxUniqueColumnsSettings",
+          "unique": true,
+          "origin": "c"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "SprUrls",
+      "role": "serp-snapshot",
+      "row_count_sample": 278000,
+      "columns": [
+        {
+          "name": "id_phrase",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Phrases.Id."
+        },
+        {
+          "name": "npp",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "SERP position 1..20."
+        },
+        {
+          "name": "id_url",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "UrlsAll.id."
+        },
+        {
+          "name": "nps",
+          "type": "BOOLEAN",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0/1 flag."
+        },
+        {
+          "name": "prSpectr",
+          "type": "BOOLEAN",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0/1 'present in spectrum' flag."
+        },
+        {
+          "name": "prNewRes",
+          "type": "BOOLEAN",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0/1 'new result' flag."
+        },
+        {
+          "name": "Disabled",
+          "type": "BOOLEAN",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0/1."
+        },
+        {
+          "name": "SearchSystem",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "1 = Yandex, 2 = Google."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idxSS",
+          "unique": false,
+          "origin": "c"
+        },
+        {
+          "name": "idxIdUSprUrls",
+          "unique": false,
+          "origin": "c"
+        },
+        {
+          "name": "idxIdP",
+          "unique": false,
+          "origin": "c"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "UrlsAll",
+      "role": "url-directory",
+      "row_count_sample": 132301,
+      "columns": [
+        {
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "URL id."
+        },
+        {
+          "name": "url",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Full URL, plain text."
+        },
+        {
+          "name": "host",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "URL host, plain text."
+        },
+        {
+          "name": "LocalPath",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Path and query, plain text."
+        },
+        {
+          "name": "Protocol",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "'https' or 'http'."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idxUrl",
+          "unique": true,
+          "origin": "c"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "Tabs",
+      "role": "tab-registry",
+      "row_count_sample": 2,
+      "columns": [
+        {
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "Tab id referenced by idTab columns."
+        },
+        {
+          "name": "Name",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Tab caption, plain text."
+        },
+        {
+          "name": "TypeTab",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0 = clusters tab, 1 = results tab."
+        },
+        {
+          "name": "URLforClustering",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Base URL for SERP clustering, plain text."
+        },
+        {
+          "name": "Disabled",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0/1."
+        },
+        {
+          "name": "Position",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Tab order."
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "name": "PhrasesWordstat",
+      "role": "wordstat-tree",
+      "row_count_sample": 698,
+      "columns": [
+        {
+          "name": "Id",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "Child Phrases.Id."
+        },
+        {
+          "name": "ParentId",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Parent Phrases.Id."
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "name": "Log",
+      "role": "application-log",
+      "row_count_sample": 1000,
+      "columns": [
+        {
+          "name": "Id",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "Log row id."
+        },
+        {
+          "name": "Message",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Log message, plain text."
+        },
+        {
+          "name": "Proxy",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Proxy used, plain text."
+        },
+        {
+          "name": "Time",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Timestamp dd.MM.yyyy HH:mm:ss."
+        },
+        {
+          "name": "Version",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Application version."
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "name": "PositionColumnsSettings",
+      "role": "position-config",
+      "row_count_sample": 0,
+      "columns": [
+        {
+          "name": "NameIn",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Column name; unique."
+        },
+        {
+          "name": "ParsingType",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Position source."
+        },
+        {
+          "name": "URL",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Target URL."
+        },
+        {
+          "name": "Subdomain",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0/1 include subdomains."
+        },
+        {
+          "name": "TOP",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "SERP depth."
+        },
+        {
+          "name": "GoogleDomain",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Google domain."
+        },
+        {
+          "name": "RegionId",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Region id."
+        },
+        {
+          "name": "Language",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Language filter."
+        },
+        {
+          "name": "Device",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Device type."
+        },
+        {
+          "name": "AdvancedColumnMode",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0/1."
+        },
+        {
+          "name": "UrlMatchMode",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "URL match mode."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "IdxUniquePosSet",
+          "unique": true,
+          "origin": "c"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "Positions",
+      "role": "position-history",
+      "row_count_sample": 0,
+      "columns": [
+        {
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "Row id."
+        },
+        {
+          "name": "PhraseId",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Phrases.Id."
+        },
+        {
+          "name": "NameIn",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Column name."
+        },
+        {
+          "name": "Date",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "'1900-01-01'",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Snapshot date, YYYY-MM-DD."
+        },
+        {
+          "name": "Value",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Position value."
+        },
+        {
+          "name": "SearchSystems",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "1 = Yandex, 2 = Google."
+        },
+        {
+          "name": "URLID",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "UrlsAll.id."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "IdxUniquePositionsPhraseId",
+          "unique": false,
+          "origin": "c"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "RelevantURL",
+      "role": "relevant-pages",
+      "row_count_sample": 0,
+      "columns": [
+        {
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "Row id."
+        },
+        {
+          "name": "PhraseId",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Phrases.Id."
+        },
+        {
+          "name": "NameIn",
+          "type": "TEXT",
+          "notnull": true,
+          "default": "''",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Column name."
+        },
+        {
+          "name": "SearchSystems",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "1 = Yandex, 2 = Google."
+        },
+        {
+          "name": "URLID",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "UrlsAll.id."
+        },
+        {
+          "name": "Nps",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Relevance score."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "IdxRelevantURLPhraseId",
+          "unique": false,
+          "origin": "c"
+        }
+      ],
+      "foreign_keys": []
+    },
+    {
+      "name": "AutoCollect",
+      "role": "scheduler",
+      "row_count_sample": 0,
+      "columns": [
+        {
+          "name": "NameIn",
+          "type": "TEXT",
+          "notnull": false,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Column name."
+        },
+        {
+          "name": "TabId",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Tabs.id."
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "name": "StopWordsTab",
+      "role": "stopword-lists",
+      "row_count_sample": 0,
+      "columns": [
+        {
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "List id."
+        },
+        {
+          "name": "Name",
+          "type": "TEXT",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "List name, plain text."
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "name": "StopWords",
+      "role": "stopwords",
+      "row_count_sample": 0,
+      "columns": [
+        {
+          "name": "id",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "Row id."
+        },
+        {
+          "name": "TabId",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "StopWordsTab.id, FK with ON DELETE CASCADE."
+        },
+        {
+          "name": "Name",
+          "type": "TEXT",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Stop word, plain text."
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": [
+        {
+          "from": "TabId",
+          "to_table": "StopWordsTab",
+          "to_column": "id",
+          "on_delete": "CASCADE",
+          "on_update": "NO ACTION"
+        }
+      ]
+    },
+    {
+      "name": "ColumnsSettingsByTabs",
+      "role": "column-visibility",
+      "row_count_sample": 14,
+      "columns": [
+        {
+          "name": "IdTab",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Tabs.id."
+        },
+        {
+          "name": "NameIn",
+          "type": "TEXT",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "ColumnsSettings.NameIn."
+        },
+        {
+          "name": "Visible",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "1",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0/1 per tab."
+        },
+        {
+          "name": "Position",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Order per tab."
+        },
+        {
+          "name": "AdvancedColumnMode",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": "0",
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "0/1."
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    },
+    {
+      "name": "PhraseYandexIds",
+      "role": "yandex-query-ids",
+      "row_count_sample": 0,
+      "columns": [
+        {
+          "name": "Id",
+          "type": "INTEGER",
+          "notnull": false,
+          "default": null,
+          "pk": 1,
+          "encrypted": "none",
+          "semantics": "Row id."
+        },
+        {
+          "name": "PhraseId",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Phrases.Id."
+        },
+        {
+          "name": "RegionId",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Yandex region id."
+        },
+        {
+          "name": "Device",
+          "type": "TEXT",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Device string."
+        },
+        {
+          "name": "TOP",
+          "type": "INTEGER",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "SERP depth."
+        },
+        {
+          "name": "IdTime",
+          "type": "TEXT",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Timestamp."
+        },
+        {
+          "name": "YandexId",
+          "type": "TEXT",
+          "notnull": true,
+          "default": null,
+          "pk": 0,
+          "encrypted": "none",
+          "semantics": "Yandex query id."
+        }
+      ],
+      "indexes": [],
+      "foreign_keys": []
+    }
+  ],
+  "indexes": [
+    {
+      "name": "IdxRelevantURLPhraseId",
+      "table": "RelevantURL",
+      "unique": false,
+      "columns": [
+        "PhraseId"
+      ]
+    },
+    {
+      "name": "IdxUniqueColumnsSettings",
+      "table": "ColumnsSettings",
+      "unique": true,
+      "columns": [
+        "NameIn"
+      ]
+    },
+    {
+      "name": "IdxUniquePosSet",
+      "table": "PositionColumnsSettings",
+      "unique": true,
+      "columns": [
+        "NameIn"
+      ]
+    },
+    {
+      "name": "IdxUniquePositionsPhraseId",
+      "table": "Positions",
+      "unique": false,
+      "columns": [
+        "PhraseId"
+      ]
+    },
+    {
+      "name": "idxIdP",
+      "table": "SprUrls",
+      "unique": false,
+      "columns": [
+        "id_phrase"
+      ]
+    },
+    {
+      "name": "idxIdUListUrls",
+      "table": "ListUrls",
+      "unique": false,
+      "columns": [
+        "id_url"
+      ]
+    },
+    {
+      "name": "idxIdUSprUrls",
+      "table": "SprUrls",
+      "unique": false,
+      "columns": [
+        "id_url"
+      ]
+    },
+    {
+      "name": "idxParID",
+      "table": "ResTable",
+      "unique": false,
+      "columns": [
+        "ParentID"
+      ]
+    },
+    {
+      "name": "idxPhraseID",
+      "table": "ResTable",
+      "unique": false,
+      "columns": [
+        "phraseid"
+      ]
+    },
+    {
+      "name": "idxSS",
+      "table": "SprUrls",
+      "unique": false,
+      "columns": [
+        "SearchSystem"
+      ]
+    },
+    {
+      "name": "idxTabClusters",
+      "table": "Clusters",
+      "unique": false,
+      "columns": [
+        "idTab"
+      ]
+    },
+    {
+      "name": "idxTabPhrases",
+      "table": "Phrases",
+      "unique": false,
+      "columns": [
+        "idTab"
+      ]
+    },
+    {
+      "name": "idxTabResTable",
+      "table": "ResTable",
+      "unique": false,
+      "columns": [
+        "idTab"
+      ]
+    },
+    {
+      "name": "idxUrl",
+      "table": "UrlsAll",
+      "unique": true,
+      "columns": [
+        "url"
+      ]
+    },
+    {
+      "name": "ind_cluster",
+      "table": "Phrases",
+      "unique": false,
+      "columns": [
+        "cluster"
+      ]
+    },
+    {
+      "name": "ind_parcluster",
+      "table": "Clusters",
+      "unique": false,
+      "columns": [
+        "ParentID"
+      ]
+    }
+  ],
+  "invariants": [
+    "Properties MUST contain VersionProjectDB = '16' for KeyAssort 3.2.5.",
+    "Tabs MUST contain one row with TypeTab = 0 (id 1) and one with TypeTab = 1 (id 2).",
+    "Clusters MUST contain the sentinel row Id = -1, ParentID = 0, Name = encrypt('НЕ СГРУППИРОВАНО').",
+    "Clusters.ParentID and ResTable.parentID MUST be 0 or reference an existing group row.",
+    "ResTable.isGroup MUST be 0 or 1; group rows MUST have PhraseID = 0.",
+    "ResTable phrase rows MUST have PhraseID pointing at an existing Phrases.Id and Phrase equal to Phrases.Phrase.",
+    "Phrases.Cluster MUST be -1 or an existing Clusters.Id.",
+    "ParValueImp.ID MUST equal Phrases.Id; the row count of both tables must match.",
+    "ResTable.idTab MUST equal the owning Tabs.id (2) and match the parent group idTab.",
+    "Clusters.idTab / Phrases.idTab MUST equal 1.",
+    "SortOrder MUST be unique and contiguous per parent inside ResTable.",
+    "Every encrypted column MUST contain base64 of a valid AES-CBC/PKCS7 blob; plaintext there makes the project unreadable.",
+    "The SQLite file MUST stay in journal_mode=delete with page_size 4096 and UTF-8 encoding."
+  ],
+  "anomalies_observed": [
+    {
+      "table": "SprUrls",
+      "issue": "240 rows (12 distinct id_phrase) reference Phrases.Id values that no longer exist.",
+      "severity": "tolerated"
+    },
+    {
+      "table": "PhrasesWordstat",
+      "issue": "213 Id and 105 ParentId values reference missing Phrases rows.",
+      "severity": "tolerated"
+    },
+    {
+      "table": "ResTable",
+      "issue": "Group id 3078 has Phrase = '' while NameGroup is set.",
+      "severity": "tolerated"
+    },
+    {
+      "table": "Clusters",
+      "issue": "SortOrder is not unique at ParentID = 0 (565 roots share 409 values).",
+      "severity": "tolerated"
+    },
+    {
+      "table": "ResTable",
+      "issue": "455 groups order their phrases from SortOrder 0 and 8 from 1; both bases are accepted.",
+      "severity": "informational"
+    },
+    {
+      "table": "UrlsAll",
+      "issue": "Row id 18 has empty url/host/LocalPath/Protocol and is referenced by ListUrls.",
+      "severity": "informational"
+    },
+    {
+      "table": "Phrases",
+      "issue": "Phrase id 9764 has no SprUrls rows; every other phrase has exactly 20.",
+      "severity": "informational"
+    }
+  ]
+}

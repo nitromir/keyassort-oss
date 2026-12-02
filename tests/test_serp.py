@@ -44,6 +44,21 @@ def test_engines_and_empty_reads(project: KapProject) -> None:
     assert repo.list_urls() == []
 
 
+def test_set_phrase_urls_replaces_snapshot(project: KapProject) -> None:
+    repo = SerpRepository(project)
+    phrase_id = next(iter(project.phrases(limit=1))).phrase_id
+    assert repo.set_phrase_urls(
+        phrase_id, "google", ["https://a.example/1", "not a url", "https://b.example/2"]
+    ) == 2
+    assert repo.phrase_urls(phrase_id, "google", top_n=10) == [
+        "https://a.example/1",
+        "https://b.example/2",
+    ]
+    assert repo.set_phrase_urls(phrase_id, "google", ["https://c.example/3"]) == 1
+    assert repo.phrase_urls(phrase_id, "google", top_n=10) == ["https://c.example/3"]
+    assert repo.phrase_urls(phrase_id, "yandex", top_n=10) == []
+
+
 def test_import_wide_csv_dedupes_hosts_and_creates_phrases(
     project: KapProject, tmp_path: Path
 ) -> None:

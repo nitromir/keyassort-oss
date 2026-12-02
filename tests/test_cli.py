@@ -60,6 +60,9 @@ def test_parser_has_all_commands() -> None:
         "import-structure",
         "merge",
         "export-serp-vendor",
+        "collect-serp",
+        "collect-wordstat",
+        "collect-suggestions",
     } <= commands
 
 

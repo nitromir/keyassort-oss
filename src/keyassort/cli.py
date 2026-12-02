@@ -21,6 +21,7 @@ from typing import Any, Iterable, Sequence
 from . import __version__, crypto, formats, languages
 from .cleaning import CleaningTools
 from .clustering import ClusterEngine, apply_clusters
+from .collect import XmlRiverCollector
 from .db import CLUSTER_TAB, RESULT_TAB, KapError
 from .kap import KapProject
 from .models import Group
@@ -92,6 +93,31 @@ def _confirm(question: str, assume_yes: bool) -> bool:
 def _open(args: argparse.Namespace, readonly: bool | None = None) -> KapProject:
     mode = bool(getattr(args, "readonly", False)) if readonly is None else readonly
     return KapProject(args.project, readonly=mode)
+
+
+def _resolve_phrase_id(
+    project: KapProject, text: str, group_id: int | None = None
+) -> int | None:
+    """Return the master phrase id for ``text``, optionally adding it to a group."""
+    conn = project.connection
+    if group_id is not None:
+        encrypted = crypto.encrypt(text)
+        row = conn.execute(
+            "SELECT PhraseID FROM ResTable WHERE parentID = ? AND isGroup = 0 "
+            "AND Phrase = ? LIMIT 1",
+            (int(group_id), encrypted),
+        ).fetchone()
+        if row is not None:
+            return int(row[0])
+        row_id = project.add_phrase(int(group_id), text)
+        row = conn.execute(
+            "SELECT PhraseID FROM ResTable WHERE id = ?", (row_id,)
+        ).fetchone()
+        return int(row[0]) if row is not None else None
+    for phrase in project.search_phrases(text, limit=20):
+        if phrase.text == text:
+            return phrase.phrase_id
+    return None
 
 
 # ----------------------------------------------------------------------
@@ -748,6 +774,110 @@ def cmd_export_serp_vendor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_collect_serp(args: argparse.Namespace) -> int:
+    collector = XmlRiverCollector(
+        args.base_url,
+        user=args.user,
+        key=args.key,
+        proxy=args.proxy,
+    )
+    data = collector.collect_serp(
+        args.phrase,
+        args.engine,
+        args.top_n,
+        region=args.region,
+        domain=args.domain,
+        language=args.language,
+        device=args.device,
+    )
+    stored = 0
+    skipped: list[str] = []
+    with _open(args, readonly=args.dry_run) as project:
+        repo = SerpRepository(project)
+        resolve_group = None if args.dry_run else args.group
+        for text, urls in data.items():
+            phrase_id = _resolve_phrase_id(project, text, resolve_group)
+            if phrase_id is None:
+                skipped.append(text)
+                continue
+            if not args.dry_run:
+                stored += repo.set_phrase_urls(phrase_id, args.engine, urls, args.top_n)
+    print(
+        f"collected {len(data)} phrases, stored {stored} SERP rows, "
+        f"skipped {len(skipped)}"
+    )
+    for text in skipped:
+        print(f"skipped: {text}")
+    return 0
+
+
+def cmd_collect_wordstat(args: argparse.Namespace) -> int:
+    collector = XmlRiverCollector(
+        args.base_url,
+        user=args.user,
+        key=args.key,
+        proxy=args.proxy,
+    )
+    data = collector.collect_wordstat(
+        args.phrase, region=args.region, pages=args.pages
+    )
+    updated = 0
+    skipped: list[str] = []
+    with _open(args, readonly=args.dry_run) as project:
+        conn = project.connection
+        columns = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(ParValueImp)")
+        }
+        if args.column not in columns:
+            raise KapError(f"ParValueImp has no column {args.column!r}")
+        resolve_group = None if args.dry_run else args.group
+        for text, frequency in data.items():
+            phrase_id = _resolve_phrase_id(project, text, resolve_group)
+            if phrase_id is None:
+                skipped.append(text)
+                continue
+            if not args.dry_run:
+                conn.execute(
+                    f"UPDATE ParValueImp SET {args.column} = ? WHERE ID = ?",
+                    (frequency, phrase_id),
+                )
+            updated += 1
+        if not args.dry_run:
+            conn.commit()
+    print(
+        f"collected {len(data)} frequencies, updated {updated}, "
+        f"skipped {len(skipped)}"
+    )
+    for text in skipped:
+        print(f"skipped: {text}")
+    return 0
+
+
+def cmd_collect_suggestions(args: argparse.Namespace) -> int:
+    collector = XmlRiverCollector(
+        args.base_url,
+        user=args.user,
+        key=args.key,
+        proxy=args.proxy,
+    )
+    variants = args.variant or ("",)
+    suggestions = collector.collect_suggestions(
+        args.seed,
+        args.engine,
+        region=args.region,
+        language=args.language,
+        variants=variants,
+    )
+    added = 0
+    with _open(args, readonly=args.dry_run) as project:
+        if not args.dry_run:
+            for text in suggestions:
+                project.add_phrase(args.group, text)
+                added += 1
+    print(f"collected {len(suggestions)} suggestions, added {added}")
+    return 0
+
+
 def cmd_web(args: argparse.Namespace) -> int:
     project_path = Path(args.project).expanduser().resolve()
     if not project_path.exists():
@@ -802,6 +932,13 @@ def _add_readonly(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="open the project read-only (default for read commands)",
     )
+
+
+def _add_collect_common(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--base-url", default=None, help="XMLRiver account URL")
+    parser.add_argument("--user", default=None, help="XMLRiver user id")
+    parser.add_argument("--key", default=None, help="XMLRiver API key")
+    parser.add_argument("--proxy", default=None, help="HTTP proxy URL")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1133,6 +1270,51 @@ def build_parser() -> argparse.ArgumentParser:
     export_serp_vendor.add_argument("-o", "--output", required=True)
     export_serp_vendor.add_argument("--group", type=int, default=None)
     export_serp_vendor.set_defaults(func=cmd_export_serp_vendor)
+
+    collect_serp = subparsers.add_parser(
+        "collect-serp", help="collect SERP data through XMLRiver"
+    )
+    collect_serp.add_argument("project")
+    collect_serp.add_argument("--phrase", action="append", required=True)
+    collect_serp.add_argument("--engine", choices=("yandex", "google"), required=True)
+    collect_serp.add_argument("--top-n", type=int, default=10)
+    collect_serp.add_argument("--group", type=int, default=None)
+    collect_serp.add_argument("--region", default=None)
+    collect_serp.add_argument("--domain", default=None)
+    collect_serp.add_argument("--language", default=None)
+    collect_serp.add_argument("--device", default=None)
+    collect_serp.add_argument("--dry-run", action="store_true")
+    _add_collect_common(collect_serp)
+    collect_serp.set_defaults(func=cmd_collect_serp)
+
+    collect_wordstat = subparsers.add_parser(
+        "collect-wordstat", help="collect Wordstat frequencies through XMLRiver"
+    )
+    collect_wordstat.add_argument("project")
+    collect_wordstat.add_argument("--phrase", action="append", required=True)
+    collect_wordstat.add_argument("--group", type=int, default=None)
+    collect_wordstat.add_argument("--region", default=None)
+    collect_wordstat.add_argument("--pages", type=int, default=1)
+    collect_wordstat.add_argument("--column", default="P_N1")
+    collect_wordstat.add_argument("--dry-run", action="store_true")
+    _add_collect_common(collect_wordstat)
+    collect_wordstat.set_defaults(func=cmd_collect_wordstat)
+
+    collect_suggestions = subparsers.add_parser(
+        "collect-suggestions", help="collect search suggestions through XMLRiver"
+    )
+    collect_suggestions.add_argument("project")
+    collect_suggestions.add_argument("--seed", required=True)
+    collect_suggestions.add_argument(
+        "--engine", choices=("yandex", "google"), required=True
+    )
+    collect_suggestions.add_argument("--group", type=int, required=True)
+    collect_suggestions.add_argument("--region", default=None)
+    collect_suggestions.add_argument("--language", default=None)
+    collect_suggestions.add_argument("--variant", action="append", default=[])
+    collect_suggestions.add_argument("--dry-run", action="store_true")
+    _add_collect_common(collect_suggestions)
+    collect_suggestions.set_defaults(func=cmd_collect_suggestions)
 
     return parser
 

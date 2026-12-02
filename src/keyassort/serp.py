@@ -498,6 +498,46 @@ class SerpRepository:
         )
         return [str(row[0]) for row in rows if row[0]]
 
+    def set_phrase_urls(
+        self,
+        phrase_id: int,
+        engine: str,
+        urls: Sequence[str],
+        top_n: int | None = None,
+    ) -> int:
+        """Replace one phrase's SERP rows for ``engine`` with ``urls``.
+
+        This is the write path used by the collector.  Existing rows for the
+        same phrase and engine are deleted first, so a re-collection replaces
+        the snapshot instead of appending duplicates.
+        """
+        conn = self._require_write()
+        code = _engine_id(engine)
+        limit = len(urls) if top_n is None else max(1, int(top_n))
+        normalized: list[tuple[str, str, str, str]] = []
+        for raw in urls[:limit]:
+            item = _normalize_url(str(raw))
+            if item is not None:
+                normalized.append(item)
+        with self._lock, transaction(conn):
+            conn.execute(
+                "DELETE FROM SprUrls WHERE id_phrase = ? AND SearchSystem = ?",
+                (int(phrase_id), code),
+            )
+            if not normalized:
+                return 0
+            ids = self._url_ids(conn, normalized)
+            rows = [
+                (int(phrase_id), position, ids[item[0]], code)
+                for position, item in enumerate(normalized, start=1)
+            ]
+            conn.executemany(
+                "INSERT INTO SprUrls (id_phrase, npp, id_url, SearchSystem) "
+                "VALUES (?, ?, ?, ?)",
+                rows,
+            )
+        return len(rows)
+
     def list_urls(self) -> list[str]:
         """Return the URLs pinned in ``ListUrls`` (the placeholder is skipped)."""
         if not self._has_serp():

@@ -28,6 +28,7 @@ Invariants preserved on write (see ``docs/architecture.md``):
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import threading
@@ -61,6 +62,14 @@ _CLUSTER_GROUP_SQL = (
     "StrongClustering, BackColor, Disabled, idTab FROM Clusters ORDER BY ParentID, SortOrder, Id"
 )
 _PARAM_PREFIX = "P_"
+#: Cached-read sentinel; ``None`` is a valid cached value.
+_CACHE_MISS = object()
+#: Maximum number of ``IN (?)`` parameters used for one FTS-assisted query.
+#: SQLite's default ``SQLITE_MAX_VARIABLE_NUMBER`` is 32766; staying at 5000
+#: keeps the ephemeral IN index small and bounds the chunked fallback.
+_FTS_INLINE_LIMIT = 5000
+#: Suffix of the plaintext search sidecar next to the ``.kap`` file.
+_FTS_SUFFIX = ".fts"
 
 
 @dataclass(slots=True)
@@ -93,6 +102,15 @@ class KapProject:
         self._lock = threading.RLock()
         self._closed = False
         self._conn = db.open_connection(self.path, readonly=self.readonly)
+        #: ``{(key): (total_changes, value)}`` read cache.  ``total_changes``
+        #: is the invalidation token: every INSERT/UPDATE/DELETE on this
+        #: connection (from any module, including raw SQL) bumps it, so a
+        #: cached value is only reused while the database is unchanged.
+        self._cache: dict[str, tuple[int, Any]] = {}
+        self._fts_conn: sqlite3.Connection | None = None
+        self._fts_token: int | None = None
+        self._fts_stamp: str | None = None
+        self._fts_disabled = False
         try:
             missing = db.missing_tables(self._conn)
             if missing:
@@ -106,6 +124,9 @@ class KapProject:
                 if name.startswith(_PARAM_PREFIX)
             ]
             self._tables: set[str] | None = None
+            if not self.readonly:
+                # Additive, idempotent and required for a linear import path.
+                db.ensure_performance_indexes(self._conn)
         except Exception:
             self._conn.close()
             self._closed = True
@@ -119,6 +140,7 @@ class KapProject:
         with self._lock:
             if self._closed:
                 return
+            self._fts_close()
             if self._conn.in_transaction:
                 self._conn.execute("ROLLBACK")
             self._conn.close()
@@ -158,6 +180,163 @@ class KapProject:
         """
         self._connection()
         return db.make_backup(self.path, tag)
+
+    # ------------------------------------------------------------------
+    # internal: read cache and plaintext search sidecar
+    # ------------------------------------------------------------------
+    def _cache_get(self, key: str) -> Any:
+        """Return a cached value, or :data:`_CACHE_MISS` when it is stale."""
+        entry = self._cache.get(key)
+        if entry is not None and entry[0] == self._conn.total_changes:
+            return entry[1]
+        return _CACHE_MISS
+
+    def _cache_put(self, key: str, value: Any) -> Any:
+        self._cache[key] = (self._conn.total_changes, value)
+        return value
+
+    def _fts_path(self) -> Path:
+        return self.path.with_name(self.path.name + _FTS_SUFFIX)
+
+    def _source_stamp(self) -> str:
+        """Fingerprint of the ``.kap`` file used to detect outside writes."""
+        try:
+            stat = self.path.stat()
+        except OSError:
+            return ""
+        return f"{stat.st_mtime_ns}:{stat.st_size}"
+
+    def _fts_close(self) -> None:
+        if self._fts_conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                self._fts_conn.close()
+        self._fts_conn = None
+        self._fts_token = None
+        self._fts_stamp = None
+
+    def _fts_sidecar(self) -> sqlite3.Connection | None:
+        """Return a current FTS5 sidecar, rebuilding it when needed.
+
+        The sidecar is ``<kap>.fts`` next to the project file, so the vendor
+        file itself is never touched.  It is rebuilt when this connection has
+        written since the last build (``total_changes`` changed) or when the
+        ``.kap`` file was modified by another process (mtime/size changed).
+
+        Returns:
+            An open sidecar connection, or ``None`` when FTS5 is unavailable
+            and callers must fall back to the decrypting scan.
+        """
+        if self._fts_disabled:
+            return None
+        # ponytail: a write invalidates the whole sidecar and the next search
+        # rebuilds it (13.5 s at 500k). Ceiling: one rebuild per write burst.
+        # Upgrade path: track changed Phrases ids and update the FTS rows
+        # incrementally instead of rebuilding the file.
+        token = self._conn.total_changes
+        stamp = self._source_stamp()
+        if (
+            self._fts_conn is not None
+            and self._fts_token == token
+            and self._fts_stamp == stamp
+        ):
+            return self._fts_conn
+        self._fts_close()
+        try:
+            conn = self._build_fts(stamp)
+        except (sqlite3.Error, OSError):
+            # No FTS5 module, read-only directory, locked sidecar, ...
+            # One failed attempt disables the sidecar for this session; the
+            # scan fallback keeps search correct, only slower.
+            self._fts_disabled = True
+            return None
+        self._fts_conn = conn
+        self._fts_token = token
+        self._fts_stamp = stamp
+        return conn
+
+    def _build_fts(self, stamp: str) -> sqlite3.Connection:
+        """Build the sidecar from scratch and atomically replace the old one."""
+        target = self._fts_path()
+        # Unique temp name: two processes may rebuild the same project at once.
+        temp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+        with contextlib.suppress(OSError):
+            temp.unlink()
+        side = sqlite3.connect(str(temp))
+        try:
+            # Disposable data: a crash mid-build leaves a stale stamp, so the
+            # file is rebuilt on the next search.  The journal is not needed.
+            side.execute("PRAGMA journal_mode=OFF")
+            side.execute("PRAGMA synchronous=OFF")
+            side.execute(
+                "CREATE VIRTUAL TABLE phrases USING fts5("
+                "phrase_id UNINDEXED, text, tokenize='trigram')"
+            )
+            side.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            batch: list[tuple[int, str]] = []
+            for row in self._conn.execute("SELECT Id, Phrase FROM Phrases"):
+                batch.append((int(row[0]), crypto.decrypt_cached(str(row[1] or ""))))
+                if len(batch) >= 5000:
+                    side.executemany("INSERT INTO phrases (phrase_id, text) VALUES (?, ?)", batch)
+                    batch.clear()
+            if batch:
+                side.executemany("INSERT INTO phrases (phrase_id, text) VALUES (?, ?)", batch)
+            side.execute("INSERT INTO meta (key, value) VALUES ('stamp', ?)", (stamp,))
+            side.commit()
+        except BaseException:
+            side.close()
+            with contextlib.suppress(OSError):
+                temp.unlink()
+            raise
+        side.close()
+        os.replace(temp, target)
+        conn = sqlite3.connect(str(target))
+        # The sidecar is a read-only search index; a page cache and a memory
+        # map keep MATCH queries in the low milliseconds (measured 5.6 -> 2.3
+        # ms for a 226-hit query on a 500k project).
+        conn.execute("PRAGMA cache_size=-65536")
+        conn.execute("PRAGMA mmap_size=268435456")
+        return conn
+
+    def _fts_phrase_ids(self, needle: str) -> list[int] | None:
+        """Return ``Phrases.Id`` values whose text contains ``needle``.
+
+        The sidecar uses the FTS5 ``trigram`` tokenizer, which folds case and
+        matches substrings of three or more characters, so it preserves the
+        documented substring semantics of :meth:`phrases` for normal queries.
+
+        Returns:
+            The matching ids, or ``None`` when the FTS index cannot answer the
+            query and the caller must run the decrypting scan.  That happens
+            for needles shorter than three characters (trigram cannot index
+            them) and when FTS5 is unavailable.
+
+        Note:
+            Divergences from the scan path, both documented in
+            ``docs/audit/stack-fit.md``: the sidecar indexes
+            ``Phrases.Phrase`` (the scan reads ``ResTable.Phrase``, which
+            invariant 10 keeps identical), and matching uses the trigram
+            tokenizer's Unicode case folding instead of Python ``casefold``
+            (identical for ASCII, Cyrillic and Latin-1 accents).
+        """
+        if len(needle) < 3:
+            # ponytail: trigram cannot index 1-2 character needles, so those
+            # searches keep the decrypting scan (37 s at 500k). Ceiling: only
+            # very short queries are slow. Upgrade path: keep a decrypted
+            # text cache for short needles, or add a unicode61 prefix index.
+            return None
+        side = self._fts_sidecar()
+        if side is None:
+            return None
+        query = '"' + needle.replace('"', '""') + '"'
+        try:
+            rows = side.execute(
+                "SELECT phrase_id FROM phrases WHERE phrases MATCH ?", (query,)
+            ).fetchall()
+        except sqlite3.Error:
+            self._fts_close()
+            self._fts_disabled = True
+            return None
+        return [int(row[0]) for row in rows]
 
     # ------------------------------------------------------------------
     # read: project level
@@ -244,31 +423,45 @@ class KapProject:
         return int(row[0]) if row is not None else 0
 
     def _language_totals(self) -> dict[str, int]:
+        cached = self._cache_get("language_totals")
+        if cached is not _CACHE_MISS:
+            return cached
         totals: dict[str, int] = {}
         try:
+            # ``NOT INDEXED`` forces a table scan: the idxParID index-order
+            # plan is 20x slower because every hit becomes a random row fetch.
+            # The ``Phrases`` join of the original query was redundant
+            # (``r.PhraseID`` already is ``Phrases.Id``).
             rows = self._connection().execute(
-                "SELECT v.P_S3 AS language, count(*) AS n FROM ResTable r "
-                "JOIN Phrases p ON p.Id = r.PhraseID "
-                "LEFT JOIN ParValueImp v ON v.ID = p.Id "
+                "SELECT v.P_S3 AS language, count(*) AS n FROM ResTable r NOT INDEXED "
+                "LEFT JOIN ParValueImp v ON v.ID = r.PhraseID "
                 "WHERE r.isGroup = 0 GROUP BY v.P_S3 ORDER BY n DESC"
             ).fetchall()
         except sqlite3.Error:
-            return totals
+            return self._cache_put("language_totals", totals)
         for row in rows:
             code = str(row["language"] or "")
             if code:
                 totals[code] = int(row["n"])
-        return totals
+        return self._cache_put("language_totals", totals)
 
     # ------------------------------------------------------------------
     # read: groups
     # ------------------------------------------------------------------
     def _load_group_rows(self, tab: str) -> list[sqlite3.Row]:
+        key = f"group_rows:{tab}"
+        cached = self._cache_get(key)
+        if cached is not _CACHE_MISS:
+            return cached
         conn = self._connection()
         sql = _RESULT_GROUP_SQL if tab == RESULT_TAB else _CLUSTER_GROUP_SQL
-        return conn.execute(sql).fetchall()
+        return self._cache_put(key, conn.execute(sql).fetchall())
 
     def _direct_phrase_counts(self, tab: str) -> dict[int, int]:
+        key = f"direct_phrase_counts:{tab}"
+        cached = self._cache_get(key)
+        if cached is not _CACHE_MISS:
+            return cached
         conn = self._connection()
         if tab == RESULT_TAB:
             rows = conn.execute(
@@ -280,15 +473,27 @@ class KapProject:
                 "SELECT Cluster AS gid, count(*) AS n FROM Phrases WHERE Cluster <> 0 "
                 "GROUP BY Cluster"
             ).fetchall()
-        return {int(row["gid"]): int(row["n"]) for row in rows}
+        return self._cache_put(
+            key, {int(row["gid"]): int(row["n"]) for row in rows}
+        )
 
     def _group_language_counts(self) -> dict[int, dict[str, int]]:
-        """Return ``{group_id: {language: phrase_count}}`` for result groups."""
+        """Return ``{group_id: {language: phrase_count}}`` for result groups.
+
+        Cached per project; the cache is invalidated by any write on the
+        connection (see :meth:`_cache_get`).  The aggregation itself avoids
+        the two measured traps from ``docs/audit/stack-fit.md`` §5.2: the
+        redundant ``Phrases`` join and the ``idxParID`` index-order scan that
+        turns the join into random row fetches.
+        """
+        cached = self._cache_get("group_language_counts")
+        if cached is not _CACHE_MISS:
+            return cached
         conn = self._connection()
         rows = conn.execute(
-            "SELECT r.parentID AS gid, v.P_S3 AS language, count(*) AS n FROM ResTable r "
-            "JOIN Phrases p ON p.Id = r.PhraseID "
-            "LEFT JOIN ParValueImp v ON v.ID = p.Id "
+            "SELECT r.parentID AS gid, v.P_S3 AS language, count(*) AS n "
+            "FROM ResTable r NOT INDEXED "
+            "LEFT JOIN ParValueImp v ON v.ID = r.PhraseID "
             "WHERE r.isGroup = 0 AND r.parentID > 0 GROUP BY r.parentID, v.P_S3"
         ).fetchall()
         counts: dict[int, dict[str, int]] = defaultdict(dict)
@@ -296,7 +501,7 @@ class KapProject:
             code = str(row["language"] or "")
             if code:
                 counts[int(row["gid"])][code] = int(row["n"])
-        return counts
+        return self._cache_put("group_language_counts", counts)
 
     def _language_category_ids(self) -> dict[str, int]:
         """Return ``{language_code: group_id}`` for top-level language groups."""
@@ -537,20 +742,25 @@ class KapProject:
             return result
 
     def _descendant_ids(self, group_id: int, tab: str) -> list[int]:
-        models, children = self._group_models(tab)
-        if group_id not in models:
-            return []
-        result: list[int] = []
-        stack = [group_id]
-        seen: set[int] = set()
-        while stack:
-            current = stack.pop()
-            if current in seen:
-                continue
-            seen.add(current)
-            result.append(current)
-            stack.extend(children.get(current, ()))
-        return result
+        """Return ``group_id`` and all of its descendant ids.
+
+        A recursive CTE replaces the previous "load every group model, then
+        walk the children map" approach: it does not decrypt group names and
+        does not trigger the language aggregation.
+        """
+        if tab == RESULT_TAB:
+            sql = (
+                "WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT r.id FROM ResTable r "
+                "JOIN sub ON r.parentID = sub.id WHERE r.isGroup = 1) SELECT id FROM sub"
+            )
+        else:
+            sql = (
+                "WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT c.Id FROM Clusters c "
+                "JOIN sub ON c.ParentID = sub.id) SELECT id FROM sub"
+            )
+        return [
+            int(row[0]) for row in self._connection().execute(sql, (int(group_id),)).fetchall()
+        ]
 
     # ------------------------------------------------------------------
     # read: phrases
@@ -636,8 +846,8 @@ class KapProject:
             if language:
                 sql += " AND lower(coalesce(v.P_S3, '')) = ?"
                 params.append(language.strip().lower())
-            sql += " ORDER BY r.parentID, r.SortOrder, r.id"
             if search is None:
+                sql += " ORDER BY r.parentID, r.SortOrder, r.id"
                 if limit and limit > 0:
                     sql += " LIMIT ? OFFSET ?"
                     params.extend([int(limit), max(0, int(offset))])
@@ -652,6 +862,12 @@ class KapProject:
                 return self.phrases(
                     group_id, None, limit, offset, language=language, recursive=recursive, tab=tab
                 )
+            hit_ids = self._fts_phrase_ids(needle)
+            if hit_ids is not None:
+                return self._phrases_by_phrase_ids(hit_ids, sql, params, limit, offset)
+            # Fallback (FTS5 unavailable or needle shorter than 3 characters):
+            # decrypt every candidate row and filter in Python.
+            sql += " ORDER BY r.parentID, r.SortOrder, r.id"
             results: list[Phrase] = []
             skipped = 0
             for row in self._connection().execute(sql, params):
@@ -665,6 +881,51 @@ class KapProject:
                 if limit and limit > 0 and len(results) >= int(limit):
                     break
             return results
+
+    def _phrases_by_phrase_ids(
+        self,
+        phrase_ids: Sequence[int],
+        base_sql: str,
+        base_params: Sequence[Any],
+        limit: int,
+        offset: int,
+    ) -> list[Phrase]:
+        """Return rows whose ``PhraseID`` is in ``phrase_ids``.
+
+        ``base_sql`` is the caller's filtered select (it ends with the
+        ``WHERE r.isGroup = 0`` clause and any group/language filters), so the
+        result is identical to the scan path: same columns, ordering and
+        paging.  Up to :data:`_FTS_INLINE_LIMIT` ids are resolved in one
+        statement; larger hit sets are fetched in chunks and merged.
+        """
+        conn = self._connection()
+        order = " ORDER BY r.parentID, r.SortOrder, r.id"
+        rows: list[sqlite3.Row] = []
+        if len(phrase_ids) <= _FTS_INLINE_LIMIT:
+            sql = base_sql + f" AND r.PhraseID IN ({','.join('?' * len(phrase_ids))})" + order
+            params: list[Any] = [*base_params, *phrase_ids]
+            if limit and limit > 0:
+                sql += " LIMIT ? OFFSET ?"
+                params.extend([int(limit), max(0, int(offset))])
+            elif offset:
+                sql += " LIMIT -1 OFFSET ?"
+                params.append(max(0, int(offset)))
+            rows = conn.execute(sql, params).fetchall()
+        else:
+            # ponytail: more than _FTS_INLINE_LIMIT hits are merged in Python,
+            # so a very common token materialises all matching rows. Ceiling:
+            # ~100k hits at 500k. Upgrade path: a temp hit table joined in SQL.
+            for start in range(0, len(phrase_ids), _FTS_INLINE_LIMIT):
+                chunk = phrase_ids[start : start + _FTS_INLINE_LIMIT]
+                sql = base_sql + f" AND r.PhraseID IN ({','.join('?' * len(chunk))})" + order
+                rows.extend(conn.execute(sql, [*base_params, *chunk]).fetchall())
+            rows.sort(key=lambda row: (row["group_id"], row["sort_order"], row["row_id"]))
+            begin = max(0, int(offset))
+            if limit and limit > 0:
+                rows = rows[begin : begin + int(limit)]
+            elif begin:
+                rows = rows[begin:]
+        return [self._phrase_from_row(row) for row in rows]
 
     def search_phrases(self, query: str, limit: int = 100) -> list[Phrase]:
         """Convenience wrapper around :meth:`phrases` with ``search``."""
@@ -707,8 +968,12 @@ class KapProject:
                 return []
             sql += f" WHERE p.Cluster IN ({','.join('?' * len(ids))})"
             params.extend(ids)
-        sql += " ORDER BY p.Cluster, p.SortOrder, p.Id"
         needle = search.strip().casefold() if search else None
+        if needle:
+            hit_ids = self._fts_phrase_ids(needle)
+            if hit_ids is not None:
+                return self._cluster_phrases_by_ids(hit_ids, sql, params, limit, offset)
+        sql += " ORDER BY p.Cluster, p.SortOrder, p.Id"
         results: list[Phrase] = []
         skipped = 0
         for row in self._connection().execute(sql, params):
@@ -731,6 +996,51 @@ class KapProject:
             if limit and limit > 0 and len(results) >= int(limit):
                 break
         return results
+
+    def _cluster_phrases_by_ids(
+        self,
+        phrase_ids: Sequence[int],
+        base_sql: str,
+        base_params: Sequence[Any],
+        limit: int,
+        offset: int,
+    ) -> list[Phrase]:
+        """FTS-assisted variant of the ``cluster_phrases`` scan path."""
+        conn = self._connection()
+        order = " ORDER BY p.Cluster, p.SortOrder, p.Id"
+        rows: list[sqlite3.Row] = []
+        if len(phrase_ids) <= _FTS_INLINE_LIMIT:
+            sql = base_sql + f" AND p.Id IN ({','.join('?' * len(phrase_ids))})" + order
+            params: list[Any] = [*base_params, *phrase_ids]
+            if limit and limit > 0:
+                sql += " LIMIT ? OFFSET ?"
+                params.extend([int(limit), max(0, int(offset))])
+            elif offset:
+                sql += " LIMIT -1 OFFSET ?"
+                params.append(max(0, int(offset)))
+            rows = conn.execute(sql, params).fetchall()
+        else:
+            for start in range(0, len(phrase_ids), _FTS_INLINE_LIMIT):
+                chunk = phrase_ids[start : start + _FTS_INLINE_LIMIT]
+                sql = base_sql + f" AND p.Id IN ({','.join('?' * len(chunk))})" + order
+                rows.extend(conn.execute(sql, [*base_params, *chunk]).fetchall())
+            rows.sort(key=lambda row: (row["group_id"], row["sort_order"], row["phrase_id"]))
+            begin = max(0, int(offset))
+            if limit and limit > 0:
+                rows = rows[begin : begin + int(limit)]
+            elif begin:
+                rows = rows[begin:]
+        return [
+            Phrase(
+                row_id=int(row["phrase_id"]),
+                phrase_id=int(row["phrase_id"]),
+                text=crypto.decrypt_cached(str(row["cipher"] or "")),
+                group_id=int(row["group_id"]),
+                sort_order=int(row["sort_order"] or 0),
+                tab=CLUSTER_TAB,
+            )
+            for row in rows
+        ]
 
     # ------------------------------------------------------------------
     # write: internal helpers
@@ -1291,28 +1601,111 @@ class KapProject:
     # ------------------------------------------------------------------
     # bulk: export / import
     # ------------------------------------------------------------------
-    def _export_rows(self, group_id: int | None = None, recursive: bool = True) -> Iterator[dict[str, Any]]:
-        models, _ = self._group_models(RESULT_TAB)
-        phrases = self.phrases(
-            group_id=group_id,
-            limit=0,
-            recursive=recursive,
+    def _export_group_paths(self) -> dict[int, tuple[str, str]]:
+        """Return ``{group_id: (path, name)}`` for the export rows.
+
+        The export needs group names and paths only; building the full group
+        models would run the language aggregation for nothing.
+        """
+        rows = self._connection().execute(
+            "SELECT id, parentID, NameGroup, Phrase FROM ResTable WHERE isGroup = 1"
+        ).fetchall()
+        names = {int(row["id"]): self._row_name(row) for row in rows}
+        parents = {int(row["id"]): int(row["parentID"]) for row in rows}
+        result: dict[int, tuple[str, str]] = {}
+        for gid in names:
+            chain: list[str] = []
+            current = gid
+            guard = 0
+            while current in names and guard < 256:
+                chain.append(names[current])
+                current = parents[current]
+                guard += 1
+            chain.reverse()
+            result[gid] = (" / ".join(chain), names[gid])
+        return result
+
+    def _export_phrase_sql(self) -> str:
+        """Select only the columns the export layout needs.
+
+        ``_phrase_select()`` returns all ``ParValueImp`` columns and joins
+        ``Phrases`` for every row; the export uses five metadata columns and
+        only needs ``Phrases.Phrase`` when ``ResTable.Phrase`` is empty, which
+        the CASE fallback does without a per-row join.  Measured at 500k:
+        22.9 s -> 20.2 s for the SQL side (``docs/audit/stack-fit.md`` §5.4).
+        """
+        columns = []
+        for name in ("P_S1", "P_S2", "P_S3", "P_S4", "P_N1"):
+            if name in self._param_columns:
+                columns.append(f"v.{name} AS {name}")
+            else:  # pragma: no cover - the reference schema has all of them
+                columns.append(f"NULL AS {name}")
+        return (
+            "SELECT r.parentID AS group_id, r.PhraseID AS phrase_id, "
+            "CASE WHEN r.Phrase <> '' THEN r.Phrase ELSE ("
+            "SELECT p.Phrase FROM Phrases p WHERE p.Id = r.PhraseID) END AS cipher, "
+            "r.SortOrder AS sort_order, "
+            + ", ".join(columns)
+            + " FROM ResTable r LEFT JOIN ParValueImp v ON v.ID = r.PhraseID "
+            "WHERE r.isGroup = 0"
         )
-        for phrase in phrases:
-            group = models.get(phrase.group_id)
-            yield {
-                "group_id": phrase.group_id,
-                "group_path": group.path if group else "",
-                "group_name": group.name if group else "",
-                "phrase": phrase.text,
-                "language": phrase.language or "",
-                "region": phrase.params.get("P_S2", ""),
-                "intent": phrase.params.get("P_S1", ""),
-                "topic": phrase.params.get("P_S4", ""),
-                "volume": phrase.volume if phrase.volume is not None else "",
-                "phrase_id": phrase.phrase_id,
-                "sort_order": phrase.sort_order,
-            }
+
+    def _export_rows(self, group_id: int | None = None, recursive: bool = True) -> Iterator[dict[str, Any]]:
+        """Yield export rows straight from a cursor.
+
+        No ``Phrase`` objects and no row list are materialised: rows are
+        decrypted and formatted in batches of 1000 as they come off the
+        cursor, so peak memory stays flat regardless of project size.
+        """
+        conn = self._connection()
+        paths = self._export_group_paths()
+        sql = self._export_phrase_sql()
+        params: list[Any] = []
+        if group_id is not None:
+            ids = self._descendant_ids(int(group_id), RESULT_TAB) if recursive else [int(group_id)]
+            if not ids:
+                return
+            sql += f" AND r.parentID IN ({','.join('?' * len(ids))})"
+            params.extend(ids)
+        sql += " ORDER BY r.parentID, r.SortOrder, r.id"
+        cursor = conn.execute(sql, params)
+        while True:
+            batch = cursor.fetchmany(1000)
+            if not batch:
+                break
+            for row in batch:
+                gid = int(row["group_id"])
+                path, name = paths.get(gid, ("", ""))
+                volume = row["P_N1"]
+                yield {
+                    "group_id": gid,
+                    "group_path": path,
+                    "group_name": name,
+                    "phrase": crypto.decrypt_cached(str(row["cipher"] or "")),
+                    "language": row["P_S3"] or "",
+                    "region": row["P_S2"] or "",
+                    "intent": row["P_S1"] or "",
+                    "topic": row["P_S4"] or "",
+                    "volume": volume if volume is not None else "",
+                    "phrase_id": int(row["phrase_id"] or 0),
+                    "sort_order": int(row["sort_order"] or 0),
+                }
+
+    @contextlib.contextmanager
+    def _export_cache(self) -> Iterator[sqlite3.Connection]:
+        """Temporarily enlarge the page cache for a bulk export.
+
+        16 MB is the measured knee for a sequential export (500k CSV: 20.2 s
+        with the default cache, 10.4 s at 16 MB, no further gain at 64 MB) and
+        keeps peak RSS around 75 MB, well under the 150 MB budget.
+        """
+        conn = self._connection()
+        previous = conn.execute("PRAGMA cache_size").fetchone()[0]
+        conn.execute("PRAGMA cache_size=-16384")
+        try:
+            yield conn
+        finally:
+            conn.execute(f"PRAGMA cache_size={int(previous)}")
 
     def export_csv(
         self,
@@ -1323,12 +1716,14 @@ class KapProject:
     ) -> int:
         """Export phrases to CSV and return the number of rows written.
 
+        Rows are streamed from a cursor, so memory stays flat.
+
         Args:
             path: Destination file.
             group_id: Restrict the export to a group subtree.
             recursive: Include descendant groups of ``group_id``.
         """
-        with self._lock:
+        with self._lock, self._export_cache():
             return exporter.write_csv(path, self._export_rows(group_id, recursive))
 
     def export_xlsx(
@@ -1338,8 +1733,12 @@ class KapProject:
         *,
         recursive: bool = True,
     ) -> int:
-        """Export phrases to XLSX and return the number of rows written."""
-        with self._lock:
+        """Export phrases to XLSX and return the number of rows written.
+
+        The workbook uses openpyxl's write-only mode, so memory is bounded by
+        the cache, not by the number of rows.
+        """
+        with self._lock, self._export_cache():
             return exporter.write_xlsx(path, self._export_rows(group_id, recursive))
 
     def import_csv(

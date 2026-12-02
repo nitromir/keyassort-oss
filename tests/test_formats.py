@@ -1,0 +1,574 @@
+"""Tests for :mod:`keyassort.formats`.
+
+The vendor samples in ``docs/audit/sources/samples`` are the schema oracle for
+the three-sheet Excel export and the position-history import.  Everything else
+runs against the synthetic ``.kap`` project from ``_kap_fixture.py``.
+"""
+
+from __future__ import annotations
+
+import csv
+import gzip
+import io
+import re
+import sqlite3
+import sys
+import zipfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import openpyxl
+import pytest
+
+from keyassort.crypto import encrypt
+from keyassort.db import transaction
+from keyassort.formats import (
+    STRUCTURE_FOOTER,
+    TOP_THEMATIC_MIN,
+    FormatError,
+    export_serp_csv,
+    export_three_sheet,
+    import_positions,
+    import_structure_txt,
+    merge_projects,
+    read_kc4,
+    write_kc_xml,
+)
+from keyassort.kap import KapProject
+from _kap_fixture import build_project
+
+ROOT = Path(__file__).resolve().parents[1]
+SAMPLES = ROOT / "docs" / "audit" / "sources" / "samples"
+
+
+def _add_serp(project: KapProject, phrase_ids: list[int], urls: list[str], engine: int = 2) -> None:
+    conn = project.connection
+    with transaction(conn):
+        url_ids: dict[str, int] = {}
+        for url in urls:
+            row = conn.execute("SELECT id FROM UrlsAll WHERE url = ? LIMIT 1", (url,)).fetchone()
+            if row is not None:
+                url_ids[url] = int(row[0])
+                continue
+            parts = urlsplit(url)
+            cursor = conn.execute(
+                "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) VALUES (?, ?, ?, ?)",
+                (url, parts.netloc, parts.path, parts.scheme),
+            )
+            url_ids[url] = int(cursor.lastrowid or 0)
+        for phrase_id in phrase_ids:
+            for position, url in enumerate(urls, start=1):
+                conn.execute(
+                    "INSERT INTO SprUrls (id_phrase, npp, id_url, nps, prSpectr, prNewRes, "
+                    "Disabled, SearchSystem) VALUES (?, ?, ?, 0, 0, 0, 0, ?)",
+                    (phrase_id, position, url_ids[url], engine),
+                )
+
+
+def _group_id(project: KapProject, name: str) -> int:
+    for group in project.groups():
+        if group.name == name:
+            return int(group.id)
+    raise AssertionError(f"group {name!r} not found")
+
+
+def _workbook(path: Path) -> openpyxl.Workbook:
+    return openpyxl.load_workbook(path)
+
+
+# ---------------------------------------------------------------------------
+# three-sheet export
+# ---------------------------------------------------------------------------
+
+
+def test_three_sheet_matches_vendor_schema(project, tmp_path):
+    target = tmp_path / "export.xlsx"
+    count = export_three_sheet(project, target)
+    assert count == 17
+
+    workbook = _workbook(target)
+    sample = _workbook(SAMPLES / "export.xlsx")
+    assert workbook.sheetnames == sample.sheetnames
+    for name in sample.sheetnames:
+        ours = [cell.value for cell in workbook[name][1]]
+        theirs = [cell.value for cell in sample[name][1]]
+        assert ours == theirs, name
+
+    sheet1 = workbook["Ключевые фразы"]
+    first = [sheet1.cell(2, column).value for column in range(1, 8)]
+    assert first[0] == 1
+    assert first[2] == "АНГЛИЙСКИЙ/agency"
+    assert first[3] == 12
+    assert sheet1.cell(sheet1.max_row, 1).value == 3
+    assert sheet1.auto_filter.ref == "A1:G1"
+
+    sheet2 = workbook["Структура"]
+    rows = {
+        (sheet2.cell(row, 1).value, sheet2.cell(row, 2).value)
+        for row in range(2, sheet2.max_row + 1)
+    }
+    assert ("АНГЛИЙСКИЙ", "3/14") in rows
+    assert ("РУССКИЙ", "1/3") in rows
+    assert ("agency", "12") in rows
+    assert ("crm", "2") in rows
+    assert sheet2.cell(sheet2.max_row, 1).value == STRUCTURE_FOOTER
+
+    # Group aggregates use ParValueImp.P_N1: 6*100..105 + 6*50 + 2*20 = 955.
+    for row in range(2, sheet2.max_row + 1):
+        if sheet2.cell(row, 1).value == "АНГЛИЙСКИЙ":
+            assert sheet2.cell(row, 4).value == 955
+            break
+    else:  # pragma: no cover - assertion helper
+        raise AssertionError("top-level group row missing")
+
+
+def test_three_sheet_group_urls_and_top_thematic_threshold(project, tmp_path):
+    phrases = project.phrases(limit=0)
+    ids = [phrase.phrase_id for phrase in phrases]
+    assert len(ids) >= 17
+
+    shared = "https://shared.example.com/page"
+    _add_serp(project, ids[:10], [shared])
+    _add_serp(project, ids[10:17], ["https://nine.example.com/page"])
+
+    target = tmp_path / "export.xlsx"
+    export_three_sheet(project, target)
+    workbook = _workbook(target)
+
+    sheet3 = workbook["ТОП тематики"]
+    domains = {
+        sheet3.cell(row, 2).value: sheet3.cell(row, 3).value
+        for row in range(2, sheet3.max_row + 1)
+    }
+    assert domains == {"https://shared.example.com": 10}
+    assert TOP_THEMATIC_MIN == 10
+
+    sheet2 = workbook["Структура"]
+    agency_row = next(
+        row
+        for row in range(2, sheet2.max_row + 1)
+        if sheet2.cell(row, 1).value == "agency" and sheet2.cell(row, 2).value == "12"
+    )
+    assert sheet2.cell(agency_row, 6).value == shared
+
+
+# ---------------------------------------------------------------------------
+# structure txt
+# ---------------------------------------------------------------------------
+
+
+def test_import_structure_txt_builds_tree(project, tmp_path):
+    source = tmp_path / "structure.txt"
+    source.write_text(
+        "Финансы\n"
+        "\tКредиты\n"
+        "\t\tКредит для ИП\n"
+        "\t\tКредит наличными\n"
+        "\tЛизинг\n"
+        "Разное\n",
+        encoding="utf-8",
+    )
+    created = import_structure_txt(project, source)
+    assert created == 6
+
+    roots = {group.name: group for group in project.tree()}
+    assert "Финансы" in roots and "Разное" in roots
+    credits = next(child for child in roots["Финансы"].children if child.name == "Кредиты")
+    assert {child.name for child in credits.children} == {"Кредит для ИП", "Кредит наличными"}
+    assert credits.children[0].path == "Финансы / Кредиты / Кредит для ИП"
+
+
+def test_import_structure_txt_clamps_depth_jumps_and_accepts_parent(project, tmp_path):
+    source = tmp_path / "structure.txt"
+    source.write_text("A\n\t\t\tB\n\tC\n", encoding="utf-8")
+    parent = _group_id(project, "agency")
+    created = import_structure_txt(project, source, parent_id=parent)
+    assert created == 3
+    children = project.groups(parent_id=parent)
+    a = next(child for child in children if child.name == "A")
+    assert [child.name for child in project.groups(parent_id=a.id)] == ["B", "C"]
+
+
+# ---------------------------------------------------------------------------
+# positions
+# ---------------------------------------------------------------------------
+
+
+def test_positions_import_vendor_csv(project, kap_path):
+    count = import_positions(project, SAMPLES / "1.csv")
+    assert count == 1556
+
+    conn = project.connection
+    assert conn.execute("SELECT count(*) FROM Positions").fetchone()[0] == 1556
+    assert conn.execute("SELECT count(*) FROM RelevantURL").fetchone()[0] == 187
+    assert conn.execute("SELECT count(*) FROM Phrases").fetchone()[0] == 19 + 389
+    assert conn.execute("SELECT count(*) FROM PositionColumnsSettings").fetchone()[0] == 1
+    assert conn.execute(
+        "SELECT count(*) FROM Phrases WHERE TargetURLId IS NOT NULL AND TargetURLId > 0"
+    ).fetchone()[0] == 8
+
+    dates = {
+        str(row[0])
+        for row in conn.execute("SELECT DISTINCT Date FROM Positions ORDER BY Date")
+    }
+    assert dates == {"2023-04-28", "2023-05-03", "2023-05-04", "2023-05-05"}
+
+    from keyassort.crypto import encrypt
+
+    phrase_id = conn.execute(
+        "SELECT Id FROM Phrases WHERE Phrase = ?", (encrypt("ботинки купить детские"),)
+    ).fetchone()[0]
+    value = conn.execute(
+        "SELECT Value FROM Positions WHERE PhraseId = ? AND Date = '2023-05-05'",
+        (phrase_id,),
+    ).fetchone()[0]
+    assert value == 13
+
+    # Re-import updates the same rows instead of duplicating them.
+    assert import_positions(project, SAMPLES / "1.csv") == 1556
+    assert conn.execute("SELECT count(*) FROM Positions").fetchone()[0] == 1556
+
+
+def test_positions_import_vendor_xlsx(tmp_path):
+    kap = build_project(tmp_path / "positions.kap")
+    with KapProject(kap) as project:
+        count = import_positions(project, SAMPLES / "2.xlsx")
+        assert count == 1556
+        assert project.connection.execute("SELECT count(*) FROM Positions").fetchone()[0] == 1556
+
+
+def test_positions_vendor_samples_share_schema():
+    workbook = openpyxl.load_workbook(SAMPLES / "2.xlsx", read_only=True)
+    try:
+        header = [cell for cell in next(workbook.active.iter_rows(values_only=True))]
+    finally:
+        workbook.close()
+    assert header == [
+        "Ключевое слово",
+        "Теги",
+        "Частотность",
+        "05.05.2023",
+        "04.05.2023",
+        "03.05.2023",
+        "28.04.2023",
+        "Целевой URL",
+        "Релевантный URL",
+    ]
+    raw = (SAMPLES / "1.csv").read_bytes()
+    assert raw[:2] == b"\xff\xfe"
+    rows = list(csv.reader(io.StringIO(raw.decode("utf-16")), delimiter=";"))
+    assert rows[0] == header
+    assert len(rows) == 390
+
+
+# ---------------------------------------------------------------------------
+# Key Collector XML
+# ---------------------------------------------------------------------------
+
+
+def test_write_kc_xml_roundtrip(project, tmp_path):
+    target = tmp_path / "project.xml"
+    count = write_kc_xml(project, target)
+    assert count == 17
+
+    imported = read_kc4(target)
+    assert imported.container == "xml"
+    assert len(imported.phrases) == 17
+    assert {group.name for group in imported.groups} == {
+        "АНГЛИЙСКИЙ",
+        "РУССКИЙ",
+        "agency",
+        "crm",
+        "logistics",
+        "услуги",
+    }
+    paths = imported.group_paths()
+    by_text = {phrase.text: phrase for phrase in imported.phrases}
+    assert paths[by_text["crm pricing"].group_id] == "АНГЛИЙСКИЙ/agency/crm"
+    assert by_text["crm for agency"].params["P_S1"] == "Low"
+    assert by_text["crm for agency"].params["P_S3"] == "en"
+
+
+def test_write_kc_xml_group_filter(project, tmp_path):
+    agency = _group_id(project, "agency")
+    target = tmp_path / "agency.xml"
+    assert write_kc_xml(project, target, group_id=agency) == 14
+    imported = read_kc4(target)
+    assert len(imported.phrases) == 14
+    assert {group.name for group in imported.groups} == {"agency", "crm"}
+
+
+# ---------------------------------------------------------------------------
+# KC4 reader
+# ---------------------------------------------------------------------------
+
+
+def _build_kc4_sqlite(path: Path, with_groups: bool = True) -> Path:
+    conn = sqlite3.connect(path)
+    try:
+        if with_groups:
+            conn.execute(
+                "CREATE TABLE Groups (Id INTEGER PRIMARY KEY, ParentId INTEGER, Name BLOB)"
+            )
+            conn.execute(
+                "INSERT INTO Groups (Id, ParentId, Name) VALUES (1, 0, ?)",
+                ("Категория".encode("utf-8"),),
+            )
+            conn.execute(
+                "INSERT INTO Groups (Id, ParentId, Name) VALUES (2, 1, ?)",
+                (gzip.compress("Подкатегория".encode("utf-8")),),
+            )
+        conn.execute(
+            "CREATE TABLE Keywords (Id INTEGER PRIMARY KEY, Keyword BLOB, GroupId INTEGER, "
+            "P_N1 REAL, P_N2 REAL, Comment TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO Keywords (Id, Keyword, GroupId, P_N1, P_N2, Comment) VALUES "
+            "(1, ?, 2, 100, 500, 'note')",
+            (gzip.compress("купить слона".encode("utf-8")),),
+        )
+        conn.execute(
+            "INSERT INTO Keywords (Id, Keyword, GroupId, P_N1, P_N2, Comment) VALUES "
+            "(2, ?, ?, 10, 20, '')",
+            ("слон цена".encode("utf-8"), 1 if with_groups else 0),
+        )
+        conn.execute("CREATE TABLE SearchEngines (Id INTEGER PRIMARY KEY, Name TEXT)")
+        conn.execute("INSERT INTO SearchEngines (Id, Name) VALUES (1, 'Yandex')")
+        conn.execute("INSERT INTO SearchEngines (Id, Name) VALUES (2, 'Google')")
+        conn.execute(
+            "CREATE TABLE SerpUrls (KeywordId INTEGER, SearchEngineId INTEGER, "
+            "Position INTEGER, Url BLOB)"
+        )
+        conn.executemany(
+            "INSERT INTO SerpUrls (KeywordId, SearchEngineId, Position, Url) VALUES (?, ?, ?, ?)",
+            [
+                (1, 2, 1, "https://google.example/one"),
+                (1, 2, 2, "https://google.example/two"),
+                (1, 1, 1, "https://yandex.example/one"),
+                (2, 2, 1, "https://google.example/three"),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return path
+
+
+def test_read_kc4_sqlite_groups_params_and_serp(tmp_path):
+    source = _build_kc4_sqlite(tmp_path / "project.kc4")
+    imported = read_kc4(source)
+    assert imported.container == "sqlite"
+    assert imported.meta["keyword_table"] == "Keywords"
+    assert imported.meta["group_table"] == "Groups"
+    assert imported.meta["serp_table"] == "SerpUrls"
+    assert imported.engines == ["Google", "Yandex"]
+    assert imported.group_paths()[2] == "Категория/Подкатегория"
+
+    by_text = {phrase.text: phrase for phrase in imported.phrases}
+    assert set(by_text) == {"купить слона", "слон цена"}
+    assert by_text["купить слона"].group_id == 2
+    assert by_text["купить слона"].params["P_N1"] == 100
+    assert by_text["купить слона"].params["P_N2"] == 500
+    assert by_text["купить слона"].params["Comment"] == "note"
+    assert by_text["купить слона"].serp["Google"] == [
+        "https://google.example/one",
+        "https://google.example/two",
+    ]
+    assert by_text["купить слона"].serp["Yandex"] == ["https://yandex.example/one"]
+    assert any("compressed" in warning for warning in imported.warnings)
+
+
+def test_read_kc4_sqlite_without_groups_uses_root(tmp_path):
+    source = _build_kc4_sqlite(tmp_path / "flat.kc4", with_groups=False)
+    imported = read_kc4(source)
+    assert imported.groups == []
+    assert {phrase.group_id for phrase in imported.phrases} == {0}
+    assert any("no group table" in warning for warning in imported.warnings)
+
+
+def test_read_kc4_sqlite_text_group_path(tmp_path):
+    source = tmp_path / "paths.kc4"
+    conn = sqlite3.connect(source)
+    try:
+        conn.execute(
+            "CREATE TABLE Keywords (Id INTEGER PRIMARY KEY, Keyword TEXT, GroupPath TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO Keywords (Id, Keyword, GroupPath) VALUES (1, 'foo', 'Cat\\Sub')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    imported = read_kc4(source)
+    phrase = imported.phrases[0]
+    assert imported.group_paths()[phrase.group_id] == "Cat/Sub"
+
+
+def test_read_kc4_zip_container(tmp_path):
+    sqlite_path = _build_kc4_sqlite(tmp_path / "inner.kc4")
+    archive_path = tmp_path / "wrapped.kc4"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.write(sqlite_path, "project.kc4")
+    imported = read_kc4(archive_path)
+    assert imported.container == "zip"
+    assert imported.path == str(archive_path)
+    assert {phrase.text for phrase in imported.phrases} == {"купить слона", "слон цена"}
+    assert any("SQLite member" in warning for warning in imported.warnings)
+
+
+def test_read_kc4_generic_xml_group_child(tmp_path):
+    source = tmp_path / "generic.xml"
+    source.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        "<root><keyword><text>foo</text><group>Cat\\Sub</group>"
+        '<param Name="P_N1">5</param><url>https://x.example/</url>'
+        "</keyword></root>",
+        encoding="utf-8",
+    )
+    imported = read_kc4(source)
+    assert imported.container == "xml"
+    phrase = imported.phrases[0]
+    assert phrase.text == "foo"
+    assert imported.group_paths()[phrase.group_id] == "Cat/Sub"
+    assert phrase.params["P_N1"] == "5"
+    assert phrase.serp["Google"] == ["https://x.example/"]
+
+
+def test_read_kc4_rejects_unknown_container(tmp_path):
+    source = tmp_path / "broken.kc4"
+    source.write_bytes(b"not a project at all")
+    with pytest.raises(FormatError, match="unsupported KC4 container"):
+        read_kc4(source)
+
+
+# ---------------------------------------------------------------------------
+# project merge
+# ---------------------------------------------------------------------------
+
+
+def test_merge_projects_remaps_ids_and_parameters(tmp_path):
+    target_path = build_project(tmp_path / "target.kap")
+    source_path = build_project(tmp_path / "source.kap")
+    with KapProject(target_path) as target, KapProject(source_path) as source:
+        agency = _group_id(source, "agency")
+        source.add_phrase(agency, "unique merge phrase")
+        phrase_id = source.connection.execute(
+            "SELECT Id FROM Phrases WHERE Phrase = ?",
+            (encrypt("unique merge phrase"),),
+        ).fetchone()[0]
+        with transaction(source.connection):
+            source.connection.execute(
+                "UPDATE ParValueImp SET P_N1 = 123 WHERE ID = ?", (phrase_id,)
+            )
+            source.connection.execute(
+                "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) VALUES (?, ?, ?, ?)",
+                ("https://merge.example/page", "merge.example", "/page", "https"),
+            )
+            url_id = source.connection.execute(
+                "SELECT id FROM UrlsAll WHERE url = 'https://merge.example/page'"
+            ).fetchone()[0]
+            source.connection.execute(
+                "INSERT INTO SprUrls (id_phrase, npp, id_url, nps, prSpectr, prNewRes, "
+                "Disabled, SearchSystem) VALUES (?, 1, ?, 0, 0, 0, 0, 2)",
+                (phrase_id, url_id),
+            )
+        # A cluster phrase that does not exist in the target project.
+        next_id = source.connection.execute(
+            "SELECT COALESCE(MAX(Id), 0) + 1 FROM Phrases"
+        ).fetchone()[0]
+        with transaction(source.connection):
+            source.connection.execute(
+                "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, idTab, SortOrder) "
+                "VALUES (?, ?, 1, 1, 1, 99)",
+                (next_id, encrypt("unique cluster phrase")),
+            )
+            source.connection.execute(
+                "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
+                (next_id, encrypt("unique cluster phrase")),
+            )
+
+        summary = merge_projects(target, source, mapping={"P_N1": "P_N3"})
+        assert summary["groups_added"] == 6
+        assert summary["clusters_added"] == 2
+        assert summary["phrases_added"] == 18
+        assert summary["phrases_reused"] == 19
+        assert summary["cluster_phrases_added"] == 1
+        assert summary["serp_rows_added"] == 1
+
+        conn = target.connection
+        assert conn.execute("SELECT count(*) FROM ResTable WHERE isGroup = 0").fetchone()[0] == 35
+        target_phrase = conn.execute(
+            "SELECT Id FROM Phrases WHERE Phrase = ?",
+            (encrypt("unique merge phrase"),),
+        ).fetchone()[0]
+        params = conn.execute(
+            "SELECT P_N1, P_N3 FROM ParValueImp WHERE ID = ?", (target_phrase,)
+        ).fetchone()
+        assert params["P_N1"] == 0
+        assert params["P_N3"] == 123
+        assert conn.execute(
+            "SELECT count(*) FROM Phrases WHERE Cluster > 0"
+        ).fetchone()[0] == 3
+        assert target.validate()["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# SERP CSV
+# ---------------------------------------------------------------------------
+
+
+def test_export_serp_csv_delegates_or_falls_back(project, tmp_path, monkeypatch):
+    phrases = project.phrases(limit=0)[:2]
+    _add_serp(
+        project,
+        [phrase.phrase_id for phrase in phrases],
+        ["https://serp.example/one", "https://serp.example/two"],
+    )
+
+    delegated = tmp_path / "serp_delegated.csv"
+    rows = export_serp_csv(project, delegated)
+    assert rows == 4
+    assert delegated.exists() and delegated.stat().st_size > 0
+
+    monkeypatch.setitem(sys.modules, "keyassort.serp", None)
+    local = tmp_path / "serp_local.csv"
+    assert export_serp_csv(project, local) == 4
+    with local.open(encoding="utf-8-sig", newline="") as handle:
+        data = list(csv.reader(handle, delimiter=";"))
+    assert data[0] == ["Keyword", "URL"]
+    assert data[1][0] == phrases[0].text
+    assert data[1][1] == "https://serp.example/one"
+    assert data[2][0] == ""
+    assert data[2][1] == "https://serp.example/two"
+
+
+# ---------------------------------------------------------------------------
+# vendor sample sanity
+# ---------------------------------------------------------------------------
+
+
+def test_vendor_export_sample_layout():
+    workbook = openpyxl.load_workbook(SAMPLES / "export.xlsx")
+    assert workbook.sheetnames == ["Ключевые фразы", "Структура", "ТОП тематики"]
+    assert [cell.value for cell in workbook["Ключевые фразы"][1]] == [
+        "№",
+        "Фраза",
+        "Категория",
+        "кол-во фраз в группе",
+        "(WS)",
+        '"_WS"',
+        "CPCYD",
+    ]
+    structure = workbook["Структура"]
+    assert structure.cell(structure.max_row, 1).value == STRUCTURE_FOOTER
+    top_rows = [
+        row
+        for row in range(2, structure.max_row + 1)
+        if isinstance(structure.cell(row, 2).value, str)
+        and re.fullmatch(r"\d+/\d+", structure.cell(row, 2).value)
+    ]
+    assert len(top_rows) == 6
+    sheet3 = workbook["ТОП тематики"]
+    counts = [sheet3.cell(row, 3).value for row in range(2, sheet3.max_row + 1)]
+    assert min(counts) >= TOP_THEMATIC_MIN
+    assert counts == sorted(counts, reverse=True)

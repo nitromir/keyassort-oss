@@ -38,6 +38,21 @@ def test_parser_has_all_commands() -> None:
         "validate",
         "vacuum",
         "web",
+        "serp-import",
+        "serp-export",
+        "serp-top",
+        "stopwords",
+        "duplicates",
+        "find",
+        "replace",
+        "filter",
+        "cluster",
+        "positions",
+        "positions-import",
+        "positions-report",
+        "niche-top",
+        "niche-urls",
+        "niche-phrase",
     } <= commands
 
 

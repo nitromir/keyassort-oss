@@ -1,0 +1,374 @@
+"""Tests for position tracking and niche-leader analysis.
+
+All tests run on the synthetic project from ``_kap_fixture.py`` (or the
+read-only reference copy) and never touch the network.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from keyassort import KapError
+from keyassort.kap import KapProject
+from keyassort.niche import NicheAnalysis
+from keyassort.positions import PositionColumn, PositionStore
+
+
+def _phrase_id(project: KapProject, text: str) -> int:
+    for phrase in project.phrases(limit=0):
+        if phrase.text == text:
+            return phrase.phrase_id
+    raise AssertionError(f"phrase not found: {text}")
+
+
+def _group_id(project: KapProject, name: str) -> int:
+    return next(group.id for group in project.groups() if group.name == name)
+
+
+def _vendor_xlsx(path: Path, headers: list[str], rows: list[list[object]]) -> Path:
+    openpyxl = pytest.importorskip("openpyxl")
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "История позиций"
+    sheet.append(headers)
+    for row in rows:
+        sheet.append(row)
+    workbook.save(path)
+    return path
+
+
+def _serp_rows(project: KapProject, rows: list[tuple[int, str, int, int]]) -> None:
+    """Insert ``(phrase_id, url, npp, search_system)`` SERP rows."""
+    conn = project.connection
+    url_ids: dict[str, int] = {}
+    for _, url, _, _ in rows:
+        if url in url_ids:
+            continue
+        existing = conn.execute("SELECT id FROM UrlsAll WHERE url = ?", (url,)).fetchone()
+        if existing is not None:
+            url_ids[url] = int(existing[0])
+            continue
+        host = url.split("//", 1)[-1].split("/", 1)[0]
+        cursor = conn.execute(
+            "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) VALUES (?, ?, '', 'https')",
+            (url, host),
+        )
+        url_ids[url] = int(cursor.lastrowid)
+    for phrase_id, url, npp, system in rows:
+        conn.execute(
+            "INSERT INTO SprUrls (id_phrase, npp, id_url, SearchSystem) VALUES (?, ?, ?, ?)",
+            (phrase_id, npp, url_ids[url], system),
+        )
+
+
+def test_columns_crud_and_schema(project: KapProject) -> None:
+    store = PositionStore(project)
+    assert store.columns() == []
+    rowid = store.add_column(
+        PositionColumn(
+            name="Яндекс",
+            url="https://target.example/",
+            top=100,
+            region_id=213,
+            language="ru",
+        )
+    )
+    assert rowid > 0
+    columns = store.columns()
+    assert [(c.name, c.url, c.top, c.region_id, c.language) for c in columns] == [
+        ("Яндекс", "https://target.example/", 100, 213, "ru")
+    ]
+    table = [row[1] for row in project.connection.execute("PRAGMA table_info(Positions)")]
+    assert table == ["id", "PhraseId", "NameIn", "Date", "Value", "SearchSystems", "URLID"]
+
+    store.update_column("Яндекс", top=50, name="Яндекс 2")
+    renamed = store.columns()[0]
+    assert (renamed.name, renamed.top) == ("Яндекс 2", 50)
+    with pytest.raises(KapError):
+        store.add_column(PositionColumn(name="Яндекс 2"))
+
+    store.delete_column("Яндекс 2")
+    assert store.columns() == []
+
+
+def test_readonly_project_rejects_column_writes(readonly_project: KapProject) -> None:
+    store = PositionStore(readonly_project)
+    with pytest.raises(KapError):
+        store.add_column(PositionColumn(name="Google"))
+    assert store.columns() == []
+
+
+def test_import_history_xlsx_vendor_shape(project: KapProject, tmp_path: Path) -> None:
+    phrase_id = _phrase_id(project, "crm for agency")
+    source = _vendor_xlsx(
+        tmp_path / "2.xlsx",
+        [
+            "Ключевое слово",
+            "Теги",
+            "Частотность",
+            "05.05.2023",
+            "04.05.2023",
+            "Целевой URL",
+            "Релевантный URL",
+        ],
+        [
+            [
+                "crm for agency",
+                "crm, agency",
+                100,
+                13,
+                11,
+                "https://target.example/landing",
+                "https://relevant.example/page",
+            ],
+            ["услуги для бизнеса", None, 10, 5, None, None, None],
+            ["not in project", None, 1, 1, 1, None, None],
+        ],
+    )
+    store = PositionStore(project)
+    assert store.import_history(source) == 3
+
+    columns = {column.name: column for column in store.columns()}
+    assert set(columns) == {"05.05.2023", "04.05.2023"}
+    assert columns["05.05.2023"].top == 100
+    assert columns["05.05.2023"].parsing_type == 0
+
+    points = store.history(phrase_id, "05.05.2023")
+    assert [(p.date, p.value, p.search_system) for p in points] == [("2023-05-05", 13, 1)]
+    assert store.history(phrase_id, "04.05.2023")[0].value == 11
+    assert store.target_url(phrase_id, "05.05.2023") == "https://target.example/landing"
+    assert store.relevant_url(phrase_id, "05.05.2023") == "https://relevant.example/page"
+    target_id = project.connection.execute(
+        "SELECT TargetURLId FROM Phrases WHERE Id = ?", (phrase_id,)
+    ).fetchone()[0]
+    assert target_id > 0
+
+    # Re-import refreshes the columns instead of duplicating points.
+    assert store.import_history(source) == 3
+    assert len(store.history(phrase_id, "05.05.2023")) == 1
+
+
+def test_import_history_csv_utf16_semicolon(project: KapProject, tmp_path: Path) -> None:
+    phrase_id = _phrase_id(project, "crm demo")
+    text = (
+        '"Ключевое слово";"Теги";"Частотность";"07.06.2024";"Целевой URL";"Релевантный URL"\n'
+        '"crm demo";"";20;4;;\n'
+    )
+    source = tmp_path / "1.csv"
+    source.write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))
+    store = PositionStore(project)
+    assert store.import_history(source) == 1
+    assert store.history(phrase_id, "07.06.2024")[0].value == 4
+
+
+def test_import_history_requires_dated_columns(project: KapProject, tmp_path: Path) -> None:
+    source = _vendor_xlsx(
+        tmp_path / "plain.xlsx", ["Ключевое слово", "Теги"], [["crm demo", "tag"]]
+    )
+    with pytest.raises(KapError):
+        PositionStore(project).import_history(source)
+
+
+def test_left_pane_history_is_stored_but_not_reported(
+    project: KapProject, tmp_path: Path
+) -> None:
+    cluster_phrase = next(
+        phrase for phrase in project.cluster_phrases() if phrase.text == "cluster phrase one"
+    )
+    source = _vendor_xlsx(
+        tmp_path / "left.xlsx",
+        ["Ключевое слово", "01.01.2024", "02.01.2024"],
+        [["cluster phrase one", 7, 4]],
+    )
+    store = PositionStore(project)
+    assert store.import_history(source) == 2
+    assert [p.value for p in store.history(cluster_phrase.phrase_id, "01.01.2024")] == [7]
+
+    report = tmp_path / "left-report.xlsx"
+    assert store.report(report, ["01.01.2024", "02.01.2024"]) == 0
+
+
+def test_report_vendor_shape_and_dynamics(project: KapProject, tmp_path: Path) -> None:
+    openpyxl = pytest.importorskip("openpyxl")
+    _phrase_id(project, "crm for agency")
+    source = _vendor_xlsx(
+        tmp_path / "report-source.xlsx",
+        [
+            "Ключевое слово",
+            "Теги",
+            "Частотность",
+            "05.05.2023",
+            "04.05.2023",
+            "Целевой URL",
+            "Релевантный URL",
+        ],
+        [
+            [
+                "crm for agency",
+                "crm",
+                100,
+                13,
+                11,
+                "https://target.example/landing",
+                "https://relevant.example/page",
+            ]
+        ],
+    )
+    store = PositionStore(project)
+    store.import_history(source)
+    report = tmp_path / "report.xlsx"
+    assert store.report(report, ["05.05.2023", "04.05.2023"]) == 1
+
+    workbook = openpyxl.load_workbook(report)
+    try:
+        sheet = workbook["История позиций"]
+        header = [cell.value for cell in sheet[1]]
+        assert header[:3] == ["Ключевое слово", "Теги", "Частотность"]
+        assert header[3:5] == ["05.05.2023", "04.05.2023"]
+        assert header[5:] == ["Целевой URL", "Релевантный URL", "Динамика"]
+        row = [cell.value for cell in sheet[2]]
+        assert row[0] == "crm for agency"
+        assert float(row[2]) == 100.0
+        assert (row[3], row[4]) == (13, 11)
+        assert row[5] == "https://target.example/landing"
+        assert row[6] == "https://relevant.example/page"
+        assert row[7] == 2  # latest minus earliest: the phrase dropped
+    finally:
+        workbook.close()
+
+
+def test_competitors_exclude_target_host(project: KapProject) -> None:
+    store = PositionStore(project)
+    store.add_column(PositionColumn(name="Y", url="https://target.example/"))
+    phrase_id = _phrase_id(project, "crm for agency")
+    conn = project.connection
+    url_ids: dict[str, int] = {}
+    for url, host in (
+        ("https://target.example/", "target.example"),
+        ("https://rival.example/a", "rival.example"),
+        ("https://other.example/b", "other.example"),
+    ):
+        cursor = conn.execute(
+            "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) VALUES (?, ?, '', 'https')",
+            (url, host),
+        )
+        url_ids[url] = int(cursor.lastrowid)
+    for url in (
+        "https://target.example/",
+        "https://rival.example/a",
+        "https://rival.example/a",
+        "https://other.example/b",
+    ):
+        conn.execute(
+            "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+            "VALUES (?, 'Y', '2024-01-01', 5, 1, ?)",
+            (phrase_id, url_ids[url]),
+        )
+    assert store.competitors("Y") == ["rival.example", "other.example"]
+
+
+def test_top_thematic_threshold_and_limit(project: KapProject) -> None:
+    conn = project.connection
+    phrase_ids = [
+        int(row[0])
+        for row in conn.execute("SELECT PhraseID FROM ResTable WHERE isGroup = 0 ORDER BY id")
+    ]
+    assert len(phrase_ids) == 17
+    rows = [(phrase_id, "https://big.example/", 1, 1) for phrase_id in phrase_ids[:10]]
+    rows += [(phrase_id, "https://small.example/", 2, 1) for phrase_id in phrase_ids[10:13]]
+    rows += [(phrase_id, "https://big.example/", 1, 2) for phrase_id in phrase_ids[:10]]
+    _serp_rows(project, rows)
+
+    niche = NicheAnalysis(project)
+    assert niche.top_thematic(min_occurrences=10) == [("big.example", 20, 10)]
+    assert niche.top_thematic(min_occurrences=10, limit=1) == [("big.example", 20, 10)]
+    assert niche.top_thematic(min_occurrences=3) == [
+        ("big.example", 20, 10),
+        ("small.example", 3, 3),
+    ]
+    assert niche.top_thematic(min_occurrences=10, engine="yandex") == [
+        ("big.example", 10, 10)
+    ]
+    assert niche.top_thematic(min_occurrences=10, engine="google") == [
+        ("big.example", 10, 10)
+    ]
+
+
+def test_top_urls_group_depth_and_engine(project: KapProject) -> None:
+    agency = _group_id(project, "agency")
+    services = _group_id(project, "услуги")
+    conn = project.connection
+    agency_phrases = [
+        int(row[0])
+        for row in conn.execute(
+            "SELECT PhraseID FROM ResTable WHERE isGroup = 0 AND parentID = ? ORDER BY id",
+            (agency,),
+        )
+    ]
+    outside = _phrase_id(project, "услуги для бизнеса")
+    rows = [
+        (agency_phrases[0], "https://a.example/one", 1, 2),
+        (agency_phrases[1], "https://a.example/one", 2, 2),
+        (agency_phrases[2], "https://a.example/one", 6, 2),
+        (agency_phrases[3], "https://b.example/two", 1, 2),
+        (agency_phrases[4], "https://c.example/three", 1, 1),
+        (outside, "https://a.example/one", 1, 2),
+    ]
+    _serp_rows(project, rows)
+    niche = NicheAnalysis(project)
+    assert niche.top_urls(agency, "google", top_n=5) == [
+        ("https://a.example/one", 2),
+        ("https://b.example/two", 1),
+    ]
+    assert niche.top_urls(agency, "google", top_n=10)[0] == ("https://a.example/one", 3)
+    assert niche.top_urls(agency, "yandex", top_n=10) == [("https://c.example/three", 1)]
+    assert niche.top_urls(services, "google", top_n=10) == [("https://a.example/one", 1)]
+    with pytest.raises(KapError):
+        niche.top_urls(agency, "bing")
+
+
+def test_top_urls_for_phrase_positions(project: KapProject) -> None:
+    phrase_id = _phrase_id(project, "crm for agency")
+    _serp_rows(
+        project,
+        [
+            (phrase_id, "https://one.example/", 1, 2),
+            (phrase_id, "https://two.example/", 2, 2),
+            (phrase_id, "https://three.example/", 3, 2),
+            (phrase_id, "https://yandex.example/", 1, 1),
+        ],
+    )
+    niche = NicheAnalysis(project)
+    assert niche.top_urls_for_phrase(phrase_id, "google", top_n=3) == [
+        ("https://one.example/", 1),
+        ("https://two.example/", 2),
+        ("https://three.example/", 3),
+    ]
+    assert niche.top_urls_for_phrase(phrase_id, "google", top_n=2) == [
+        ("https://one.example/", 1),
+        ("https://two.example/", 2),
+    ]
+    assert niche.top_urls_for_phrase(phrase_id, "yandex", top_n=10) == [
+        ("https://yandex.example/", 1)
+    ]
+
+
+def test_real_project_search_system_mapping(real_kap_path: Path) -> None:
+    with KapProject(real_kap_path, readonly=True) as project:
+        conn = project.connection
+        systems = [row[0] for row in conn.execute("SELECT DISTINCT SearchSystem FROM SprUrls")]
+        assert systems == [2]  # the reference SERP snapshot is Google-only
+        phrase_id = int(conn.execute("SELECT id_phrase FROM SprUrls LIMIT 1").fetchone()[0])
+        niche = NicheAnalysis(project)
+        google = niche.top_urls_for_phrase(phrase_id, "google", top_n=3)
+        assert [position for _, position in google] == [1, 2, 3]
+        assert niche.top_urls_for_phrase(phrase_id, "yandex", top_n=3) == []
+        thematic = niche.top_thematic(min_occurrences=10, limit=5)
+        assert len(thematic) == 5
+        assert thematic[0] == ("play.google.com", 7272, 2765)
+        assert all(mentions >= 10 for _, mentions, _ in thematic)
+        assert thematic == sorted(thematic, key=lambda item: (-item[1], item[0]))
+        # Positions/PositionColumnsSettings are empty in the reference project.
+        assert PositionStore(project).columns() == []

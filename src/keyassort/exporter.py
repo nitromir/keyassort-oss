@@ -118,6 +118,11 @@ def write_xlsx(
 ) -> int:
     """Write ``rows`` to an XLSX workbook with a styled header row.
 
+    The workbook is created in openpyxl's ``write_only`` mode: rows are
+    serialised to the sheet as they arrive instead of being kept in memory,
+    which keeps a 500k-row export inside a few tens of megabytes instead of
+    several gigabytes (``docs/audit/stack-fit.md`` §5.5).
+
     Args:
         path: Destination file.
         rows: Row dictionaries keyed by the first element of ``columns``.
@@ -132,6 +137,7 @@ def write_xlsx(
     """
     try:
         from openpyxl import Workbook
+        from openpyxl.cell import WriteOnlyCell
         from openpyxl.styles import Alignment, Font, PatternFill
         from openpyxl.utils import get_column_letter
     except ImportError as exc:  # pragma: no cover - dependency is declared
@@ -139,27 +145,30 @@ def write_xlsx(
 
     layout = _columns(columns)
     target = Path(path)
-    workbook = Workbook()
-    worksheet = workbook.active
-    worksheet.title = sheet_title[:31] or "keywords"
+    workbook = Workbook(write_only=True)
+    worksheet = workbook.create_sheet(sheet_title[:31] or "keywords")
 
+    # Write-only worksheets serialise their sheet header at the first
+    # ``append``, so layout properties must be set before any row is added.
+    worksheet.freeze_panes = "A2"
     header_font = Font(bold=True, color="FFFFFF")
     header_fill = PatternFill("solid", fgColor="1F4E78")
-    for column_index, (_, header) in enumerate(layout, start=1):
-        cell = worksheet.cell(row=1, column=column_index, value=header)
+    header_row = []
+    for column_index, (_, title) in enumerate(layout, start=1):
+        cell = WriteOnlyCell(worksheet, value=title)
         cell.font = header_font
         cell.fill = header_fill
         cell.alignment = Alignment(horizontal="center")
-        width = max(12, min(60, len(header) + 6))
+        header_row.append(cell)
+        width = max(12, min(60, len(title) + 6))
         worksheet.column_dimensions[get_column_letter(column_index)].width = width
+    worksheet.append(header_row)
 
     count = 0
-    for row_index, row in enumerate(rows, start=2):
-        for column_index, (key, _) in enumerate(layout, start=1):
-            worksheet.cell(row=row_index, column=column_index, value=_cell(row.get(key)))
+    for row in rows:
+        worksheet.append([_cell(row.get(key)) for key, _ in layout])
         count += 1
 
-    worksheet.freeze_panes = "A2"
     if count:
         worksheet.auto_filter.ref = f"A1:{get_column_letter(len(layout))}{count + 1}"
     try:

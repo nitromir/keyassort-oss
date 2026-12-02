@@ -18,10 +18,15 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from . import __version__, languages
+from . import __version__, crypto, languages
+from .cleaning import CleaningTools
+from .clustering import ClusterEngine, apply_clusters
 from .db import CLUSTER_TAB, RESULT_TAB, KapError
 from .kap import KapProject
 from .models import Group
+from .niche import NicheAnalysis
+from .positions import PositionStore
+from .serp import SerpRepository
 
 __all__ = ["build_parser", "main"]
 
@@ -322,6 +327,340 @@ def cmd_vacuum(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serp_import(args: argparse.Namespace) -> int:
+    with _open(args) as project:
+        count = SerpRepository(project).import_csv(args.file, args.engine, args.top_n)
+    print(f"imported {count} SERP rows from {args.file}")
+    return 0
+
+
+def cmd_serp_export(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        count = SerpRepository(project).export_csv(
+            args.output, args.group, top_n=args.top_n
+        )
+    print(f"exported {count} SERP rows to {args.output}")
+    return 0
+
+
+def cmd_serp_top(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        rows = SerpRepository(project).top_urls(
+            args.group, args.limit, engine=args.engine, by_host=args.by_host
+        )
+    if args.json:
+        _print_json([{"url": url, "phrases": count} for url, count in rows])
+        return 0
+    if not rows:
+        print("no SERP URLs")
+        return 0
+    for url, count in rows:
+        print(f"{count:>6}  {url}")
+    return 0
+
+
+def cmd_stopwords(args: argparse.Namespace) -> int:
+    with _open(args, readonly=not (args.create or args.add is not None or args.apply is not None)) as project:
+        tools = CleaningTools(project)
+        if args.create:
+            list_id = tools.create_stop_word_list(args.create)
+            print(f"created stop-word list {list_id}: {args.create}")
+            return 0
+        if args.add is not None:
+            if not args.word:
+                raise KapError("--add needs at least one --word")
+            count = tools.add_stop_words(args.add, args.word)
+            print(f"added {count} stop word(s) to list {args.add}")
+            return 0
+        if args.apply is not None:
+            ids = tools.apply_stop_words(args.apply, args.scope, args.wordform)
+            if args.delete and ids:
+                tools.trash(ids)
+            if args.json:
+                _print_json({"matched": ids, "deleted": bool(args.delete and ids)})
+            else:
+                print(f"matched {len(ids)} phrase(s)")
+                if args.delete:
+                    print(f"moved {len(ids)} phrase(s) to trash")
+            return 0
+        lists = tools.stop_word_lists()
+        if args.list is not None:
+            lists = [item for item in lists if item["id"] == args.list]
+        if args.json:
+            _print_json(lists)
+            return 0
+        if not lists:
+            print("no stop-word lists")
+            return 0
+        for item in lists:
+            print(f"{item['id']:>4}  {item['name']}  ({item['count']} words)")
+            for word in item["words"]:
+                print(f"      {word}")
+    return 0
+
+
+def cmd_duplicates(args: argparse.Namespace) -> int:
+    with _open(args, readonly=not (args.mark or args.delete)) as project:
+        tools = CleaningTools(project)
+        groups = tools.find_duplicates(
+            args.mode, scope=args.scope, exclude_words=args.exclude_word
+        )
+        if args.mark:
+            count = tools.mark_duplicates(groups, args.keep, delete=args.delete)
+            print(f"marked {count} duplicate phrase(s)")
+            return 0
+        if args.json:
+            _print_json(groups)
+            return 0
+        if not groups:
+            print("no duplicates")
+            return 0
+        for index, group in enumerate(groups, 1):
+            print(f"{index:>4}  " + ", ".join(str(phrase_id) for phrase_id in group))
+    return 0
+
+
+def cmd_find(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        ids = CleaningTools(project).find(
+            args.query, args.regex, args.case_sensitive, args.scope
+        )
+    if args.json:
+        _print_json(ids)
+        return 0
+    if not ids:
+        print("no matches")
+        return 0
+    for phrase_id in ids:
+        print(phrase_id)
+    return 0
+
+
+def cmd_replace(args: argparse.Namespace) -> int:
+    with _open(args) as project:
+        if not _confirm(
+            f"replace {args.query!r} with {args.replacement!r}?", args.yes
+        ):
+            print("aborted")
+            return 1
+        count = CleaningTools(project).replace(
+            args.query,
+            args.replacement,
+            args.regex,
+            args.case_sensitive,
+            args.scope,
+        )
+    print(f"replaced {count} phrase(s)")
+    return 0
+
+
+def cmd_filter(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        ids = CleaningTools(project).filter_phrases(
+            args.expression, args.tab, include_groups=args.include_groups
+        )
+    if args.json:
+        _print_json(ids)
+        return 0
+    if not ids:
+        print("no matches")
+        return 0
+    for phrase_id in ids:
+        print(phrase_id)
+    return 0
+
+
+def cmd_cluster(args: argparse.Namespace) -> int:
+    with _open(args, readonly=args.dry_run) as project:
+        conn = project.connection
+        if args.group is not None:
+            phrase_ids = [
+                int(row[0])
+                for row in conn.execute(
+                    "WITH RECURSIVE tree(id) AS ("
+                    "  SELECT id FROM ResTable WHERE id = ? AND isGroup = 1"
+                    "  UNION ALL"
+                    "  SELECT r.id FROM ResTable r JOIN tree t ON r.parentID = t.id "
+                    "  WHERE r.isGroup = 1"
+                    ") "
+                    "SELECT DISTINCT s.id_phrase FROM SprUrls s "
+                    "JOIN Phrases p ON p.Id = s.id_phrase "
+                    "JOIN ResTable leaf ON leaf.PhraseID = s.id_phrase AND leaf.isGroup = 0 "
+                    "JOIN tree ON tree.id = leaf.parentID "
+                    "WHERE s.Disabled = 0",
+                    (args.group,),
+                )
+            ]
+        else:
+            phrase_ids = [
+                int(row[0])
+                for row in conn.execute(
+                    "SELECT DISTINCT s.id_phrase FROM SprUrls s "
+                    "JOIN Phrases p ON p.Id = s.id_phrase WHERE s.Disabled = 0"
+                )
+            ]
+        if not phrase_ids:
+            print("no phrases with SERP data")
+            return 0
+        engine = ClusterEngine(project)
+        results = engine.cluster(
+            phrase_ids,
+            mode=args.mode,
+            strength=args.strength,
+            migration=not args.no_migration,
+            markers=set(args.marker),
+            top_n=args.top_n,
+            exclusions=set(args.exclude),
+            engine=args.engine,
+        )
+        assigned = sum(len(result.phrase_ids) for result in results)
+        if args.json:
+            payload = {
+                "mode": args.mode,
+                "strength": args.strength,
+                "clusters": len(results),
+                "assigned": assigned,
+                "stats": engine.last_stats,
+                "written": None if args.dry_run else "pending",
+            }
+        if args.dry_run:
+            if args.json:
+                _print_json(payload)
+            else:
+                print(
+                    f"dry run: {len(results)} clusters, {assigned} phrases "
+                    f"({engine.last_stats})"
+                )
+            return 0
+        if not _confirm(
+            f"replace the left cluster tree with {len(results)} clusters?", args.yes
+        ):
+            print("aborted")
+            return 1
+        written = apply_clusters(project, results, replace=not args.append)
+        if args.json:
+            payload["written"] = written
+            _print_json(payload)
+            return 0
+        print(
+            f"clustered {written['phrases']} phrases into {written['clusters']} clusters "
+            f"(deleted {written['deleted']} old)"
+        )
+        tops = {}
+        for result in results:
+            if result.top_phrase not in tops:
+                row = conn.execute(
+                    "SELECT Phrase FROM Phrases WHERE Id = ?", (result.top_phrase,)
+                ).fetchone()
+                tops[result.top_phrase] = (
+                    crypto.decrypt_text(row[0]) if row is not None else "?"
+                )
+        for result in results[:20]:
+            print(
+                f"{len(result.phrase_ids):>5}  {tops.get(result.top_phrase, '?')}"
+            )
+        if len(results) > 20:
+            print(f"... and {len(results) - 20} more")
+    return 0
+
+
+def cmd_positions(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        columns = PositionStore(project).columns()
+    if args.json:
+        _print_json(
+            [
+                {
+                    "name": column.name,
+                    "url": column.url,
+                    "top": column.top,
+                    "region_id": column.region_id,
+                    "language": column.language,
+                }
+                for column in columns
+            ]
+        )
+        return 0
+    if not columns:
+        print("no position columns")
+        return 0
+    for column in columns:
+        print(
+            f"{column.name}  url={column.url or '-'}  top={column.top}  "
+            f"region={column.region_id}  language={column.language or '-'}"
+        )
+    return 0
+
+
+def cmd_positions_import(args: argparse.Namespace) -> int:
+    with _open(args) as project:
+        count = PositionStore(project).import_history(args.file)
+    print(f"imported {count} position row(s) from {args.file}")
+    return 0
+
+
+def cmd_positions_report(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        count = PositionStore(project).report(args.output, args.column)
+    print(f"exported {count} phrase(s) to {args.output}")
+    return 0
+
+
+def cmd_niche_top(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        rows = NicheAnalysis(project).top_thematic(
+            args.min, args.limit, engine=args.engine
+        )
+    if args.json:
+        _print_json(
+            [
+                {"host": host, "mentions": mentions, "phrases": phrases}
+                for host, mentions, phrases in rows
+            ]
+        )
+        return 0
+    if not rows:
+        print("no hosts")
+        return 0
+    for host, mentions, phrases in rows:
+        print(f"{mentions:>8}  {phrases:>8}  {host}")
+    return 0
+
+
+def cmd_niche_urls(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        niche = NicheAnalysis(project)
+        if args.cluster is not None:
+            rows = niche.top_urls_for_cluster(args.cluster, args.engine, args.top_n)
+        else:
+            rows = niche.top_urls(args.group, args.engine, args.top_n)
+    if args.json:
+        _print_json([{"url": url, "phrases": count} for url, count in rows])
+        return 0
+    if not rows:
+        print("no URLs")
+        return 0
+    for url, count in rows:
+        print(f"{count:>6}  {url}")
+    return 0
+
+
+def cmd_niche_phrase(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        rows = NicheAnalysis(project).top_urls_for_phrase(
+            args.phrase, args.engine, args.top_n
+        )
+    if args.json:
+        _print_json([{"url": url, "position": position} for url, position in rows])
+        return 0
+    if not rows:
+        print("no URLs")
+        return 0
+    for url, position in rows:
+        print(f"{position:>4}  {url}")
+    return 0
+
+
 def cmd_web(args: argparse.Namespace) -> int:
     project_path = Path(args.project).expanduser().resolve()
     if not project_path.exists():
@@ -503,6 +842,158 @@ def build_parser() -> argparse.ArgumentParser:
         help="open the project read-only and hide edit controls",
     )
     web.set_defaults(func=cmd_web)
+
+    serp_import = subparsers.add_parser("serp-import", help="import SERP results")
+    serp_import.add_argument("project")
+    serp_import.add_argument("file")
+    serp_import.add_argument("--engine", choices=("yandex", "google"), required=True)
+    serp_import.add_argument("--top-n", type=int, default=10)
+    serp_import.set_defaults(func=cmd_serp_import)
+
+    serp_export = subparsers.add_parser("serp-export", help="export SERP results")
+    serp_export.add_argument("project")
+    serp_export.add_argument("-o", "--output", required=True)
+    serp_export.add_argument("--group", type=int, default=None)
+    serp_export.add_argument("--top-n", type=int, default=None)
+    serp_export.set_defaults(func=cmd_serp_export)
+
+    serp_top = subparsers.add_parser("serp-top", help="top SERP URLs")
+    serp_top.add_argument("project")
+    serp_top.add_argument("--group", type=int, default=None)
+    serp_top.add_argument("--limit", type=int, default=100)
+    serp_top.add_argument("--engine", choices=("yandex", "google"), default=None)
+    serp_top.add_argument("--by-host", action="store_true")
+    serp_top.add_argument("--json", action="store_true")
+    serp_top.set_defaults(func=cmd_serp_top)
+
+    stopwords = subparsers.add_parser("stopwords", help="stop-word lists")
+    stopwords.add_argument("project")
+    stopwords.add_argument("--list", type=int, default=None, help="show one list")
+    stopwords.add_argument("--create", metavar="NAME", default=None)
+    stopwords.add_argument("--add", type=int, metavar="LIST_ID", default=None)
+    stopwords.add_argument("--word", action="append", default=[])
+    stopwords.add_argument("--apply", type=int, metavar="LIST_ID", default=None)
+    stopwords.add_argument(
+        "--scope", choices=("all", "results", "clusters"), default="all"
+    )
+    stopwords.add_argument(
+        "--wordform", choices=("partial", "full", "none"), default="partial"
+    )
+    stopwords.add_argument("--delete", action="store_true")
+    stopwords.add_argument("--json", action="store_true")
+    stopwords.set_defaults(func=cmd_stopwords)
+
+    duplicates = subparsers.add_parser("duplicates", help="find or mark duplicates")
+    duplicates.add_argument("project")
+    duplicates.add_argument("--mode", choices=("general", "exact"), default="general")
+    duplicates.add_argument(
+        "--scope", choices=("all", "results", "clusters"), default="all"
+    )
+    duplicates.add_argument("--exclude-word", action="append", default=[])
+    duplicates.add_argument("--mark", action="store_true")
+    duplicates.add_argument(
+        "--keep", choices=("top", "bottom", "first", "last"), default="top"
+    )
+    duplicates.add_argument("--delete", action="store_true")
+    duplicates.add_argument("--json", action="store_true")
+    duplicates.set_defaults(func=cmd_duplicates)
+
+    find = subparsers.add_parser("find", help="find phrases by text or regex")
+    find.add_argument("project")
+    find.add_argument("--query", required=True)
+    find.add_argument("--regex", action="store_true")
+    find.add_argument("--case-sensitive", action="store_true")
+    find.add_argument(
+        "--scope", choices=("all", "results", "clusters"), default="all"
+    )
+    find.add_argument("--json", action="store_true")
+    find.set_defaults(func=cmd_find)
+
+    replace = subparsers.add_parser("replace", help="replace phrase text")
+    replace.add_argument("project")
+    replace.add_argument("--query", required=True)
+    replace.add_argument("--with", dest="replacement", required=True)
+    replace.add_argument("--regex", action="store_true")
+    replace.add_argument("--case-sensitive", action="store_true")
+    replace.add_argument(
+        "--scope", choices=("all", "results", "clusters"), default="all"
+    )
+    replace.add_argument("-y", "--yes", action="store_true")
+    replace.set_defaults(func=cmd_replace)
+
+    filter_cmd = subparsers.add_parser("filter", help="boolean phrase filter")
+    filter_cmd.add_argument("project")
+    filter_cmd.add_argument("--expression", required=True)
+    filter_cmd.add_argument("--tab", choices=("results", "clusters"), default="results")
+    filter_cmd.add_argument("--include-groups", action="store_true")
+    filter_cmd.add_argument("--json", action="store_true")
+    filter_cmd.set_defaults(func=cmd_filter)
+
+    cluster = subparsers.add_parser("cluster", help="cluster phrases by SERP overlap")
+    cluster.add_argument("project")
+    cluster.add_argument("--mode", choices=("soft", "middle", "hard"), default="middle")
+    cluster.add_argument("--strength", type=int, default=3)
+    cluster.add_argument("--top-n", type=int, default=10)
+    cluster.add_argument("--engine", choices=("yandex", "google"), default=None)
+    cluster.add_argument("--group", type=int, default=None)
+    cluster.add_argument("--marker", action="append", type=int, default=[])
+    cluster.add_argument("--exclude", action="append", default=[])
+    cluster.add_argument("--no-migration", action="store_true")
+    cluster.add_argument("--append", action="store_true")
+    cluster.add_argument("--dry-run", action="store_true")
+    cluster.add_argument("-y", "--yes", action="store_true")
+    cluster.add_argument("--json", action="store_true")
+    cluster.set_defaults(func=cmd_cluster)
+
+    positions = subparsers.add_parser("positions", help="list position columns")
+    positions.add_argument("project")
+    positions.add_argument("--json", action="store_true")
+    positions.set_defaults(func=cmd_positions)
+
+    positions_import = subparsers.add_parser(
+        "positions-import", help="import position history"
+    )
+    positions_import.add_argument("project")
+    positions_import.add_argument("file")
+    positions_import.set_defaults(func=cmd_positions_import)
+
+    positions_report = subparsers.add_parser(
+        "positions-report", help="export position history"
+    )
+    positions_report.add_argument("project")
+    positions_report.add_argument("-o", "--output", required=True)
+    positions_report.add_argument("--column", action="append", required=True)
+    positions_report.set_defaults(func=cmd_positions_report)
+
+    niche_top = subparsers.add_parser("niche-top", help="top thematic sites")
+    niche_top.add_argument("project")
+    niche_top.add_argument("--engine", choices=("yandex", "google"), default=None)
+    niche_top.add_argument("--min", type=int, default=10)
+    niche_top.add_argument("--limit", type=int, default=100)
+    niche_top.add_argument("--json", action="store_true")
+    niche_top.set_defaults(func=cmd_niche_top)
+
+    niche_urls = subparsers.add_parser("niche-urls", help="top URLs for a group")
+    niche_urls.add_argument("project")
+    niche_target = niche_urls.add_mutually_exclusive_group(required=True)
+    niche_target.add_argument("--group", type=int)
+    niche_target.add_argument("--cluster", type=int)
+    niche_urls.add_argument("--engine", choices=("yandex", "google"), default="google")
+    niche_urls.add_argument("--top-n", type=int, default=10)
+    niche_urls.add_argument("--json", action="store_true")
+    niche_urls.set_defaults(func=cmd_niche_urls)
+
+    niche_phrase = subparsers.add_parser(
+        "niche-phrase", help="top URLs for one phrase"
+    )
+    niche_phrase.add_argument("project")
+    niche_phrase.add_argument("--phrase", type=int, required=True)
+    niche_phrase.add_argument(
+        "--engine", choices=("yandex", "google"), default="google"
+    )
+    niche_phrase.add_argument("--top-n", type=int, default=10)
+    niche_phrase.add_argument("--json", action="store_true")
+    niche_phrase.set_defaults(func=cmd_niche_phrase)
 
     return parser
 

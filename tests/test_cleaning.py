@@ -1,0 +1,532 @@
+"""Tests for :mod:`keyassort.cleaning`.
+
+The suite runs on the synthetic project from ``_kap_fixture.py`` and, when the
+reference project is available, on a read-only temporary copy of it.  No
+network access and no writes to the reference file.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from keyassort import crypto
+from keyassort.cleaning import CleaningTools
+from keyassort.kap import KapError, KapProject
+
+# ----------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------
+
+
+def _raw(project: KapProject, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+    return project.connection.execute(sql, params).fetchall()
+
+
+def _phrase_id(project: KapProject, text: str) -> int:
+    row = _raw(project, "SELECT Id FROM Phrases WHERE Phrase = ?", (crypto.encrypt(text),))
+    assert row, f"phrase {text!r} not found"
+    return int(row[0]["Id"])
+
+
+def _add(project: KapProject, group_name: str, text: str, volume: float = 0.0) -> int:
+    group_id = next(group.id for group in project.groups() if group.name == group_name)
+    project.add_phrase(group_id, text)
+    phrase_id = _phrase_id(project, text)
+    if volume:
+        project.connection.execute(
+            "UPDATE ParValueImp SET P_N1 = ? WHERE ID = ?", (float(volume), phrase_id)
+        )
+    return phrase_id
+
+
+def _master_text(project: KapProject, phrase_id: int) -> str:
+    row = _raw(project, "SELECT Phrase FROM Phrases WHERE Id = ?", (phrase_id,))
+    return crypto.decrypt(row[0]["Phrase"])
+
+
+def _add_russian(project: KapProject, texts: list[str], volumes: dict[str, float] | None = None) -> dict[str, int]:
+    volumes = volumes or {}
+    return {text: _add(project, "услуги", text, volumes.get(text, 0.0)) for text in texts}
+
+
+# ----------------------------------------------------------------------
+# stop words
+# ----------------------------------------------------------------------
+
+
+def test_stop_word_lists_crud(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    assert tools.stop_word_lists() == []
+
+    list_id = tools.create_stop_word_list("  base  ")
+    assert list_id > 0
+    lists = tools.stop_word_lists()
+    assert [(item["name"], item["count"]) for item in lists] == [("base", 0)]
+
+    # "Добавить списком": newline/comma separated, case-insensitive dedupe.
+    assert tools.add_stop_words(list_id, "zoho\nHubSpot, zoho") == 2
+    assert tools.add_stop_words(list_id, ["ZOHO", "bitrix"]) == 1
+    lists = tools.stop_word_lists()
+    assert lists[0]["count"] == 3
+    assert lists[0]["words"] == ["zoho", "HubSpot", "bitrix"]
+
+    assert tools.remove_stop_words(list_id, ["HUBSPOT"]) == 1
+    assert tools.remove_stop_words(list_id, ["missing"]) == 0
+    assert tools.stop_word_lists()[0]["words"] == ["zoho", "bitrix"]
+
+    assert tools.delete_stop_word_list(list_id) == 1
+    assert tools.stop_word_lists() == []
+    assert tools.delete_stop_word_list(list_id) == 0
+
+    with pytest.raises(KapError):
+        tools.create_stop_word_list("   ")
+    with pytest.raises(KapError):
+        tools.add_stop_words(999_999, ["x"])
+    with pytest.raises(KapError):
+        tools.apply_stop_words(999_999)
+
+
+def test_stop_word_table_schema(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    list_id = tools.create_stop_word_list("schema")
+    tools.add_stop_words(list_id, ["a"])
+    columns = [
+        str(row["name"])
+        for row in _raw(project, "PRAGMA table_info(StopWords)")
+    ]
+    assert columns == ["id", "TabId", "Name"]
+    foreign_keys = _raw(project, "PRAGMA foreign_key_list(StopWords)")
+    assert any(
+        row["table"] == "StopWordsTab" and row["on_delete"] == "CASCADE"
+        for row in foreign_keys
+    )
+    assert project.validate()["ok"] is True
+    tools.delete_stop_word_list(list_id)
+    assert _raw(project, "SELECT count(*) FROM StopWords")[0][0] == 0
+
+
+def test_stop_word_wordforms(project: KapProject) -> None:
+    ids = _add_russian(
+        project,
+        ["куплю услугу", "услуга под ключ", "маркетинг"],
+    )
+    tools = CleaningTools(project)
+    single = tools.create_stop_word_list("single")
+    tools.add_stop_words(single, ["услуга"])
+
+    # "partial" and "full" are identical for a one-token stop word; both
+    # match every wordform of "услуга".
+    expected = {
+        _phrase_id(project, "услуги для бизнеса"),
+        _phrase_id(project, "услуги бухгалтерии"),
+        _phrase_id(project, "услуги маркетинга"),
+        ids["куплю услугу"],
+        ids["услуга под ключ"],
+    }
+    assert set(tools.apply_stop_words(single, wordform="partial")) == expected
+    assert set(tools.apply_stop_words(single, wordform="full")) == expected
+    # "none" is a literal substring: "услуга" is not a substring of "услуги".
+    assert tools.apply_stop_words(single, wordform="none") == [ids["услуга под ключ"]]
+
+    multi = tools.create_stop_word_list("multi")
+    tools.add_stop_words(multi, ["услуги для бизнеса"])
+    assert tools.apply_stop_words(multi, wordform="full") == [
+        _phrase_id(project, "услуги для бизнеса")
+    ]
+    assert set(tools.apply_stop_words(multi, wordform="partial")) == expected
+    assert tools.apply_stop_words(multi, wordform="none") == [
+        _phrase_id(project, "услуги для бизнеса")
+    ]
+
+    with pytest.raises(KapError):
+        tools.apply_stop_words(single, wordform="stems")
+    with pytest.raises(KapError):
+        tools.apply_stop_words(single, scope="middle")
+
+
+def test_stop_word_scope(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    list_id = tools.create_stop_word_list("cluster")
+    tools.add_stop_words(list_id, ["cluster"])
+    cluster_ids = {
+        _phrase_id(project, "cluster phrase one"),
+        _phrase_id(project, "cluster phrase two"),
+    }
+    assert set(tools.apply_stop_words(list_id, scope="clusters")) == cluster_ids
+    assert tools.apply_stop_words(list_id, scope="results") == []
+    assert set(tools.apply_stop_words(list_id, scope="all")) == cluster_ids
+    assert set(tools.apply_stop_words(list_id, scope="left")) == cluster_ids
+
+
+# ----------------------------------------------------------------------
+# implicit duplicates
+# ----------------------------------------------------------------------
+
+
+def test_find_duplicates_general_and_exact(project: KapProject) -> None:
+    ids = _add_russian(
+        project,
+        ["купить дом", "купил дома", "дом купить", "Купить дом", "купить квартиру"],
+        {
+            "купить дом": 30,
+            "купил дома": 10,
+            "дом купить": 20,
+            "Купить дом": 5,
+            "купить квартиру": 1,
+        },
+    )
+    _add(project, "agency", "crm agency")
+    _add(project, "услуги", "crm для agency")
+    tools = CleaningTools(project)
+
+    groups = tools.find_duplicates("general")
+    dom = next(group for group in groups if ids["купить дом"] in group)
+    assert dom == [
+        ids["купить дом"],
+        ids["дом купить"],
+        ids["купил дома"],
+        ids["Купить дом"],
+    ]
+    assert ids["купить квартиру"] not in dom
+
+    # Function-word exclusions merge "crm for agency", "crm agency" and
+    # "crm для agency".
+    crm = next(group for group in groups if _phrase_id(project, "crm agency") in group)
+    assert {
+        _phrase_id(project, "crm for agency"),
+        _phrase_id(project, "crm agency"),
+        _phrase_id(project, "crm для agency"),
+    } <= set(crm)
+
+    exact = tools.find_duplicates("exact")
+    dom_exact = next(group for group in exact if ids["купить дом"] in group)
+    assert dom_exact == [ids["купить дом"], ids["Купить дом"]]
+
+    # Extra exclusion words are additive: "software" turns
+    # "agency crm software" into a member of the crm group.
+    without = tools.find_duplicates("general")
+    with_extra = tools.find_duplicates("general", exclude_words="software")
+    software_id = _phrase_id(project, "agency crm software")
+    assert software_id not in next(group for group in without if ids["купить дом"] in group)
+    assert software_id in next(
+        group for group in with_extra if _phrase_id(project, "crm agency") in group
+    )
+
+    # Scope: the дом group lives on the results tab only.
+    assert not any(
+        ids["купить дом"] in group
+        for group in tools.find_duplicates("general", scope="clusters")
+    )
+    assert any(
+        ids["купить дом"] in group
+        for group in tools.find_duplicates("general", scope="results")
+    )
+
+    with pytest.raises(KapError):
+        tools.find_duplicates("fuzzy")
+    with pytest.raises(KapError):
+        tools.find_duplicates("general", scope="middle")
+
+
+def test_mark_duplicates_disable_and_restore(project: KapProject) -> None:
+    ids = _add_russian(
+        project,
+        ["купить дом", "купил дома", "дом купить", "Купить дом"],
+        {"купить дом": 30, "купил дома": 10, "дом купить": 20, "Купить дом": 5},
+    )
+    tools = CleaningTools(project)
+    groups = tools.find_duplicates("general")
+    dom = next(group for group in groups if ids["купить дом"] in group)
+
+    assert tools.mark_duplicates([dom], keep="top") == 3
+    disabled = {
+        int(row["Id"]): int(row["Disabled"])
+        for row in _raw(project, "SELECT Id, Disabled FROM Phrases WHERE Id IN (?,?,?,?)", tuple(dom))
+    }
+    assert disabled[ids["купить дом"]] == 0
+    assert all(disabled[pid] == 1 for pid in dom if pid != ids["купить дом"])
+    leaf_flags = {
+        int(row["PhraseID"]): int(row["Disabled"])
+        for row in _raw(
+            project,
+            "SELECT PhraseID, Disabled FROM ResTable WHERE isGroup = 0 "
+            "AND PhraseID IN (?,?,?,?)",
+            tuple(dom),
+        )
+    }
+    assert leaf_flags[ids["купить дом"]] == 0
+    assert all(leaf_flags[pid] == 1 for pid in dom if pid != ids["купить дом"])
+
+    assert tools.restore(dom) == 4
+    assert _raw(
+        project, "SELECT count(*) FROM Phrases WHERE Disabled = 1"
+    )[0][0] == 0
+    assert _raw(
+        project, "SELECT count(*) FROM ResTable WHERE Disabled = 1"
+    )[0][0] == 0
+
+    for keep, expected in (
+        ("first", ids["купить дом"]),
+        ("last", ids["Купить дом"]),
+        ("bottom", ids["Купить дом"]),
+    ):
+        tools.restore(dom)
+        assert tools.mark_duplicates([dom], keep=keep) == 3
+        flags = {
+            int(row["Id"]): int(row["Disabled"])
+            for row in _raw(
+                project, "SELECT Id, Disabled FROM Phrases WHERE Id IN (?,?,?,?)", tuple(dom)
+            )
+        }
+        assert flags[expected] == 0
+        assert all(flags[pid] == 1 for pid in dom if pid != expected)
+
+    with pytest.raises(KapError):
+        tools.mark_duplicates([dom], keep="middle")
+
+
+def test_mark_duplicates_delete(project: KapProject, kap_path: Path) -> None:
+    ids = _add_russian(
+        project,
+        ["купить дом", "купил дома", "дом купить", "Купить дом"],
+        {"купить дом": 30, "купил дома": 10, "дом купить": 20, "Купить дом": 5},
+    )
+    tools = CleaningTools(project)
+    groups = tools.find_duplicates("general")
+    dom = next(group for group in groups if ids["купить дом"] in group)
+    before_phrases = _raw(project, "SELECT count(*) FROM Phrases")[0][0]
+    before_meta = _raw(project, "SELECT count(*) FROM ParValueImp")[0][0]
+    before_leaves = _raw(project, "SELECT count(*) FROM ResTable WHERE isGroup = 0")[0][0]
+
+    assert tools.mark_duplicates([dom], keep="top", delete=True) == 3
+    assert _raw(project, "SELECT count(*) FROM Phrases")[0][0] == before_phrases - 3
+    assert _raw(project, "SELECT count(*) FROM ParValueImp")[0][0] == before_meta - 3
+    assert (
+        _raw(project, "SELECT count(*) FROM ResTable WHERE isGroup = 0")[0][0]
+        == before_leaves - 3
+    )
+    assert _master_text(project, ids["купить дом"]) == "купить дом"
+    assert not _raw(project, "SELECT 1 FROM Phrases WHERE Id = ?", (ids["купил дома"],))
+    parent = _raw(
+        project, "SELECT parentID FROM ResTable WHERE isGroup = 0 AND PhraseID = ?",
+        (ids["купить дом"],),
+    )[0]["parentID"]
+    orders = [
+        int(row["SortOrder"])
+        for row in _raw(
+            project, "SELECT SortOrder FROM ResTable WHERE isGroup = 0 AND parentID = ? "
+            "ORDER BY SortOrder",
+            (parent,),
+        )
+    ]
+    assert orders == list(range(len(orders)))
+    assert list(kap_path.parent.glob("*.bak-duplicates-*"))
+
+
+# ----------------------------------------------------------------------
+# find / replace
+# ----------------------------------------------------------------------
+
+
+def test_find_modes_and_scope(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    assert len(tools.find("crm")) == 14
+    assert tools.find("CRM", case_sensitive=True) == []
+    assert len(tools.find("crm", scope="results")) == 14
+    assert tools.find("crm", scope="clusters") == []
+    regex_hits = tools.find(r"^crm\b", regex=True)
+    assert len(regex_hits) == 11
+    assert all(_master_text(project, pid).startswith("crm") for pid in regex_hits)
+
+    with pytest.raises(KapError):
+        tools.find("")
+    with pytest.raises(KapError):
+        tools.find("(", regex=True)
+    with pytest.raises(KapError):
+        tools.find("crm", scope="middle")
+
+
+def test_replace_updates_master_meta_and_leaves(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    agency_id = _phrase_id(project, "crm for agency")
+
+    assert tools.replace("crm", "CRM") == 14
+    assert _master_text(project, agency_id) == "CRM for agency"
+    meta = _raw(project, "SELECT Phrase FROM ParValueImp WHERE ID = ?", (agency_id,))
+    assert crypto.decrypt(meta[0]["Phrase"]) == "CRM for agency"
+    leaves = _raw(
+        project, "SELECT Phrase FROM ResTable WHERE isGroup = 0 AND PhraseID = ?", (agency_id,)
+    )
+    assert len(leaves) == 1
+    assert crypto.decrypt(leaves[0]["Phrase"]) == "CRM for agency"
+    # Group names are not part of the phrase text and stay untouched.
+    group_name = _raw(project, "SELECT NameGroup FROM ResTable WHERE id = 1")[0]["NameGroup"]
+    assert crypto.decrypt(group_name) == "АНГЛИЙСКИЙ"
+    assert len(tools.find("CRM", case_sensitive=True)) == 14
+    assert tools.replace("crm", "CRM") == 0
+    assert project.validate()["ok"] is True
+
+
+def test_replace_regex_and_scope(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    assert tools.replace(r"\bcrm\b", "CRM", regex=True) == 14
+    assert tools.replace(r"\bCRM\b", "crm", regex=True) == 14
+
+    cluster_one = _phrase_id(project, "cluster phrase one")
+    assert tools.replace("cluster", "CLUSTER", scope="clusters") == 2
+    assert _master_text(project, cluster_one) == "CLUSTER phrase one"
+    meta = _raw(project, "SELECT Phrase FROM ParValueImp WHERE ID = ?", (cluster_one,))
+    assert crypto.decrypt(meta[0]["Phrase"]) == "CLUSTER phrase one"
+    assert not _raw(
+        project, "SELECT 1 FROM ResTable WHERE isGroup = 0 AND PhraseID = ?", (cluster_one,)
+    )
+    assert tools.replace("cluster", "x", scope="results") == 0
+
+    with pytest.raises(KapError):
+        tools.replace("", "x")
+    with pytest.raises(KapError):
+        tools.replace("(", "x", regex=True)
+    with pytest.raises(KapError):
+        tools.replace("(crm)", r"\9", regex=True)
+
+
+# ----------------------------------------------------------------------
+# filters
+# ----------------------------------------------------------------------
+
+
+def test_filter_language(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    assert len(tools.filter_phrases("crm AND agency")) == 5
+    assert len(tools.filter_phrases("crm -pricing")) == 13
+    assert tools.filter_phrases('"crm pricing"') == [_phrase_id(project, "crm pricing")]
+    assert len(tools.filter_phrases("(crm OR seo) AND agency")) == 5
+    assert len(tools.filter_phrases("crm AND (pricing OR demo)")) == 2
+    assert len(tools.filter_phrases("crm +agency")) == 5
+    assert len(tools.filter_phrases("CRM")) == 14
+    assert len(tools.filter_phrases("crm OR seo")) == 14
+    # The results tab excludes the two cluster-only phrases.
+    assert len(tools.filter_phrases("-crm")) == 3
+    assert len(tools.filter_phrases("crm && agency")) == 5
+    assert len(tools.filter_phrases("crm И agency")) == 5
+    assert len(tools.filter_phrases("crm ИЛИ seo")) == 14
+    assert len(tools.filter_phrases("NOT crm")) == 3
+    assert len(tools.filter_phrases("НЕ crm")) == 3
+
+
+def test_filter_tabs_and_group_names(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    assert set(tools.filter_phrases("cluster", tab="clusters")) == {
+        _phrase_id(project, "cluster phrase one"),
+        _phrase_id(project, "cluster phrase two"),
+    }
+    assert tools.filter_phrases("crm", tab="clusters") == []
+    assert tools.filter_phrases("АНГЛИЙСКИЙ") == []
+    # CLN-12: group/category names participate when requested.
+    assert len(tools.filter_phrases("АНГЛИЙСКИЙ", include_groups=True)) == 14
+    assert len(tools.filter_phrases("agency", include_groups=True)) == 14
+
+
+def test_filter_errors(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    for expression in ("", "   ", "crm AND", "(crm", "crm )", '"crm'):
+        with pytest.raises(KapError):
+            tools.filter_phrases(expression)
+    with pytest.raises(KapError):
+        tools.filter_phrases("crm", tab="middle")
+
+
+# ----------------------------------------------------------------------
+# colours and trash
+# ----------------------------------------------------------------------
+
+
+def test_colors(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    phrase_id = _phrase_id(project, "crm pricing")
+
+    assert tools.set_color([phrase_id], "red") == 1
+    assert _raw(project, "SELECT BackColor FROM Phrases WHERE Id = ?", (phrase_id,))[0][0] == -65536
+    assert (
+        _raw(
+            project, "SELECT BackColor FROM ResTable WHERE isGroup = 0 AND PhraseID = ?",
+            (phrase_id,),
+        )[0][0]
+        == -65536
+    )
+
+    assert tools.set_color([phrase_id], "#00FF00") == 1
+    assert _raw(project, "SELECT BackColor FROM Phrases WHERE Id = ?", (phrase_id,))[0][0] == -16711936
+    assert tools.set_color([phrase_id], 5) == 1
+    assert _raw(project, "SELECT BackColor FROM Phrases WHERE Id = ?", (phrase_id,))[0][0] == 5
+    assert tools.clear_color([phrase_id]) == 1
+    assert _raw(project, "SELECT BackColor FROM Phrases WHERE Id = ?", (phrase_id,))[0][0] == -1
+    assert tools.set_color([phrase_id], "blue") == 1
+    assert tools.set_color([phrase_id], None) == 1
+    assert _raw(project, "SELECT BackColor FROM Phrases WHERE Id = ?", (phrase_id,))[0][0] == -1
+    assert tools.set_color([999_999], "red") == 0
+    with pytest.raises(KapError):
+        tools.set_color([phrase_id], "chartreuse")
+
+
+def test_trash_and_restore(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    phrase_id = _phrase_id(project, "crm demo")
+    assert tools.trash([phrase_id]) == 1
+    assert _raw(project, "SELECT Disabled FROM Phrases WHERE Id = ?", (phrase_id,))[0][0] == 1
+    assert (
+        _raw(
+            project, "SELECT Disabled FROM ResTable WHERE isGroup = 0 AND PhraseID = ?",
+            (phrase_id,),
+        )[0][0]
+        == 1
+    )
+    assert tools.restore([phrase_id]) == 1
+    assert _raw(project, "SELECT Disabled FROM Phrases WHERE Id = ?", (phrase_id,))[0][0] == 0
+    assert (
+        _raw(
+            project, "SELECT Disabled FROM ResTable WHERE isGroup = 0 AND PhraseID = ?",
+            (phrase_id,),
+        )[0][0]
+        == 0
+    )
+    assert tools.trash([999_999]) == 0
+
+
+def test_readonly_project(readonly_project: KapProject) -> None:
+    tools = CleaningTools(readonly_project)
+    assert len(tools.find("crm")) == 14
+    assert len(tools.filter_phrases("crm AND agency")) == 5
+    assert tools.stop_word_lists() == []
+    with pytest.raises(KapError):
+        tools.remove_stop_words(1, ["x"])
+    with pytest.raises(KapError):
+        tools.trash([_phrase_id(readonly_project, "crm demo")])
+    with pytest.raises(KapError):
+        tools.create_stop_word_list("base")
+
+
+# ----------------------------------------------------------------------
+# reference project (read-only)
+# ----------------------------------------------------------------------
+
+
+def test_real_project_readonly(real_kap_path: Path) -> None:
+    with KapProject(real_kap_path, readonly=True) as project:
+        tools = CleaningTools(project)
+        assert tools.stop_word_lists() == []
+        found = tools.find("crm")
+        assert found
+        assert len(tools.find("crm", scope="results")) <= len(found)
+        assert tools.filter_phrases("crm AND (crm OR agency)")
+        exact = tools.find_duplicates("exact")
+        assert exact
+        assert all(len(group) >= 2 for group in exact)
+        general = tools.find_duplicates("general")
+        assert general
+        assert all(len(group) >= 2 for group in general)
+        with pytest.raises(KapError):
+            tools.set_color([found[0]], "red")

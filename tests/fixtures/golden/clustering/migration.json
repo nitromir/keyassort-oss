@@ -1,0 +1,25 @@
+{
+  "name": "migration",
+  "source": "docs/audit/website-features.md §3 CLU-04: migration moves a phrase to the group with which it has the strongest overlap",
+  "calibration": "pending against KeyAssort 3.2.5; expectations derived from the documented semantics, not from a reference run",
+  "mode": "middle",
+  "strength": 3,
+  "migration": true,
+  "top_n": 10,
+  "markers": [],
+  "exclusions": [],
+  "phrases": {
+    "c1": ["https://one.example/1", "https://one.example/2", "https://one.example/3", "https://one.example/4", "https://one.example/5", "https://one.example/6"],
+    "m1": ["https://one.example/1", "https://one.example/2", "https://one.example/3"],
+    "x": ["https://one.example/4", "https://one.example/5", "https://one.example/6", "https://two.example/1", "https://two.example/2", "https://two.example/3", "https://two.example/4", "https://two.example/5"],
+    "c2": ["https://two.example/1", "https://two.example/2", "https://two.example/3", "https://two.example/4", "https://two.example/5", "https://two.example/6", "https://two.example/7", "https://two.example/8"],
+    "m2": ["https://two.example/6", "https://two.example/7", "https://two.example/8"]
+  },
+  "expected": {
+    "groups": [
+      {"phrases": ["c1", "m1"], "top": "c1"},
+      {"phrases": ["c2", "m2", "x"], "top": "c2"}
+    ],
+    "unassigned": []
+  }
+}

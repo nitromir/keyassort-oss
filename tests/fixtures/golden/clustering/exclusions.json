@@ -1,0 +1,23 @@
+{
+  "name": "exclusions",
+  "source": "docs/audit/website-features.md §3 CLU-10: ignore a URL list, Yandex services, main pages, domains, subdomains and sections",
+  "calibration": "pending against KeyAssort 3.2.5; expectations derived from the documented semantics, not from a reference run",
+  "mode": "middle",
+  "strength": 3,
+  "migration": false,
+  "top_n": 10,
+  "markers": [],
+  "exclusions": ["site.ru"],
+  "phrases": {
+    "a": ["https://site.ru/1", "https://site.ru/2", "https://site.ru/3", "https://good.example/a"],
+    "b": ["https://site.ru/1", "https://site.ru/2", "https://site.ru/3", "https://good.example/b"],
+    "c": ["https://good.example/1", "https://good.example/2", "https://good.example/3"],
+    "d": ["https://good.example/1", "https://good.example/2", "https://good.example/3"]
+  },
+  "expected": {
+    "groups": [
+      {"phrases": ["c", "d"], "top": "c"}
+    ],
+    "unassigned": ["a", "b"]
+  }
+}

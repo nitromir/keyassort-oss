@@ -1,0 +1,22 @@
+{
+  "name": "markers",
+  "source": "docs/audit/website-features.md §3 CLU-06: marked phrases become cluster tops/seeds",
+  "calibration": "pending against KeyAssort 3.2.5; expectations derived from the documented semantics, not from a reference run",
+  "mode": "middle",
+  "strength": 3,
+  "migration": false,
+  "top_n": 10,
+  "markers": ["m1"],
+  "exclusions": [],
+  "phrases": {
+    "m1": ["https://m.example/1", "https://m.example/2", "https://m.example/3"],
+    "a": ["https://m.example/1", "https://m.example/2", "https://m.example/3", "https://a.example/1", "https://a.example/2", "https://a.example/3"],
+    "b": ["https://a.example/1", "https://a.example/2", "https://a.example/3"]
+  },
+  "expected": {
+    "groups": [
+      {"phrases": ["m1", "a"], "top": "m1"}
+    ],
+    "unassigned": ["b"]
+  }
+}

@@ -22,12 +22,14 @@ from urllib.parse import quote as _url_quote
 __all__ = [
     "CLUSTER_TAB",
     "CLUSTER_TAB_ID",
+    "PERFORMANCE_INDEXES",
     "RESULT_TAB",
     "RESULT_TAB_ID",
     "REQUIRED_TABLES",
     "KapDatabaseError",
     "KapError",
     "backup_path",
+    "ensure_performance_indexes",
     "make_backup",
     "normalize_tab",
     "open_connection",
@@ -58,6 +60,24 @@ REQUIRED_TABLES: tuple[str, ...] = (
     "ParValueImp",
     "Clusters",
     "Properties",
+)
+
+#: Additive indexes that make the library's import and read paths linear.
+#:
+#: ``Phrases(Phrase)`` turns the per-row duplicate lookup in ``_ensure_phrase``
+#: from a full table scan into an index seek; the two composite indexes turn
+#: the per-row ``MAX(SortOrder)`` probes and the ordered group/pagination
+#: queries into index scans.  Measured in ``docs/audit/stack-fit.md`` §4.3:
+#: the import path goes from 4.4 to ~13,000 rows/s at 500k phrases.
+#:
+#: The ``ka_`` prefix keeps them distinguishable from KeyAssort's own indexes
+#: (``idxParID``, ``ind_cluster``, ...).  They are ordinary SQLite objects and
+#: change no data, so a vendor file stays readable; ``CREATE INDEX IF NOT
+#: EXISTS`` makes creation idempotent and safe to repeat on every open.
+PERFORMANCE_INDEXES: tuple[tuple[str, str, str], ...] = (
+    ("ka_phrases_phrase", "Phrases", "Phrase"),
+    ("ka_phrases_cluster_sort", "Phrases", "Cluster, SortOrder"),
+    ("ka_res_parent_sort", "ResTable", "parentID, SortOrder"),
 )
 
 _SAVEPOINT_COUNTER = itertools.count()
@@ -154,6 +174,11 @@ def open_connection(path: str | os.PathLike[str], readonly: bool = False) -> sql
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=30000")
+        # 8 MB page cache instead of the 2 MB default: the FTS-assisted search
+        # and the paginated read paths do many small row lookups, and at 500k
+        # rows the default cache turns them into file reads (measured 14.4 ms
+        # -> 7.5 ms for a warm search, +8 MB RSS).
+        conn.execute("PRAGMA cache_size=-8192")
     except sqlite3.Error as exc:
         raise KapDatabaseError(f"cannot open {target}: {exc}") from exc
     return conn
@@ -177,6 +202,36 @@ def table_columns(conn: sqlite3.Connection, table: str) -> list[str]:
 def missing_tables(conn: sqlite3.Connection, required: Sequence[str] = REQUIRED_TABLES) -> list[str]:
     """Return the tables from ``required`` that are absent from the database."""
     return [name for name in required if not table_exists(conn, name)]
+
+
+def ensure_performance_indexes(conn: sqlite3.Connection) -> list[str]:
+    """Create the additive :data:`PERFORMANCE_INDEXES` that are still missing.
+
+    Called on read/write opens only; read-only connections must not write to
+    the file.  Each index is created with ``IF NOT EXISTS``, so the call is
+    idempotent and cheap once the indexes exist.
+
+    Args:
+        conn: Writable connection to a ``.kap`` database.
+
+    Returns:
+        Names of the indexes created by this call (empty when all existed).
+
+    Raises:
+        sqlite3.Error: If an index cannot be created (for example when the
+            file is locked by another writer past the busy timeout).
+    """
+    existing = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+    }
+    created: list[str] = []
+    for name, table, columns in PERFORMANCE_INDEXES:
+        if name in existing or not table_exists(conn, table):
+            continue
+        conn.execute(f'CREATE INDEX IF NOT EXISTS "{name}" ON "{table}" ({columns})')
+        created.append(name)
+    return created
 
 
 def backup_path(path: str | os.PathLike[str], tag: str = "") -> Path:

@@ -1,0 +1,1981 @@
+"""Import/export formats for KeyAssort projects.
+
+This module owns the file formats that are not part of the ``.kap`` database
+itself:
+
+* Key Collector 4 ``.kc4`` import (:func:`read_kc4`);
+* Key Collector XML export (:func:`write_kc_xml`);
+* the vendor three-sheet Excel export (:func:`export_three_sheet`);
+* tab-indented site structure import (:func:`import_structure_txt`);
+* position-history import from XLSX/CSV (:func:`import_positions`);
+* project merge (:func:`merge_projects`);
+* SERP CSV export (:func:`export_serp_csv`).
+
+Key Collector 4 container
+-------------------------
+
+No ``.kc4`` sample ships with this repository, so the format was identified
+from the KeyAssort 3.2.5 assembly metadata (``docs/dotnet-types.json``):
+
+* ``KeyAssort.Import.ImportKeyCollector.DataAccessLayerKeyCollector`` holds a
+  ``System.Data.SQLite.SQLiteConnection`` named ``ConnectionKC`` and reads the
+  project with ``GetGroupsDB``, ``GetKeywordsDB``, ``GetSearchEnginesDB`` and
+  ``GetParamsFromDB``.  A ``.kc4`` project is therefore a SQLite database.
+* The same class has a private ``Decompress(byte[])`` helper and
+  ``GetParamsFromDB`` resolves ``TableName``/``DBFieldName`` dynamically, so
+  column names and compression vary between Key Collector builds.
+
+Consequently :func:`read_kc4` probes the container (SQLite, ZIP or XML) and
+then reads the SQLite schema by introspection instead of hard-coding one
+table layout.  Groups are looked up in ``Groups``/``Folders``-like tables,
+phrases in ``Keywords``/``Phrases``-like tables, and SERP rows in
+``Serp*``/``Urls*`` tables.  Text stored as a BLOB is decompressed with gzip,
+zlib or raw deflate before UTF-8/UTF-16 decoding.  Unknown containers and
+SQLite files without a keyword table raise :class:`FormatError` with the
+observed magic bytes.
+
+Ambiguities that are deliberately documented instead of guessed:
+
+* Key Collector project schemas differ between 4.x builds.  The reader keeps
+  every extra keyword column in ``ImportedPhrase.params`` and records the
+  tables/columns it used in ``ImportedProject.meta``.
+* The Key Collector XML schema is not published.  :func:`write_kc_xml` emits
+  the shape implied by ``ExportXmlFormatKC``/``PhraseParamsXML``
+  (``groups`` → ``group`` → ``phrases`` → ``phrase`` → ``param`` with
+  ``Name``/``Label``/``DataType``).  :func:`read_kc4` accepts that shape and
+  a generic ``group``/``phrase``/``keyword`` XML variant.
+* The three-sheet export follows ``docs/audit/sources/samples/export.xlsx``
+  exactly for the observed two-level structure.  Deeper nesting repeats the
+  same block pattern (best effort).  ``(WS)`` maps to ``ParValueImp.P_N2``
+  (max volume) and ``"_WS"`` to ``P_N1`` (min volume); the vendor sample has
+  ``(WS) >= "_WS"`` on every row.  The sample's "ТОП тематики" uses a
+  minimum of 10 phrases per domain; the same threshold is applied here.
+"""
+
+from __future__ import annotations
+
+import csv
+import gzip
+import io
+import re
+import sqlite3
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+from urllib.parse import quote as _url_quote
+from urllib.parse import urlsplit
+
+from . import crypto, db
+from .db import CLUSTER_TAB, RESULT_TAB, RESULT_TAB_ID, transaction
+
+__all__ = [
+    "FormatError",
+    "ImportedGroup",
+    "ImportedPhrase",
+    "ImportedProject",
+    "export_serp_csv",
+    "export_three_sheet",
+    "import_positions",
+    "import_structure_txt",
+    "merge_projects",
+    "read_kc4",
+    "write_kc_xml",
+]
+
+#: Marker written at the bottom of the «Структура» sheet by the vendor export.
+STRUCTURE_FOOTER = "Отчёт сгенерирован в программе KeyAssort © 2019"
+
+#: Minimum number of phrases a domain needs for the «ТОП тематики» sheet.
+TOP_THEMATIC_MIN = 10
+
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+
+
+class FormatError(ValueError):
+    """Raised when an import file cannot be recognised or parsed."""
+
+
+# ---------------------------------------------------------------------------
+# imported project model
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class ImportedGroup:
+    """A group read from an external project file.
+
+    Attributes:
+        id: Source group id (only unique inside the imported project).
+        parent_id: Source parent id, ``0`` for a top-level group.
+        name: Decrypted group name.
+        sort_order: Source sibling order when the file exposes one.
+    """
+
+    id: int
+    parent_id: int = 0
+    name: str = ""
+    sort_order: int = 0
+
+
+@dataclass(slots=True)
+class ImportedPhrase:
+    """A phrase read from an external project file.
+
+    Attributes:
+        text: Phrase text.
+        group_id: Source group id, ``0`` when the phrase has no group.
+        params: Extra keyword parameters keyed by the source column name.
+        serp: SERP URLs per search engine, ordered by position.
+    """
+
+    text: str
+    group_id: int = 0
+    params: dict[str, Any] = field(default_factory=dict)
+    serp: dict[str, list[str]] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class ImportedProject:
+    """Result of :func:`read_kc4`.
+
+    Attributes:
+        path: Path of the imported file.
+        container: Detected container: ``sqlite``, ``zip`` or ``xml``.
+        groups: Groups in source order.
+        phrases: Phrases in source order.
+        engines: Search-engine names found in the file.
+        columns: Parameter column descriptors with ``name``/``label``/``type``.
+        warnings: Non-fatal findings (missing tables, decompression, ...).
+        meta: Tables and columns the reader actually used.
+    """
+
+    path: str
+    container: str
+    groups: list[ImportedGroup] = field(default_factory=list)
+    phrases: list[ImportedPhrase] = field(default_factory=list)
+    engines: list[str] = field(default_factory=list)
+    columns: list[dict[str, str]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def group_paths(self) -> dict[int, str]:
+        """Return ``{group_id: "A/B/C"}`` for every imported group."""
+        by_id = {group.id: group for group in self.groups}
+        paths: dict[int, str] = {}
+        for group in self.groups:
+            chain: list[str] = []
+            current: ImportedGroup | None = group
+            guard = 0
+            while current is not None and guard < 256:
+                chain.append(current.name)
+                current = by_id.get(current.parent_id)
+                guard += 1
+            paths[group.id] = "/".join(reversed(chain))
+        return paths
+
+
+# ---------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------
+
+
+def _as_number(value: Any, default: float = 0.0) -> float:
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _excel_number(value: Any) -> int | float:
+    """Return an Excel-friendly number: integral floats become ints."""
+    number = _as_number(value)
+    return int(number) if number.is_integer() else number
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    if value is None or value == "":
+        return default
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _domain(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return ""
+    if not parts.netloc:
+        return ""
+    scheme = (parts.scheme or "http").lower()
+    return f"{scheme}://{parts.netloc.lower()}"
+
+
+def _decode_plain(data: bytes) -> str | None:
+    if b"\x00" in data and len(data) % 2 == 0:
+        for encoding in ("utf-16", "utf-16-le"):
+            try:
+                return data.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _decode_blob(data: bytes) -> tuple[str | None, str | None]:
+    """Decode a Key Collector text cell.
+
+    Returns ``(text, method)`` where ``method`` is ``None`` for plain text and
+    ``"gzip"``/``"zlib"``/``"deflate"``/``"utf-16"`` when a transformation was
+    needed.  ``(None, None)`` means the bytes are not text.
+    """
+    if data[:2] == b"\x1f\x8b":
+        try:
+            text = _decode_plain(gzip.decompress(data))
+        except OSError:
+            text = None
+        if text is not None:
+            return text, "gzip"
+    if data[:1] == b"\x78":
+        try:
+            text = _decode_plain(zlib.decompress(data))
+        except zlib.error:
+            text = None
+        if text is not None:
+            return text, "zlib"
+    if b"\x00" in data and len(data) % 2 == 0:
+        for encoding in ("utf-16", "utf-16-le"):
+            try:
+                return data.decode(encoding), "utf-16"
+            except UnicodeDecodeError:
+                continue
+    try:
+        return data.decode("utf-8"), None
+    except UnicodeDecodeError:
+        pass
+    try:
+        text = _decode_plain(zlib.decompress(data, -zlib.MAX_WBITS))
+    except zlib.error:
+        text = None
+    return (text, "deflate") if text is not None else (None, None)
+
+
+def _cell_text(value: Any) -> tuple[str | None, str | None]:
+    """Return a text representation of a database cell and its decode method."""
+    if value is None:
+        return None, None
+    if isinstance(value, str):
+        return value, None
+    if isinstance(value, bool):
+        return ("1" if value else "0"), None
+    if isinstance(value, (int, float)):
+        return str(value), None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return _decode_blob(bytes(value))
+    return str(value), None
+
+
+def _sqlite_uri(path: Path, mode: str = "ro") -> str:
+    absolute = path.resolve().as_posix()
+    return f"file:{_url_quote(absolute, safe='/:')}?mode={mode}"
+
+
+def _open_sqlite_ro(path: Path) -> sqlite3.Connection:
+    try:
+        conn = sqlite3.connect(_sqlite_uri(path), uri=True, timeout=30.0)
+    except sqlite3.Error as exc:
+        raise FormatError(f"cannot open {path}: {exc}") from exc
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _tables(conn: sqlite3.Connection) -> list[str]:
+    return [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        )
+    ]
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
+    try:
+        return [str(row["name"]) for row in conn.execute(f'PRAGMA table_info("{table}")')]
+    except sqlite3.Error:
+        return []
+
+
+def _pick_table(tables: Sequence[str], exact: Sequence[str], tokens: Sequence[str]) -> str | None:
+    lowered = {name.lower(): name for name in tables}
+    for candidate in exact:
+        if candidate.lower() in lowered:
+            return lowered[candidate.lower()]
+    scored: list[tuple[int, int, str]] = []
+    for name in tables:
+        low = name.lower()
+        score = sum(1 for token in tokens if token in low)
+        if score:
+            scored.append((-score, len(low), name))
+    return sorted(scored)[0][2] if scored else None
+
+
+def _pick_column(columns: Sequence[str], candidates: Sequence[str]) -> str | None:
+    lowered = {name.lower(): name for name in columns}
+    for candidate in candidates:
+        if candidate.lower() in lowered:
+            return lowered[candidate.lower()]
+    for name in columns:
+        low = name.lower()
+        if any(candidate.lower() in low for candidate in candidates):
+            return name
+    return None
+
+
+def _row_value(row: sqlite3.Row, column: str | None) -> Any:
+    if column is None:
+        return None
+    try:
+        return row[column]
+    except (IndexError, KeyError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# KC4 reader
+# ---------------------------------------------------------------------------
+
+
+def _looks_like_xml(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(4096)
+    except OSError:
+        return False
+    if head[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        try:
+            text = head.decode("utf-16")
+        except UnicodeDecodeError:
+            return False
+    else:
+        text = head.decode("utf-8", errors="ignore")
+    return text.lstrip("\ufeff \t\r\n").startswith("<")
+
+
+def read_kc4(path: str | Path) -> ImportedProject:
+    """Read a Key Collector 4 project.
+
+    Args:
+        path: ``.kc4`` file.  SQLite, ZIP-wrapped SQLite/XML and plain XML are
+            accepted.
+
+    Returns:
+        :class:`ImportedProject` with groups, phrases, parameters and SERP
+        URLs.  Nothing is written to the target KeyAssort project.
+
+    Raises:
+        FormatError: If the file is missing, empty, or its container/layout is
+            not recognised.
+    """
+    target = Path(path).expanduser()
+    if not target.exists():
+        raise FormatError(f"file not found: {target}")
+    if target.is_dir():
+        raise FormatError(f"path is a directory: {target}")
+    try:
+        with target.open("rb") as handle:
+            head = handle.read(32)
+    except OSError as exc:
+        raise FormatError(f"cannot read {target}: {exc}") from exc
+    if not head:
+        raise FormatError(f"{target.name} is empty")
+    if head[:16] == _SQLITE_MAGIC:
+        return _read_kc4_sqlite(target, container="sqlite")
+    if head[:4] == b"PK\x03\x04":
+        return _read_kc4_zip(target)
+    if _looks_like_xml(target):
+        return _read_kc4_xml(target.read_bytes(), target, container="xml")
+    raise FormatError(
+        f"unsupported KC4 container {target.name}: magic {head[:8]!r}; "
+        "expected SQLite ('SQLite format 3'), a ZIP archive or XML"
+    )
+
+
+def _read_kc4_zip(path: Path) -> ImportedProject:
+    try:
+        archive = zipfile.ZipFile(path)
+    except zipfile.BadZipFile as exc:
+        raise FormatError(f"{path.name} is not a readable ZIP archive: {exc}") from exc
+    with archive:
+        members = [info for info in archive.infolist() if not info.is_dir()]
+        if not members:
+            raise FormatError(f"{path.name} is an empty ZIP archive")
+        sqlite_members: list[zipfile.ZipInfo] = []
+        xml_members: list[zipfile.ZipInfo] = []
+        for info in members:
+            with archive.open(info) as handle:
+                prefix = handle.read(16)
+            if prefix[:16] == _SQLITE_MAGIC:
+                sqlite_members.append(info)
+            elif info.filename.lower().endswith((".xml", ".kcxml")):
+                xml_members.append(info)
+        if sqlite_members:
+            member = max(sqlite_members, key=lambda info: info.file_size)
+            with tempfile.TemporaryDirectory(prefix="kc4-") as tmp:
+                extracted = Path(tmp) / "project.kc4"
+                extracted.write_bytes(archive.read(member))
+                imported = _read_kc4_sqlite(extracted, container="zip")
+            imported.path = str(path)
+            imported.warnings.append(f"read SQLite member {member.filename!r} from ZIP container")
+            return imported
+        if xml_members:
+            member = max(xml_members, key=lambda info: info.file_size)
+            imported = _read_kc4_xml(archive.read(member), path, container="zip")
+            imported.warnings.append(f"read XML member {member.filename!r} from ZIP container")
+            return imported
+        # A single unknown payload: probe it as a file.
+        if len(members) == 1:
+            payload = archive.read(members[0])
+            if payload[:16] == _SQLITE_MAGIC:
+                with tempfile.TemporaryDirectory(prefix="kc4-") as tmp:
+                    extracted = Path(tmp) / "project.kc4"
+                    extracted.write_bytes(payload)
+                    imported = _read_kc4_sqlite(extracted, container="zip")
+                imported.path = str(path)
+                return imported
+            probe = payload[:4096].decode("utf-8-sig", errors="ignore")
+            if probe.lstrip().startswith("<"):
+                imported = _read_kc4_xml(payload, path, container="zip")
+                imported.warnings.append(f"read XML member {members[0].filename!r} from ZIP container")
+                return imported
+    raise FormatError(
+        f"ZIP container {path.name} has no SQLite or XML member "
+        f"(members: {', '.join(info.filename for info in members[:5])})"
+    )
+
+
+def _read_kc4_sqlite(path: Path, container: str) -> ImportedProject:
+    conn = _open_sqlite_ro(path)
+    try:
+        tables = _tables(conn)
+        imported = ImportedProject(path=str(path), container=container)
+        imported.meta["tables"] = tables
+        warned_columns: set[str] = set()
+
+        def warn_compressed(table: str, column: str, method: str) -> None:
+            key = f"{table}.{column}"
+            if key not in warned_columns:
+                warned_columns.add(key)
+                imported.warnings.append(f"{key} is compressed ({method})")
+
+        # ponytail: heuristic table/column detection covers the observed KC4
+        # builds; ceiling: a future KC4 schema may rename every table; upgrade:
+        # add a per-version column map once a real .kc4 corpus is available.
+
+        engine_table = _pick_table(
+            tables, ("searchengines", "searchengine", "engines", "engine"), ("engine",)
+        )
+        engines: dict[int, str] = {}
+        if engine_table:
+            engine_id = _pick_column(_columns(conn, engine_table), ("id", "engineid"))
+            engine_name = _pick_column(_columns(conn, engine_table), ("name", "title"))
+            if engine_id and engine_name:
+                for row in conn.execute(f'SELECT * FROM "{engine_table}"'):
+                    text, _ = _cell_text(_row_value(row, engine_name))
+                    if text:
+                        engines[_as_int(_row_value(row, engine_id))] = text
+                imported.meta["engine_table"] = engine_table
+        imported.engines = sorted(engines.values()) or ["Yandex", "Google"]
+
+        group_table = _pick_table(
+            tables,
+            ("groups", "group", "folders", "folder", "categories", "category"),
+            ("group", "folder", "categor"),
+        )
+        group_id_col = group_parent_col = group_name_col = group_sort_col = None
+        if group_table:
+            group_columns = _columns(conn, group_table)
+            group_id_col = _pick_column(group_columns, ("id", "groupid", "group_id", "folderid"))
+            group_parent_col = _pick_column(
+                group_columns, ("parentid", "parent_id", "parent", "parentgroupid")
+            )
+            group_name_col = _pick_column(
+                group_columns, ("name", "namegroup", "groupname", "header", "title", "folder")
+            )
+            group_sort_col = _pick_column(group_columns, ("sortorder", "sort", "position", "order"))
+            if group_id_col and group_name_col:
+                for row in conn.execute(f'SELECT * FROM "{group_table}"'):
+                    name, method = _cell_text(_row_value(row, group_name_col))
+                    if method:
+                        warn_compressed(group_table, group_name_col, method)
+                    if not name:
+                        continue
+                    imported.groups.append(
+                        ImportedGroup(
+                            id=_as_int(_row_value(row, group_id_col)),
+                            parent_id=_as_int(_row_value(row, group_parent_col)),
+                            name=name,
+                            sort_order=_as_int(_row_value(row, group_sort_col)),
+                        )
+                    )
+                imported.meta["group_table"] = group_table
+                imported.meta["group_columns"] = {
+                    "id": group_id_col,
+                    "parent": group_parent_col,
+                    "name": group_name_col,
+                }
+            else:
+                group_table = None
+        if not group_table:
+            imported.warnings.append("no group table found; every phrase is imported at the root")
+
+        keyword_table = _pick_table(
+            tables,
+            ("keywords", "keyword", "phrases", "phrase", "keys", "queries"),
+            ("keyword", "phrase", "key"),
+        )
+        if not keyword_table:
+            raise FormatError(
+                f"SQLite container {path.name} has no keyword/phrase table "
+                f"(tables: {', '.join(tables) or 'none'})"
+            )
+        keyword_columns = _columns(conn, keyword_table)
+        keyword_id = _pick_column(
+            keyword_columns, ("id", "keywordid", "keyword_id", "phraseid", "phrase_id")
+        )
+        keyword_text = _pick_column(
+            keyword_columns,
+            ("keyword", "keytext", "key", "phrase", "text", "word", "query", "name"),
+        )
+        keyword_group = _pick_column(
+            keyword_columns, ("groupid", "group_id", "folderid", "folder_id", "parentid", "group")
+        )
+        if not keyword_text:
+            raise FormatError(
+                f"table {keyword_table} has no text column "
+                f"(columns: {', '.join(keyword_columns)})"
+            )
+        imported.meta["keyword_table"] = keyword_table
+        imported.meta["keyword_columns"] = {
+            "id": keyword_id,
+            "text": keyword_text,
+            "group": keyword_group,
+        }
+
+        # A keyword/parameter pivot table (KeywordId, Name, Value) is used by
+        # some Key Collector builds; merge it into the per-keyword params.
+        param_table = _pick_table(
+            tables, ("keywordparams", "keyword_params", "params", "parameters"), ("param",)
+        )
+        param_values: dict[int, dict[str, Any]] = defaultdict(dict)
+        if param_table:
+            p_cols = _columns(conn, param_table)
+            p_key = _pick_column(p_cols, ("keywordid", "keyword_id", "phraseid", "id"))
+            p_name = _pick_column(p_cols, ("name", "parametername", "key", "param"))
+            p_value = _pick_column(p_cols, ("value", "parametervalue", "val", "data"))
+            if p_key and p_name and p_value:
+                for row in conn.execute(f'SELECT * FROM "{param_table}"'):
+                    name, _ = _cell_text(_row_value(row, p_name))
+                    if not name:
+                        continue
+                    value = _row_value(row, p_value)
+                    if isinstance(value, (bytes, bytearray, memoryview)):
+                        value, _ = _cell_text(value)
+                    param_values[_as_int(_row_value(row, p_key))][name] = value
+                imported.meta["param_table"] = param_table
+
+        core_columns = {
+            value.lower()
+            for value in (keyword_id, keyword_text, keyword_group)
+            if value
+        }
+        param_columns = [
+            name for name in keyword_columns if name.lower() not in core_columns
+        ]
+        imported.columns = [
+            {
+                "name": name,
+                "label": name,
+                "type": "numeric" if name.upper().startswith("P_N") else "string",
+            }
+            for name in param_columns
+        ]
+
+        serp_table = _pick_table(
+            tables,
+            ("serpurls", "serp_urls", "serp", "urls", "url", "results"),
+            ("serp", "url"),
+        )
+        serp_rows: dict[int, dict[str, list[tuple[int, str]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        if serp_table:
+            s_cols = _columns(conn, serp_table)
+            s_key = _pick_column(
+                s_cols, ("keywordid", "keyword_id", "phraseid", "phrase_id", "id_phrase", "id")
+            )
+            s_url = _pick_column(s_cols, ("url", "link", "href", "address"))
+            s_pos = _pick_column(s_cols, ("npp", "position", "pos", "place", "rank"))
+            s_engine = _pick_column(
+                s_cols, ("searchengineid", "searchengine", "engineid", "engine", "searchsystem")
+            )
+            if s_key and s_url:
+                order = f' ORDER BY "{s_key}", "{s_pos}"' if s_pos else ""
+                for row in conn.execute(f'SELECT * FROM "{serp_table}"{order}'):
+                    key = _as_int(_row_value(row, s_key))
+                    url, _ = _cell_text(_row_value(row, s_url))
+                    if not url:
+                        continue
+                    engine_value = _row_value(row, s_engine)
+                    if isinstance(engine_value, str):
+                        engine = engine_value
+                    else:
+                        engine = engines.get(_as_int(engine_value)) or (
+                            "Google" if _as_int(engine_value) == 2 else "Yandex"
+                        )
+                    position = _as_int(_row_value(row, s_pos), default=len(serp_rows[key][engine]) + 1)
+                    serp_rows[key][engine].append((position, url))
+                imported.meta["serp_table"] = serp_table
+                imported.meta["serp_columns"] = {
+                    "keyword": s_key,
+                    "url": s_url,
+                    "position": s_pos,
+                    "engine": s_engine,
+                }
+            else:
+                serp_table = None
+        if not serp_table:
+            # Fall back to URL1..URL10-style columns on the keyword table.
+            url_columns = [
+                name
+                for name in keyword_columns
+                if re.fullmatch(r"url\d*", name.strip(), re.IGNORECASE)
+            ]
+            if url_columns:
+                imported.warnings.append(
+                    "no SERP table found; using URL columns " + ", ".join(url_columns)
+                )
+                imported.meta["serp_columns"] = {"keyword": keyword_id, "urls": url_columns}
+            else:
+                imported.warnings.append("no SERP data found in the KC4 file")
+
+        group_ids = {group.id for group in imported.groups}
+        synthetic_groups: dict[tuple[str, ...], int] = {}
+
+        def ensure_synthetic_group(parts: tuple[str, ...]) -> int:
+            if parts in synthetic_groups:
+                return synthetic_groups[parts]
+            parent = ensure_synthetic_group(parts[:-1]) if len(parts) > 1 else 0
+            gid = max((group.id for group in imported.groups), default=0) + 1
+            imported.groups.append(
+                ImportedGroup(
+                    id=gid,
+                    parent_id=parent,
+                    name=parts[-1],
+                    sort_order=sum(1 for group in imported.groups if group.parent_id == parent) + 1,
+                )
+            )
+            synthetic_groups[parts] = gid
+            return gid
+
+        for row in conn.execute(f'SELECT * FROM "{keyword_table}"'):
+            text, method = _cell_text(_row_value(row, keyword_text))
+            if method:
+                warn_compressed(keyword_table, keyword_text, method)
+            if not text:
+                continue
+            source_id = _as_int(_row_value(row, keyword_id))
+            raw_group = _row_value(row, keyword_group)
+            if (
+                isinstance(raw_group, str)
+                and raw_group.strip()
+                and not raw_group.strip().lstrip("-").isdigit()
+            ):
+                parts = tuple(part for part in re.split(r"[\\/]", raw_group.strip()) if part)
+                group_id = ensure_synthetic_group(parts) if parts else 0
+            else:
+                group_id = _as_int(raw_group)
+                if not group_ids or (group_id and group_id not in group_ids):
+                    group_id = 0
+            params: dict[str, Any] = {}
+            for name in param_columns:
+                value = _row_value(row, name)
+                if isinstance(value, (bytes, bytearray, memoryview)):
+                    value, _ = _cell_text(value)
+                if value is None or value == "":
+                    continue
+                params[name] = value
+            params.update(param_values.get(source_id, {}))
+            serp: dict[str, list[str]] = {}
+            if serp_table:
+                for engine, values in serp_rows.get(source_id, {}).items():
+                    seen: set[str] = set()
+                    ordered: list[str] = []
+                    for _, url in sorted(values, key=lambda item: item[0]):
+                        if url not in seen:
+                            seen.add(url)
+                            ordered.append(url)
+                    if ordered:
+                        serp[engine] = ordered
+            elif keyword_id:
+                for name in imported.meta.get("serp_columns", {}).get("urls", []):
+                    url, _ = _cell_text(_row_value(row, name))
+                    if url:
+                        serp.setdefault("Google", []).append(url)
+            imported.phrases.append(
+                ImportedPhrase(
+                    text=text,
+                    group_id=group_id,
+                    params=params,
+                    serp=serp,
+                )
+            )
+        if not imported.phrases:
+            imported.warnings.append(f"keyword table {keyword_table} is empty")
+        return imported
+    finally:
+        conn.close()
+
+
+def _read_kc4_xml(data: bytes, path: Path, container: str) -> ImportedProject:
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        try:
+            text = data.decode("utf-16")
+        except UnicodeDecodeError as exc:
+            raise FormatError(f"cannot decode {path.name} as UTF-16 XML: {exc}") from exc
+    else:
+        text = data.decode("utf-8-sig", errors="replace")
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise FormatError(f"cannot parse {path.name} as XML: {exc}") from exc
+
+    imported = ImportedProject(path=str(path), container=container)
+    imported.meta["root_tag"] = root.tag
+    groups: list[ImportedGroup] = []
+    group_ids: dict[tuple[str, ...], int] = {(): 0}
+
+    def ensure_group(chain: tuple[str, ...]) -> int:
+        if chain in group_ids:
+            return group_ids[chain]
+        parent = ensure_group(chain[:-1])
+        gid = len(groups) + 1
+        groups.append(
+            ImportedGroup(
+                id=gid,
+                parent_id=parent,
+                name=chain[-1],
+                sort_order=sum(1 for group in groups if group.parent_id == parent) + 1,
+            )
+        )
+        group_ids[chain] = gid
+        return gid
+
+    def tag_of(element: ET.Element) -> str:
+        return element.tag.rsplit("}", 1)[-1].strip().lower()
+
+    def element_text(element: ET.Element) -> str:
+        for attribute in (
+            "text",
+            "Text",
+            "keyword",
+            "Keyword",
+            "phrase",
+            "Phrase",
+            "value",
+            "Value",
+            "name",
+            "Name",
+        ):
+            if attribute in element.attrib and element.attrib[attribute].strip():
+                return element.attrib[attribute].strip()
+        for child in element:
+            if tag_of(child) in ("text", "keyword", "phrase", "name", "value"):
+                value = (child.text or "").strip()
+                if value:
+                    return value
+        if len(element) == 0 and (element.text or "").strip():
+            return (element.text or "").strip()
+        return ""
+
+    def walk(element: ET.Element, chain: tuple[str, ...]) -> None:
+        tag = tag_of(element)
+        if tag in ("group", "folder", "category") or tag.endswith("group"):
+            name = element_text(element)
+            if name:
+                new_chain = chain + (name,)
+                ensure_group(new_chain)
+                for child in element:
+                    walk(child, new_chain)
+                return
+        if tag in ("phrase", "keyword", "key") or tag.endswith("phrase") or tag.endswith("keyword"):
+            text = element_text(element)
+            if text:
+                phrase_chain = chain
+                if not phrase_chain:
+                    # Some Key Collector XML variants carry the group as a
+                    # child element instead of nesting the keyword in it.
+                    for child in element:
+                        if tag_of(child) in ("group", "folder", "category"):
+                            raw = element_text(child)
+                            parts = tuple(part for part in re.split(r"[\\/]", raw) if part)
+                            if parts:
+                                ensure_group(parts)
+                                phrase_chain = parts
+                            break
+                params: dict[str, Any] = {}
+                serp: dict[str, list[str]] = {}
+                children: list[ET.Element] = []
+                for child in element:
+                    child_tag = tag_of(child)
+                    if child_tag in ("params", "urls", "parametervalues"):
+                        children.extend(list(child))
+                    else:
+                        children.append(child)
+                for child in children:
+                    child_tag = tag_of(child)
+                    if "param" in child_tag:
+                        name = (
+                            child.attrib.get("Name")
+                            or child.attrib.get("name")
+                            or child.attrib.get("key")
+                            or ""
+                        ).strip()
+                        if not name:
+                            continue
+                        value = (child.text or "").strip() or child.attrib.get("value", "")
+                        params[name] = value
+                    elif "url" in child_tag:
+                        url = (child.text or "").strip() or child.attrib.get("url", "").strip()
+                        if not url:
+                            continue
+                        engine = (
+                            child.attrib.get("engine")
+                            or child.attrib.get("Engine")
+                            or "Google"
+                        )
+                        serp.setdefault(engine, []).append(url)
+                imported.phrases.append(
+                    ImportedPhrase(
+                        text=text,
+                        group_id=group_ids.get(phrase_chain, 0),
+                        params=params,
+                        serp=serp,
+                    )
+                )
+                return
+        for child in element:
+            walk(child, chain)
+
+    walk(root, ())
+    imported.groups = groups
+    imported.engines = sorted(
+        {engine for phrase in imported.phrases for engine in phrase.serp}
+    ) or ["Google"]
+    imported.columns = [
+        {"name": name, "label": name, "type": "string"}
+        for name in sorted({name for phrase in imported.phrases for name in phrase.params})
+    ]
+    if not imported.phrases:
+        imported.warnings.append(
+            "XML parsed but no phrase/keyword elements were recognised; "
+            f"root tag {root.tag!r}"
+        )
+    return imported
+
+
+# ---------------------------------------------------------------------------
+# Key Collector XML export
+# ---------------------------------------------------------------------------
+
+
+def _param_labels(project: Any) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    conn = project.connection
+    if db.table_exists(conn, "ColumnsSettings"):
+        try:
+            for row in conn.execute("SELECT NameIn, ParamName FROM ColumnsSettings"):
+                name = str(row["NameIn"] or "")
+                label = str(row["ParamName"] or "")
+                if name:
+                    labels[name] = label or name
+        except sqlite3.Error:
+            pass
+    return labels
+
+
+def _serp_by_phrase(project: Any, top_n: int = 10) -> dict[int, tuple[str, list[str]]]:
+    """Return ``{phrase_id: (engine_name, [url, ...])}``.
+
+    Google rows are preferred, then Yandex, matching the vendor sample which
+    contains a single engine's results.  URLs are de-duplicated per phrase and
+    truncated to ``top_n``.
+    """
+    conn = project.connection
+    if not (db.table_exists(conn, "SprUrls") and db.table_exists(conn, "UrlsAll")):
+        return {}
+    rows = conn.execute(
+        "SELECT s.id_phrase AS phrase_id, s.SearchSystem AS engine, s.npp AS position, "
+        "u.url AS url FROM SprUrls s JOIN UrlsAll u ON u.id = s.id_url "
+        "WHERE u.url <> '' ORDER BY s.id_phrase, s.SearchSystem, s.npp"
+    ).fetchall()
+    collected: dict[int, dict[int, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        phrase_id = int(row["phrase_id"])
+        engine = int(row["engine"] or 0)
+        url = str(row["url"])
+        bucket = collected[phrase_id][engine]
+        if url not in bucket and len(bucket) < top_n:
+            bucket.append(url)
+    result: dict[int, tuple[str, list[str]]] = {}
+    for phrase_id, engines in collected.items():
+        engine_id = 2 if engines.get(2) else 1 if engines.get(1) else next(iter(engines))
+        name = "Google" if engine_id == 2 else "Yandex" if engine_id == 1 else str(engine_id)
+        result[phrase_id] = (name, engines[engine_id])
+    return result
+
+
+def _find_group_node(nodes: Sequence[Any], group_id: int) -> Any | None:
+    for node in nodes:
+        if int(node.id) == int(group_id):
+            return node
+        found = _find_group_node(node.children, group_id)
+        if found is not None:
+            return found
+    return None
+
+
+def write_kc_xml(project: Any, path: str | Path, group_id: int | None = None) -> int:
+    """Export the results tree as Key Collector XML.
+
+    Args:
+        project: Open :class:`keyassort.kap.KapProject`.
+        path: Destination ``.xml`` file.
+        group_id: Export only this group subtree; ``None`` exports the whole
+            results tree.
+
+    Returns:
+        Number of phrases written.
+
+    Note:
+        The element names follow the shape exposed by
+        ``KeyAssort.Export.ExportXmlFormatKC`` (``GetGroups`` plus
+        ``PhraseParamsXML {Name, Label, DataType}``).  Key Collector's
+        published schema is not available, so the writer is intentionally
+        self-describing and :func:`read_kc4` can read it back.
+
+        ponytail: element/attribute names are inferred from metadata, not from
+        a published schema. Ceiling: a real KC4 import may expect different
+        casing. Upgrade: validate one export in Key Collector 4 and pin the
+        names in a fixture.
+    """
+    target = Path(path)
+    labels = _param_labels(project)
+    url_map = _serp_by_phrase(project, top_n=10)
+    root = ET.Element("XMLFieldsKC")
+    groups_element = ET.SubElement(root, "groups")
+    count = 0
+
+    def group_element(node: Any) -> ET.Element:
+        nonlocal count
+        element = ET.Element("group", {"name": node.name})
+        phrases_element = ET.SubElement(element, "phrases")
+        for phrase in project.phrases(group_id=node.id, limit=0):
+            phrase_element = ET.SubElement(phrases_element, "phrase", {"text": phrase.text})
+            params_element = ET.SubElement(phrase_element, "params")
+            for name, value in sorted(phrase.params.items()):
+                if value is None or value == "":
+                    continue
+                data_type = "numeric" if str(name).upper().startswith("P_N") else "string"
+                param = ET.SubElement(
+                    params_element,
+                    "param",
+                    {
+                        "Name": str(name),
+                        "Label": labels.get(str(name), str(name)),
+                        "DataType": data_type,
+                    },
+                )
+                param.text = str(value)
+            engine_name, urls = url_map.get(phrase.phrase_id, ("Google", []))
+            if urls:
+                urls_element = ET.SubElement(phrase_element, "urls")
+                for position, url in enumerate(urls, start=1):
+                    url_element = ET.SubElement(
+                        urls_element,
+                        "url",
+                        {"engine": engine_name, "position": str(position)},
+                    )
+                    url_element.text = url
+            count += 1
+        children_element = ET.SubElement(element, "groups")
+        for child in node.children:
+            children_element.append(group_element(child))
+        return element
+
+    if group_id is None:
+        roots = project.tree()
+    else:
+        node = _find_group_node(project.tree(), group_id)
+        if node is None:
+            raise FormatError(f"group {group_id} not found in results tree")
+        roots = [node]
+    for node in roots:
+        groups_element.append(group_element(node))
+    ET.indent(root, space="  ")
+    tree = ET.ElementTree(root)
+    try:
+        tree.write(target, encoding="utf-8", xml_declaration=True, short_empty_elements=False)
+    except OSError as exc:
+        raise FormatError(f"cannot write {target}: {exc}") from exc
+    return count
+
+
+# ---------------------------------------------------------------------------
+# three-sheet Excel export
+# ---------------------------------------------------------------------------
+
+
+def _header_style(worksheet: Any, columns: int) -> None:
+    from openpyxl.styles import Font, PatternFill
+
+    fill = PatternFill("solid", fgColor="C0C0C0")
+    for index in range(1, columns + 1):
+        cell = worksheet.cell(row=1, column=index)
+        cell.font = Font(bold=True)
+        cell.fill = fill
+
+
+def _append(worksheet: Any, values: Sequence[Any], width: int) -> None:
+    row = list(values) + [None] * (width - len(values))
+    worksheet.append(row[:width])
+
+
+def export_three_sheet(project: Any, path: str | Path) -> int:
+    """Write the vendor three-sheet Excel export.
+
+    Sheets and columns match ``docs/audit/sources/samples/export.xlsx``:
+
+    * ``Ключевые фразы`` — ``№``, ``Фраза``, ``Категория``,
+      ``кол-во фраз в группе``, ``(WS)``, ``"_WS"``, ``CPCYD``;
+    * ``Структура`` — ``Фраза``, ``кол-во``, ``(WS)``, ``"_WS"``, ``CPCYD``,
+      ``URL1`` … ``URL10``, group headers and the vendor footer;
+    * ``ТОП тематики`` — ``№``, ``Домен``, ``Запросов в ТОП``.
+
+    Args:
+        project: Open :class:`keyassort.kap.KapProject`.
+        path: Destination ``.xlsx`` file.
+
+    Returns:
+        Number of phrase rows written to the first sheet.
+
+    Note:
+        ``(WS)`` is taken from ``ParValueImp.P_N2`` and ``"_WS"`` from
+        ``P_N1``; ``CPCYD`` is ``P_N4``.  Category paths use ``/`` as in the
+        vendor sample (the historical manual claims ``\\``).  The sample only
+        demonstrates two nesting levels; deeper trees repeat the same block
+        pattern.
+    """
+    try:
+        from openpyxl import Workbook
+    except ImportError as exc:  # pragma: no cover - dependency is declared
+        raise FormatError("openpyxl is required to export XLSX files") from exc
+
+    phrases = project.phrases(limit=0)
+    phrases_by_group: dict[int, list[Any]] = defaultdict(list)
+    for phrase in phrases:
+        phrases_by_group[int(phrase.group_id)].append(phrase)
+    url_map = {
+        phrase_id: urls
+        for phrase_id, (_, urls) in _serp_by_phrase(project, top_n=10).items()
+    }
+
+    phrase_by_id = {phrase.phrase_id: phrase for phrase in phrases}
+    subtree_cache: dict[int, list[int]] = {}
+
+    def subtree_phrase_ids(node: Any) -> list[int]:
+        cached = subtree_cache.get(int(node.id))
+        if cached is not None:
+            return cached
+        ids = [phrase.phrase_id for phrase in phrases_by_group.get(node.id, [])]
+        for child in node.children:
+            ids.extend(subtree_phrase_ids(child))
+        subtree_cache[int(node.id)] = ids
+        return ids
+
+    def subtree_ws(node: Any) -> float:
+        return sum(
+            _as_number(phrase_by_id[phrase_id].params.get("P_N1"))
+            for phrase_id in subtree_phrase_ids(node)
+            if phrase_id in phrase_by_id
+        )
+
+    def subtree_group_count(node: Any) -> int:
+        return sum(1 + subtree_group_count(child) for child in node.children)
+
+    def group_urls(node: Any) -> list[str]:
+        counter: Counter[str] = Counter()
+        first: dict[str, int] = {}
+        for phrase_id in subtree_phrase_ids(node):
+            seen: set[str] = set()
+            for url in url_map.get(phrase_id, [])[:10]:
+                if url in seen:
+                    continue
+                seen.add(url)
+                counter[url] += 1
+                first.setdefault(url, len(first))
+        ordered = sorted(counter, key=lambda url: (-counter[url], first[url]))
+        return ordered[:10]
+
+    workbook = Workbook()
+    sheet1 = workbook.active
+    sheet1.title = "Ключевые фразы"
+    sheet1.append(["№", "Фраза", "Категория", "кол-во фраз в группе", "(WS)", '"_WS"', "CPCYD"])
+    _header_style(sheet1, 7)
+
+    sheet2 = workbook.create_sheet("Структура")
+    sheet2.append(
+        ["Фраза", "кол-во", "(WS)", '"_WS"', "CPCYD"]
+        + [f"URL{index}" for index in range(1, 11)]
+    )
+    _header_style(sheet2, 15)
+
+    sheet3 = workbook.create_sheet("ТОП тематики")
+    sheet3.append(["№", "Домен", "Запросов в ТОП"])
+    _header_style(sheet3, 3)
+
+    # Sheet 1: every group with direct phrases gets a number; the number is
+    # repeated for each phrase, exactly like the vendor sample.
+    number = 0
+    sheet1_rows = 0
+
+    def write_sheet1(node: Any, chain: list[str]) -> None:
+        nonlocal number, sheet1_rows
+        direct = phrases_by_group.get(node.id, [])
+        current_chain = chain + [node.name]
+        if direct:
+            number += 1
+            path_text = "/".join(current_chain)
+            for phrase in direct:
+                sheet1.append(
+                    [
+                        number,
+                        phrase.text,
+                        path_text,
+                        len(direct),
+                        _excel_number(phrase.params.get("P_N2")),
+                        _excel_number(phrase.params.get("P_N1")),
+                        _excel_number(phrase.params.get("P_N4")),
+                    ]
+                )
+                sheet1_rows += 1
+        for child in node.children:
+            write_sheet1(child, current_chain)
+
+    roots = project.tree()
+    for root in roots:
+        write_sheet1(root, [])
+
+    # Sheet 2: two leading blank rows, then one block per top-level group.
+    # ponytail: the vendor sample only demonstrates two nesting levels; deeper
+    # trees repeat the same header/phrase/blank block. Ceiling: no observed
+    # 3+-level sample; upgrade: compare against a deeper vendor export.
+    for _ in range(2):
+        sheet2.append([None] * 15)
+
+    def write_structure(node: Any, depth: int) -> None:
+        direct = phrases_by_group.get(node.id, [])
+        if depth == 0:
+            _append(
+                sheet2,
+                [
+                    node.name,
+                    f"{subtree_group_count(node)}/{len(subtree_phrase_ids(node))}",
+                    None,
+                    _excel_number(subtree_ws(node)),
+                ],
+                15,
+            )
+            sheet2.append([None] * 15)
+            for phrase in direct:
+                _append(
+                    sheet2,
+                    [
+                        phrase.text,
+                        None,
+                        _excel_number(phrase.params.get("P_N2")),
+                        _excel_number(phrase.params.get("P_N1")),
+                        _excel_number(phrase.params.get("P_N4")),
+                        *url_map.get(phrase.phrase_id, [])[:10],
+                    ],
+                    15,
+                )
+            for child in node.children:
+                write_structure(child, 1)
+            sheet2.append([None] * 15)
+            return
+        _append(
+            sheet2,
+            [
+                node.name,
+                str(len(direct)),
+                None,
+                _excel_number(subtree_ws(node)),
+                None,
+                *group_urls(node),
+            ],
+            15,
+        )
+        for phrase in direct:
+            _append(
+                sheet2,
+                [
+                    phrase.text,
+                    None,
+                    _excel_number(phrase.params.get("P_N2")),
+                    _excel_number(phrase.params.get("P_N1")),
+                    _excel_number(phrase.params.get("P_N4")),
+                    *url_map.get(phrase.phrase_id, [])[:10],
+                ],
+                15,
+            )
+        for child in node.children:
+            write_structure(child, depth + 1)
+        sheet2.append([None] * 15)
+
+    for root in roots:
+        write_structure(root, 0)
+    for _ in range(3):
+        sheet2.append([None] * 15)
+    sheet2.append([STRUCTURE_FOOTER] + [None] * 14)
+
+    # Sheet 3: domain frequency across the exported phrases, minimum 10.
+    domain_counter: Counter[str] = Counter()
+    for phrase in phrases:
+        seen: set[str] = set()
+        for url in url_map.get(phrase.phrase_id, [])[:10]:
+            domain = _domain(url)
+            if domain:
+                seen.add(domain)
+        for domain in seen:
+            domain_counter[domain] += 1
+    ranked = [
+        (domain, count)
+        for domain, count in domain_counter.items()
+        if count >= TOP_THEMATIC_MIN
+    ]
+    ranked.sort(key=lambda item: (-item[1], item[0]))
+    for index, (domain, count) in enumerate(ranked, start=1):
+        sheet3.append([index, domain, count])
+
+    # Column widths from the vendor sample.
+    for letter, width in (("A", 5), ("B", 60), ("C", 30), ("D", 10)):
+        sheet1.column_dimensions[letter].width = width
+    # The vendor workbook stores a header-only auto-filter (A1:G1).
+    sheet1.auto_filter.ref = "A1:G1"
+    sheet2.column_dimensions["A"].width = 60
+    for letter, width in (("A", 5), ("B", 40), ("C", 20)):
+        sheet3.column_dimensions[letter].width = width
+
+    try:
+        workbook.save(Path(path))
+    except OSError as exc:
+        raise FormatError(f"cannot write {path}: {exc}") from exc
+    return sheet1_rows
+
+
+# ---------------------------------------------------------------------------
+# site structure import
+# ---------------------------------------------------------------------------
+
+
+def _decode_text_file(path: Path) -> str:
+    raw = path.read_bytes()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16")
+    if raw[:3] == b"\xef\xbb\xbf":
+        return raw.decode("utf-8-sig")
+    for encoding in ("utf-8", "cp1251"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def import_structure_txt(project: Any, path: str | Path, parent_id: int = 0) -> int:
+    """Import a tab-indented category tree into the results tab.
+
+    Each line is ``"\\t" * depth + name``.  A depth jump of more than one level
+    is clamped to the previous level + 1 so malformed files still import.
+
+    Args:
+        project: Open :class:`keyassort.kap.KapProject`.
+        path: UTF-8/UTF-16/CP1251 text file.
+        parent_id: Existing group that becomes the root of the imported tree;
+            ``0`` means the results root.
+
+    Returns:
+        Number of groups created.
+
+    Raises:
+        FormatError: If the file is missing or the parent group does not exist.
+    """
+    target = Path(path)
+    if not target.exists():
+        raise FormatError(f"file not found: {target}")
+    if int(parent_id) != 0:
+        try:
+            project.group(int(parent_id), tab=RESULT_TAB)
+        except Exception as exc:
+            raise FormatError(f"parent group {parent_id} not found: {exc}") from exc
+
+    text = _decode_text_file(target)
+    conn = project._require_write()
+    created = 0
+    # ``chain[d]`` is the group id at depth ``d``; ``chain[0]`` is the root.
+    chain: list[int] = [int(parent_id)]
+    previous_depth = -1
+    with transaction(conn):
+        for raw_line in text.splitlines():
+            line = raw_line.rstrip("\r\n")
+            if not line.strip():
+                continue
+            depth = len(line) - len(line.lstrip("\t"))
+            name = line.strip()
+            if not name:
+                continue
+            if previous_depth >= 0 and depth > previous_depth + 1:
+                depth = previous_depth + 1
+            if depth >= len(chain):
+                depth = len(chain) - 1
+            parent = chain[depth]
+            new_id = project._insert_group(name, parent, RESULT_TAB)
+            chain = chain[: depth + 1] + [new_id]
+            previous_depth = depth
+            created += 1
+    return created
+
+
+# ---------------------------------------------------------------------------
+# positions import
+# ---------------------------------------------------------------------------
+
+_POSITIONS_DDL = """
+CREATE TABLE IF NOT EXISTS PositionColumnsSettings(
+    NameIn TEXT DEFAULT '' NOT NULL,
+    ParsingType INTEGER DEFAULT 0 NOT NULL,
+    URL TEXT DEFAULT '' NOT NULL,
+    Subdomain INTEGER DEFAULT 0 NOT NULL,
+    TOP INTEGER DEFAULT 0 NOT NULL,
+    GoogleDomain TEXT DEFAULT '' NOT NULL,
+    RegionId INTEGER DEFAULT 0 NOT NULL,
+    Language TEXT DEFAULT '' NOT NULL,
+    Device INTEGER DEFAULT 0 NOT NULL,
+    AdvancedColumnMode INTEGER DEFAULT 0 NOT NULL,
+    UrlMatchMode INTEGER DEFAULT 0 NOT NULL)
+"""
+
+_POSITIONS_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS Positions(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    PhraseId INTEGER DEFAULT 0 NOT NULL,
+    NameIn TEXT DEFAULT '' NOT NULL,
+    Date TEXT DEFAULT '1900-01-01' NOT NULL,
+    Value INTEGER DEFAULT 0 NOT NULL,
+    SearchSystems INTEGER DEFAULT 1 NOT NULL,
+    URLID INTEGER)
+"""
+
+_RELEVANT_URL_DDL = """
+CREATE TABLE IF NOT EXISTS RelevantURL(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    PhraseId INTEGER DEFAULT 0 NOT NULL,
+    NameIn TEXT DEFAULT '' NOT NULL,
+    SearchSystems INTEGER DEFAULT 1 NOT NULL,
+    URLID INTEGER,
+    Nps INTEGER DEFAULT 0 NOT NULL)
+"""
+
+_DATE_RE = re.compile(r"^(\d{1,2})[.](\d{1,2})[.](\d{4})$")
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def _read_table(path: Path) -> list[list[str]]:
+    suffix = path.suffix.lower()
+    if suffix in (".xlsx", ".xlsm"):
+        try:
+            from openpyxl import load_workbook
+        except ImportError as exc:  # pragma: no cover - dependency is declared
+            raise FormatError("openpyxl is required to import XLSX files") from exc
+        try:
+            workbook = load_workbook(filename=path, read_only=True, data_only=True)
+        except Exception as exc:
+            raise FormatError(f"cannot read workbook {path}: {exc}") from exc
+        try:
+            worksheet = workbook.active
+            rows: list[list[str]] = []
+            for row in worksheet.iter_rows(values_only=True):
+                values: list[str] = []
+                for value in row:
+                    if value is None:
+                        values.append("")
+                    elif hasattr(value, "strftime"):
+                        values.append(value.strftime("%d.%m.%Y"))
+                    elif isinstance(value, float) and value.is_integer():
+                        values.append(str(int(value)))
+                    else:
+                        values.append(str(value))
+                rows.append(values)
+            return rows
+        finally:
+            workbook.close()
+
+    raw = path.read_bytes()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = raw.decode("utf-16")
+    elif raw[:3] == b"\xef\xbb\xbf":
+        text = raw.decode("utf-8-sig")
+    else:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("cp1251", errors="replace")
+    sample = text[:8192]
+    try:
+        delimiter = csv.Sniffer().sniff(sample, delimiters=";\t,|").delimiter
+    except csv.Error:
+        delimiter = ";"
+    return [list(row) for row in csv.reader(io.StringIO(text), delimiter=delimiter)]
+
+
+def _header_date(value: str) -> str | None:
+    value = value.strip()
+    match = _DATE_RE.match(value)
+    if match:
+        day, month, year = match.groups()
+        return f"{year}-{int(month):02d}-{int(day):02d}"
+    match = _ISO_DATE_RE.match(value)
+    if match:
+        return value
+    return None
+
+
+def _ensure_phrase(conn: sqlite3.Connection, text: str) -> int:
+    encrypted = crypto.encrypt(text)
+    row = conn.execute("SELECT Id FROM Phrases WHERE Phrase = ? LIMIT 1", (encrypted,)).fetchone()
+    if row is not None:
+        return int(row[0])
+    next_id = int(conn.execute("SELECT COALESCE(MAX(Id), 0) FROM Phrases").fetchone()[0]) + 1
+    next_sort = (
+        int(
+            conn.execute(
+                "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases WHERE Cluster = -1"
+            ).fetchone()[0]
+        )
+        + 1
+    )
+    conn.execute(
+        "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, BackColor, Disabled, "
+        "idTab, SortOrder) VALUES (?, ?, -1, 1, 0, -1, 0, 1, ?)",
+        (next_id, encrypted, next_sort),
+    )
+    conn.execute("INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)", (next_id, encrypted))
+    return next_id
+
+
+def _ensure_url(conn: sqlite3.Connection, url: str) -> int | None:
+    if not url or not db.table_exists(conn, "UrlsAll"):
+        return None
+    row = conn.execute("SELECT id FROM UrlsAll WHERE url = ? LIMIT 1", (url,)).fetchone()
+    if row is not None:
+        return int(row[0])
+    parts = urlsplit(url)
+    cursor = conn.execute(
+        "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) VALUES (?, ?, ?, ?)",
+        (url, parts.netloc, parts.path + (("?" + parts.query) if parts.query else ""), parts.scheme),
+    )
+    return int(cursor.lastrowid or 0)
+
+
+def import_positions(
+    project: Any,
+    path: str | Path,
+    *,
+    column_name: str = "Импорт позиций",
+    search_system: int = 1,
+) -> int:
+    """Import a position-history table (XLSX or CSV).
+
+    The vendor samples ``2.xlsx`` and ``1.csv`` define the header:
+    ``Ключевое слово``, ``Теги``, ``Частотность``, one or more ``dd.mm.yyyy``
+    columns, ``Целевой URL`` and ``Релевантный URL``.  Every dated column
+    becomes a ``Positions.Date`` value under one position column
+    (``column_name``); empty cells are skipped.
+
+    Args:
+        project: Open :class:`keyassort.kap.KapProject`.
+        path: XLSX or CSV file.
+        column_name: ``PositionColumnsSettings.NameIn`` created for the import.
+        search_system: ``1`` for Yandex, ``2`` for Google (the sample does not
+            identify the engine).
+
+    Returns:
+        Number of ``Positions`` rows inserted or updated.
+
+    Note:
+        Re-importing the same file updates matching
+        ``(PhraseId, NameIn, Date, SearchSystems)`` rows instead of duplicating
+        them.  ``Теги`` and ``Частотность`` are ignored; the reference dialog
+        only maps the phrase and position columns.  Phrases that do not exist
+        in the project are created as ungrouped ``Phrases`` rows so the
+        history survives until they are moved to the right pane.
+
+        ponytail: one position column per file and a caller-supplied engine.
+        Ceiling: the reference dialog can create several columns and map each
+        dated column separately. Upgrade: add a column/engine mapping argument
+        when the UI needs it.
+    """
+    target = Path(path)
+    if not target.exists():
+        raise FormatError(f"file not found: {target}")
+    rows = _read_table(target)
+    if not rows:
+        raise FormatError(f"{target.name} is empty")
+    header = rows[0]
+    phrase_index = None
+    for index, value in enumerate(header):
+        if value.strip().casefold() in ("ключевое слово", "фраза", "keyword", "phrase", "ключ"):
+            phrase_index = index
+            break
+    if phrase_index is None:
+        phrase_index = 0
+    date_columns: list[tuple[int, str]] = []
+    target_url_index = relevant_url_index = None
+    for index, value in enumerate(header):
+        text = value.strip()
+        date = _header_date(text)
+        if date:
+            date_columns.append((index, date))
+            continue
+        low = text.casefold()
+        if "целевой" in low or low in ("target url", "target"):
+            target_url_index = index
+        elif "релевант" in low or low in ("relevant url", "relevant"):
+            relevant_url_index = index
+    if not date_columns:
+        raise FormatError(
+            f"{target.name} has no position date columns (expected dd.mm.yyyy headers)"
+        )
+
+    conn = project._require_write()
+    written = 0
+    with transaction(conn):
+        conn.execute(_POSITIONS_TABLE_DDL)
+        conn.execute(_POSITIONS_DDL)
+        conn.execute(_RELEVANT_URL_DDL)
+        exists = conn.execute(
+            "SELECT 1 FROM PositionColumnsSettings WHERE NameIn = ? LIMIT 1", (column_name,)
+        ).fetchone()
+        if exists is None:
+            conn.execute(
+                "INSERT INTO PositionColumnsSettings (NameIn, TOP) VALUES (?, 10)",
+                (column_name,),
+            )
+        for row in rows[1:]:
+            if not row:
+                continue
+            text = row[phrase_index].strip() if phrase_index < len(row) else ""
+            if not text:
+                continue
+            phrase_id = _ensure_phrase(conn, text)
+            target_url = ""
+            if target_url_index is not None and target_url_index < len(row):
+                target_url = row[target_url_index].strip()
+            target_url_id = _ensure_url(conn, target_url)
+            if target_url_id is not None:
+                conn.execute(
+                    "UPDATE Phrases SET TargetURLId = ? WHERE Id = ? AND (TargetURLId IS NULL OR TargetURLId < 0)",
+                    (target_url_id, phrase_id),
+                )
+            relevant_url = ""
+            if relevant_url_index is not None and relevant_url_index < len(row):
+                relevant_url = row[relevant_url_index].strip()
+            relevant_url_id = _ensure_url(conn, relevant_url)
+            if relevant_url_id is not None and db.table_exists(conn, "RelevantURL"):
+                existing = conn.execute(
+                    "SELECT id FROM RelevantURL WHERE PhraseId = ? AND NameIn = ? "
+                    "AND SearchSystems = ? AND URLID = ? LIMIT 1",
+                    (phrase_id, column_name, search_system, relevant_url_id),
+                ).fetchone()
+                if existing is None:
+                    cursor = conn.execute(
+                        "INSERT INTO RelevantURL (PhraseId, NameIn, SearchSystems, URLID, Nps) "
+                        "VALUES (?, ?, ?, ?, 0)",
+                        (phrase_id, column_name, search_system, relevant_url_id),
+                    )
+                    relevant_id = int(cursor.lastrowid or 0)
+                else:
+                    relevant_id = int(existing[0])
+                column = "idUrlRelevantPage_Y" if search_system == 1 else "idUrlRelevantPage_G"
+                conn.execute(
+                    f"UPDATE Phrases SET {column} = ? WHERE Id = ?", (relevant_id, phrase_id)
+                )
+            for index, date in date_columns:
+                if index >= len(row) or not row[index].strip():
+                    continue
+                value = _as_int(row[index], default=-1)
+                if value < 0:
+                    continue
+                existing = conn.execute(
+                    "SELECT id FROM Positions WHERE PhraseId = ? AND NameIn = ? "
+                    "AND Date = ? AND SearchSystems = ? LIMIT 1",
+                    (phrase_id, column_name, date, search_system),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (phrase_id, column_name, date, value, search_system, target_url_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE Positions SET Value = ?, URLID = ? WHERE id = ?",
+                        (value, target_url_id, int(existing[0])),
+                    )
+                written += 1
+    return written
+
+
+# ---------------------------------------------------------------------------
+# project merge
+# ---------------------------------------------------------------------------
+
+
+def _apply_params(
+    conn: sqlite3.Connection,
+    phrase_id: int,
+    params: Mapping[str, Any],
+    mapping: Mapping[str, str],
+) -> int:
+    row = conn.execute("SELECT * FROM ParValueImp WHERE ID = ?", (phrase_id,)).fetchone()
+    if row is None:
+        return 0
+    available = set(row.keys())
+    updates: dict[str, Any] = {}
+    # Explicit mappings win over identity copies of the same destination
+    # (for example {"P_N1": "P_N3"} while the source also has P_N3 = 0).
+    items = sorted(params.items(), key=lambda item: 0 if item[0] in mapping else 1)
+    for source, value in items:
+        destination = mapping.get(source, source)
+        if not destination or destination not in available or destination in updates:
+            continue
+        current = row[destination]
+        if current in (None, "", 0, 0.0) or (
+            isinstance(current, str) and current.startswith("1900-01-01")
+        ):
+            updates[destination] = value
+    if not updates:
+        return 0
+    assignments = ", ".join(f'"{name}" = ?' for name in updates)
+    conn.execute(
+        f"UPDATE ParValueImp SET {assignments} WHERE ID = ?",
+        (*updates.values(), phrase_id),
+    )
+    return len(updates)
+
+
+def _copy_serp(
+    source: Any,
+    target: Any,
+    phrase_map: Mapping[int, int],
+    summary: dict[str, Any],
+) -> None:
+    source_conn = source.connection
+    target_conn = target.connection
+    if not (
+        db.table_exists(source_conn, "SprUrls")
+        and db.table_exists(source_conn, "UrlsAll")
+        and db.table_exists(target_conn, "SprUrls")
+        and db.table_exists(target_conn, "UrlsAll")
+    ):
+        return
+    url_cache: dict[str, int] = {}
+    for row in target_conn.execute("SELECT id, url FROM UrlsAll"):
+        url_cache[str(row["url"])] = int(row["id"])
+    source_ids = list(phrase_map)
+    for start in range(0, len(source_ids), 400):
+        chunk = source_ids[start : start + 400]
+        placeholders = ",".join("?" * len(chunk))
+        rows = source_conn.execute(
+            "SELECT s.id_phrase AS phrase_id, s.npp AS npp, s.nps AS nps, "
+            "s.prSpectr AS prSpectr, s.prNewRes AS prNewRes, s.Disabled AS Disabled, "
+            "s.SearchSystem AS engine, u.url AS url, u.host AS host, "
+            "u.LocalPath AS LocalPath, u.Protocol AS Protocol "
+            "FROM SprUrls s LEFT JOIN UrlsAll u ON u.id = s.id_url "
+            f"WHERE s.id_phrase IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        for row in rows:
+            new_phrase = phrase_map.get(int(row["phrase_id"]))
+            url = str(row["url"] or "")
+            if new_phrase is None or not url:
+                continue
+            url_id = url_cache.get(url)
+            if url_id is None:
+                cursor = target_conn.execute(
+                    "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) VALUES (?, ?, ?, ?)",
+                    (
+                        url,
+                        str(row["host"] or ""),
+                        str(row["LocalPath"] or ""),
+                        str(row["Protocol"] or ""),
+                    ),
+                )
+                url_id = int(cursor.lastrowid or 0)
+                url_cache[url] = url_id
+            exists = target_conn.execute(
+                "SELECT 1 FROM SprUrls WHERE id_phrase = ? AND npp = ? AND SearchSystem = ? LIMIT 1",
+                (new_phrase, int(row["npp"]), int(row["engine"] or 0)),
+            ).fetchone()
+            if exists is not None:
+                continue
+            target_conn.execute(
+                "INSERT INTO SprUrls (id_phrase, npp, id_url, nps, prSpectr, prNewRes, "
+                "Disabled, SearchSystem) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    new_phrase,
+                    int(row["npp"]),
+                    url_id,
+                    int(row["nps"] or 0),
+                    int(row["prSpectr"] or 0),
+                    int(row["prNewRes"] or 0),
+                    int(row["Disabled"] or 0),
+                    int(row["engine"] or 0),
+                ),
+            )
+            summary["serp_rows_added"] += 1
+
+
+def merge_projects(
+    target: Any,
+    source: Any,
+    mapping: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Merge one KeyAssort project into another.
+
+    The results tree, cluster tree, phrases, parameters and SERP rows of
+    ``source`` are copied into ``target``.  Source ids are remapped; phrase
+    texts already present in ``target`` are reused instead of duplicated.
+
+    Args:
+        target: Open read/write :class:`keyassort.kap.KapProject`.
+        source: Open :class:`keyassort.kap.KapProject`.
+        mapping: Optional parameter mapping ``{source_column: target_column}``
+            (for example ``{"P_N1": "P_N2"}``).  A destination of ``None`` or
+            ``""`` skips the column.  Existing non-empty target values are
+            never overwritten.
+
+    Returns:
+        Summary with ``groups_added``, ``clusters_added``, ``phrases_added``,
+        ``phrases_reused``, ``cluster_phrases_added``, ``params_updated``,
+        ``serp_rows_added`` and ``mapping``.
+
+    Note:
+        The OSS data model has one results tree and one cluster tree, so
+        source tabs are flattened into those two trees (``TypeTab`` 1 → results,
+        ``TypeTab`` 0 → clusters).  Cluster ``StrongClustering`` is preserved;
+        other per-cluster flags are reset by the normal group insert.
+
+        ponytail: tabs are flattened. Ceiling: the reference moves every tab
+        separately. Upgrade: map ``Tabs.id``/``idTab`` once the OSS model
+        supports more than two logical tabs.
+    """
+    conn = target._require_write()
+    param_mapping = {
+        str(key): str(value) if value else ""
+        for key, value in (mapping or {}).items()
+    }
+    summary: dict[str, Any] = {
+        "groups_added": 0,
+        "clusters_added": 0,
+        "phrases_added": 0,
+        "phrases_reused": 0,
+        "cluster_phrases_added": 0,
+        "params_updated": 0,
+        "serp_rows_added": 0,
+        "mapping": dict(param_mapping),
+    }
+    group_map: dict[int, int] = {0: 0}
+    cluster_map: dict[int, int] = {0: 0}
+    phrase_map: dict[int, int] = {}
+    existing_ciphertexts = {
+        str(row[0]) for row in conn.execute("SELECT Phrase FROM Phrases")
+    }
+    strong_by_cluster = {int(cluster.id): int(cluster.strong_clustering) for cluster in source.clusters()}
+
+    with transaction(conn):
+        def merge_group(node: Any, new_parent: int) -> None:
+            new_id = target._insert_group(node.name, new_parent, RESULT_TAB)
+            group_map[int(node.id)] = new_id
+            summary["groups_added"] += 1
+            for child in node.children:
+                merge_group(child, new_id)
+
+        for root in source.tree(RESULT_TAB):
+            merge_group(root, 0)
+
+        def merge_cluster(node: Any, new_parent: int) -> None:
+            if int(node.id) == -1:
+                for child in node.children:
+                    merge_cluster(child, new_parent)
+                return
+            new_id = target._insert_group(node.name, new_parent, CLUSTER_TAB)
+            cluster_map[int(node.id)] = new_id
+            summary["clusters_added"] += 1
+            target.connection.execute(
+                "UPDATE Clusters SET StrongClustering = ? WHERE Id = ?",
+                (strong_by_cluster.get(int(node.id), 0), new_id),
+            )
+            for child in node.children:
+                merge_cluster(child, new_id)
+
+        for root in source.tree(CLUSTER_TAB):
+            merge_cluster(root, 0)
+
+        for phrase in source.phrases(limit=0):
+            new_group = group_map.get(int(phrase.group_id), 0)
+            encrypted = crypto.encrypt(phrase.text)
+            if encrypted in existing_ciphertexts:
+                summary["phrases_reused"] += 1
+            existing_ciphertexts.add(encrypted)
+            phrase_id = target._ensure_phrase(phrase.text)
+            sort_order = target._next_phrase_sort(new_group)
+            conn.execute(
+                "INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, "
+                "BackColor, Disabled, SortOrder, idUrlSite, idTab, Comment) "
+                "VALUES (?, 0, '', ?, ?, -1, 0, ?, -1, ?, '')",
+                (new_group, encrypted, phrase_id, sort_order, RESULT_TAB_ID),
+            )
+            summary["phrases_added"] += 1
+            phrase_map[int(phrase.phrase_id)] = phrase_id
+            summary["params_updated"] += _apply_params(
+                conn, phrase_id, phrase.params, param_mapping
+            )
+
+        for phrase in source.cluster_phrases(limit=0):
+            encrypted = crypto.encrypt(phrase.text)
+            row = conn.execute(
+                "SELECT Id FROM Phrases WHERE Phrase = ? LIMIT 1", (encrypted,)
+            ).fetchone()
+            if row is not None:
+                phrase_id = int(row[0])
+                conn.execute(
+                    "UPDATE Phrases SET Cluster = ? WHERE Id = ? AND (Cluster = -1 OR Cluster = 0)",
+                    (cluster_map.get(int(phrase.group_id), -1), phrase_id),
+                )
+                summary["phrases_reused"] += 1
+                existing_ciphertexts.add(encrypted)
+            else:
+                phrase_id = phrase_map.get(int(phrase.phrase_id))
+                if phrase_id is None:
+                    phrase_id = (
+                        int(conn.execute("SELECT COALESCE(MAX(Id), 0) FROM Phrases").fetchone()[0])
+                        + 1
+                    )
+                    sort_order = (
+                        int(
+                            conn.execute(
+                                "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases WHERE Cluster = -1"
+                            ).fetchone()[0]
+                        )
+                        + 1
+                    )
+                    conn.execute(
+                        "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, BackColor, "
+                        "Disabled, idTab, SortOrder) VALUES (?, ?, ?, 1, 0, -1, 0, 1, ?)",
+                        (
+                            phrase_id,
+                            encrypted,
+                            cluster_map.get(int(phrase.group_id), -1),
+                            sort_order,
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
+                        (phrase_id, encrypted),
+                    )
+                summary["cluster_phrases_added"] += 1
+            phrase_map[int(phrase.phrase_id)] = phrase_id
+            summary["params_updated"] += _apply_params(
+                conn, phrase_id, phrase.params, param_mapping
+            )
+
+        _copy_serp(source, target, phrase_map, summary)
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# SERP CSV export
+# ---------------------------------------------------------------------------
+
+
+def export_serp_csv(project: Any, path: str | Path, group_id: int | None = None) -> int:
+    """Export collected SERP data as CSV.
+
+    The layout matches the vendor ``kei.xlsx`` import sample: a phrase in the
+    first column followed by one URL per row; the phrase is written only on
+    the first row of its block.
+
+    Args:
+        project: Open :class:`keyassort.kap.KapProject`.
+        path: Destination CSV file (UTF-8 with BOM, ``;`` delimiter).
+        group_id: Restrict to a group subtree.
+
+    Returns:
+        Number of CSV data rows written.  When ``keyassort.serp`` is present
+        the call is delegated and its row count is returned; the local
+        fallback writes one row per URL and returns the same measure.
+
+    Note:
+        When ``keyassort.serp.SerpRepository`` is available the call is
+        delegated to its ``export_csv`` method; otherwise this local
+        implementation is used.
+    """
+    try:
+        from .serp import SerpRepository  # type: ignore[import-not-found]
+    except ImportError:
+        SerpRepository = None  # type: ignore[assignment]
+    if SerpRepository is not None:
+        return int(SerpRepository(project).export_csv(path, group_id=group_id))
+
+    url_map = {
+        phrase_id: urls
+        for phrase_id, (_, urls) in _serp_by_phrase(project, top_n=10).items()
+    }
+    phrases = project.phrases(group_id=group_id, limit=0, recursive=True)
+    target = Path(path)
+    written = 0
+    try:
+        with target.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle, delimiter=";")
+            writer.writerow(["Keyword", "URL"])
+            for phrase in phrases:
+                urls = url_map.get(phrase.phrase_id, [])
+                if not urls:
+                    continue
+                for index, url in enumerate(urls):
+                    writer.writerow([phrase.text if index == 0 else "", url])
+                    written += 1
+    except OSError as exc:
+        raise FormatError(f"cannot write {target}: {exc}") from exc
+    return written

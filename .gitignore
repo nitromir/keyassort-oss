@@ -9,3 +9,4 @@ build/
 *.kap.bak*
 examples/*.xlsx
 examples/*.csv
+.compat-tmp/

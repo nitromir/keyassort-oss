@@ -1,5 +1,5 @@
 {% set ctx = phrases_ctx %}
-{% set back = ctx.base_url ~ "?page=" ~ ctx.page ~ "&limit=" ~ ctx.limit ~ ctx.tab_query %}{% if ctx.search %}{% set back = back ~ "&search=" ~ (ctx.search|urlencode) %}{% endif %}
+{% set back = ctx.base_url ~ "?page=" ~ ctx.page ~ "&limit=" ~ ctx.limit ~ ctx.tab_query ~ ctx.sort_query %}{% if ctx.search %}{% set back = back ~ "&search=" ~ (ctx.search|urlencode) %}{% endif %}
 <div id="phrases-panel" class="panel" data-base="{{ ctx.base_url }}">
   <div class="panel-head">
     <h2>Фразы
@@ -11,9 +11,15 @@
       <input type="hidden" name="limit" value="{{ ctx.limit }}">
       {% if ctx.tab_query %}<input type="hidden" name="tab" value="{{ group.tab }}">{% endif %}
       <input type="search" name="search" value="{{ ctx.search }}" placeholder="Поиск в группе" aria-label="Поиск в группе">
+      <select name="sort" aria-label="Сортировка фраз">
+        <option value=""{% if not ctx.sort %} selected{% endif %}>по порядку</option>
+        <option value="name"{% if ctx.sort == 'name' %} selected{% endif %}>по фразе</option>
+        <option value="count"{% if ctx.sort == 'count' %} selected{% endif %}>по частоте</option>
+        <option value="sort_order"{% if ctx.sort == 'sort_order' %} selected{% endif %}>по SortOrder</option>
+      </select>
       <button class="btn" type="submit">Искать</button>
       {% if ctx.search %}
-      <a class="btn btn-ghost" href="{{ ctx.base_url }}?limit={{ ctx.limit }}{{ ctx.tab_query }}" data-fragment-link>Сбросить</a>
+      <a class="btn btn-ghost" href="{{ ctx.base_url }}?limit={{ ctx.limit }}{{ ctx.tab_query }}{{ ctx.sort_query }}" data-fragment-link>Сбросить</a>
       {% endif %}
     </form>
   </div>
@@ -66,14 +72,14 @@
   <nav class="pager" aria-label="Постраничная навигация">
     {% if ctx.has_prev %}
     <a class="btn btn-ghost" data-fragment-link
-       href="{{ ctx.base_url }}?page={{ ctx.page - 1 }}&limit={{ ctx.limit }}{{ ctx.tab_query }}{% if ctx.search %}&search={{ ctx.search|urlencode }}{% endif %}">← Назад</a>
+       href="{{ ctx.base_url }}?page={{ ctx.page - 1 }}&limit={{ ctx.limit }}{{ ctx.tab_query }}{{ ctx.sort_query }}{% if ctx.search %}&search={{ ctx.search|urlencode }}{% endif %}">← Назад</a>
     {% else %}
     <span class="btn btn-ghost disabled">← Назад</span>
     {% endif %}
     <span class="muted">Страница {{ ctx.page }}{% if not ctx.search and ctx.total %} из {{ ((ctx.total - 1) // ctx.limit) + 1 if ctx.total else 1 }}{% endif %}</span>
     {% if ctx.has_next %}
     <a class="btn btn-ghost" data-fragment-link
-       href="{{ ctx.base_url }}?page={{ ctx.page + 1 }}&limit={{ ctx.limit }}{{ ctx.tab_query }}{% if ctx.search %}&search={{ ctx.search|urlencode }}{% endif %}">Вперёд →</a>
+       href="{{ ctx.base_url }}?page={{ ctx.page + 1 }}&limit={{ ctx.limit }}{{ ctx.tab_query }}{{ ctx.sort_query }}{% if ctx.search %}&search={{ ctx.search|urlencode }}{% endif %}">Вперёд →</a>
     {% else %}
     <span class="btn btn-ghost disabled">Вперёд →</span>
     {% endif %}

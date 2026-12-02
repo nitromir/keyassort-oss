@@ -6,7 +6,7 @@ Date: 2026-12-02. This supersedes the implementation-status counts in
 
 ## Verification
 
-- Full suite: **252 passed, 1 skipped** (`PYTHONPATH=src python -m pytest -o addopts="" -q`).
+- Full suite: **277 passed, 1 skipped** (`PYTHONPATH=src python -m pytest -o addopts="" -q`).
 - KeyAssort 3.2.5 opened a project written by our clustering path
   (`cluster-test3.kap`): 1,614 visible clusters, strength 3, no error dialog,
   no repair prompt. The file was opened after our P0 indexes were added.
@@ -28,41 +28,46 @@ Date: 2026-12-02. This supersedes the implementation-status counts in
 | Collection | `collect.py` | `test_collect.py` | XMLRiver SERP/Wordstat/suggestions, proxy transport, captcha detection, stop/skip |
 | Performance | `db.py`, `kap.py`, `exporter.py` | `test_perf.py` | indexes, read cache, FTS5 sidecar, streaming CSV/XLSX; 500k targets met |
 | CLI | `cli.py` | `test_cli.py` | commands for all modules above |
-| Web | `web/app.py`, templates | `test_web.py` | cluster tree, niche top page, existing editor |
+| Web | `web/app.py`, templates | `test_web.py` | cluster tree, niche top page, settings, sorting, notifications, existing editor |
+
+## Wave 2 extensions
+
+| Area | Files | Tests | What is covered |
+| --- | --- | --- | --- |
+| Cleaning | `cleaning.py` | `test_cleaning.py` | parameter filters, no-SERP selection, heading search, mark/unmark |
+| Positions | `positions.py` | `test_positions.py` | column duplication, extended history matrix, URL-part analysis |
+| Niche/export | `niche.py`, `formats.py` | `test_niche_export.py`, `test_formats.py` | per-URL phrase details, TOP-by-group XLSX, marked-only exports, SERP export depth |
+| Settings UI | `web/app.py`, templates | `test_web.py` | persisted clustering defaults, tree/phrase sorting, dismissible notifications |
 
 ## Vendor feature IDs now backed by code and tests
 
-- Cleaning: CLN-01, CLN-02, CLN-03, CLN-05, CLN-08, CLN-09, CLN-12; partial
-  CLN-06, CLN-07, CLN-10, CLN-11.
+- Cleaning: CLN-01, CLN-02, CLN-03, CLN-05, CLN-06, CLN-07, CLN-08, CLN-09,
+  CLN-10, CLN-11, CLN-12.
 - Clustering: CLU-01, CLU-02, CLU-03, CLU-04, CLU-05, CLU-06, CLU-09, CLU-10,
   CLU-11, CLU-13, CLU-16, CLU-18; partial CLU-08, CLU-14, CLU-15, CLU-19.
-- Positions: POS-02, POS-04, POS-05, POS-06, POS-09, POS-11, POS-13; partial
-  POS-03, POS-08, POS-12.
-- Niche: NIC-01, NIC-02, NIC-03, NIC-05, NIC-07; partial NIC-04, NIC-06.
+- Positions: POS-02, POS-03, POS-04, POS-05, POS-06, POS-08, POS-09, POS-10,
+  POS-11, POS-13; partial POS-12.
+- Niche: NIC-01, NIC-02, NIC-03, NIC-04, NIC-05, NIC-06, NIC-07.
 - Import/export: IO-02, IO-05, IO-06, IO-07, IO-08, IO-13, IO-15, IO-16,
-  IO-17, IO-18, IO-19, IO-21, IO-27; partial IO-01, IO-09, IO-10, IO-12,
-  IO-14, IO-20, IO-23, IO-24.
+  IO-17, IO-18, IO-19, IO-20, IO-21, IO-23, IO-24, IO-27; partial IO-01,
+  IO-09, IO-10, IO-12, IO-14.
 - Collection: COL-01, COL-02, COL-04, COL-06, COL-07, COL-11; partial
   COL-03, COL-08, COL-10, COL-12, COL-14, COL-16, COL-18.
 - Performance: PRF-02, PRF-15; PRF-01/PRF-09/PRF-10 remain partial.
+- Settings: SET-05, SET-06, SET-07, SET-18, SET-19; SET-17 remains partial.
 
 ## Remaining gaps
 
 - Clustering by site (CLU-07), strength preview (CLU-12), synonym/transliteration
   tolerance (CLU-17).
-- Extended/numeric filters (CLN-06), explicit no-SERP filter (CLN-07), heading
-  search (CLN-10), mark operations (CLN-11).
-- Position column duplication (POS-03), extended history UI (POS-08), URL-part
-  analysis (POS-10).
-- Marking phrases in the TOP window (NIC-04), dedicated TOP-by-group export
-  (NIC-06).
 - Structure import with parameters (IO-09), re-import/update workflow (IO-10),
-  hotkeys (IO-14), marked-only export (IO-20), TOP URLs export (IO-23), SERP
-  export setting (IO-24).
+  hotkeys (IO-14), generic parameter mapping (IO-01).
 - Collection: frequency filter (COL-03), balance (COL-13), delayed Yandex mode
-  (COL-15), Wordstat grouping (COL-17), similar questions (COL-05).
-- Settings UI (SET-05..SET-07), sorting scopes (SET-18), notifications
-  (SET-19), and full dual-pane WinForms-like workflow parity.
+  (COL-15), Wordstat grouping (COL-17), similar questions (COL-05), concurrent
+  threads (COL-14).
+- Full dual-pane WinForms-like workflow parity; the web UI is a single-pane
+  approximation with settings, sorting and notifications.
+- Position 100k claim (POS-12) remains a benchmark statement, not a hard limit.
 
 ## Divergences that remain explicit
 

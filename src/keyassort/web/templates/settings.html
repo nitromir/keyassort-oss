@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Настройки{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Настройки</h1>
+  <p class="muted">Общие сведения о проекте и значения кластеризации по умолчанию.</p>
+</div>
+
+<section class="panel">
+  <h2>Общие сведения</h2>
+  <table class="table compact">
+    <tbody>
+      {% for row in info_rows %}
+      <tr><th>{{ row.label }}</th><td class="mono">{{ row.value }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="panel">
+  <h2>Кластеризация</h2>
+  <form class="form-inline" method="post" action="/settings">
+    <label>Тип кластеризации
+      <select name="mode"{% if readonly %} disabled{% endif %}>
+        {% for mode in modes %}
+        <option value="{{ mode }}"{% if settings.mode == mode %} selected{% endif %}>{{ mode }}</option>
+        {% endfor %}
+      </select>
+      <span class="muted mono">{{ setting_keys.mode }}</span>
+    </label>
+    <label>Сила
+      <input type="number" name="strength" min="1" step="1" value="{{ settings.strength }}"
+             {% if readonly %}disabled{% endif %}>
+      <span class="muted mono">{{ setting_keys.strength }}</span>
+    </label>
+    <label>TOP N
+      <input type="number" name="top_n" min="1" step="1" value="{{ settings.top_n }}"
+             {% if readonly %}disabled{% endif %}>
+      <span class="muted mono">{{ setting_keys.top_n }}</span>
+    </label>
+    <label class="check">Миграция
+      <input type="checkbox" name="migration" value="1"
+             {% if settings.migration %}checked{% endif %}{% if readonly %} disabled{% endif %}>
+      <span class="muted mono">{{ setting_keys.migration }}</span>
+    </label>
+    <button class="btn btn-primary" type="submit"{% if readonly %} disabled{% endif %}>Сохранить</button>
+  </form>
+  {% if readonly %}
+  <p class="muted">Проект открыт в режиме «только для чтения»: значения не сохраняются.</p>
+  {% endif %}
+</section>
+{% endblock %}

@@ -9,7 +9,8 @@ itself:
 * tab-indented site structure import (:func:`import_structure_txt`);
 * position-history import from XLSX/CSV (:func:`import_positions`);
 * project merge (:func:`merge_projects`);
-* SERP CSV export (:func:`export_serp_csv`).
+* SERP CSV export (:func:`export_serp_csv`);
+* TOP-by-group XLSX export (:func:`export_top_urls`).
 
 Key Collector 4 container
 -------------------------
@@ -72,6 +73,7 @@ from urllib.parse import urlsplit
 
 from . import crypto, db
 from .db import CLUSTER_TAB, RESULT_TAB, RESULT_TAB_ID, transaction
+from .niche import NicheAnalysis
 
 __all__ = [
     "FormatError",
@@ -80,6 +82,7 @@ __all__ = [
     "ImportedProject",
     "export_serp_csv",
     "export_three_sheet",
+    "export_top_urls",
     "import_kc4",
     "import_positions",
     "import_structure_txt",
@@ -914,21 +917,43 @@ def _param_labels(project: Any) -> dict[str, str]:
     return labels
 
 
-def _serp_by_phrase(project: Any, top_n: int = 10) -> dict[int, tuple[str, list[str]]]:
+def _marked_phrase_ids(project: Any) -> set[int]:
+    """Return ``Phrases.Id`` values whose ``Marker`` is set (IO-20)."""
+    conn = project.connection
+    if not db.table_exists(conn, "Phrases"):
+        return set()
+    try:
+        return {
+            int(row[0])
+            for row in conn.execute("SELECT Id FROM Phrases WHERE Marker = 1")
+        }
+    except sqlite3.Error:
+        return set()
+
+
+def _serp_by_phrase(
+    project: Any, top_n: int = 10, *, max_position: int | None = None
+) -> dict[int, tuple[str, list[str]]]:
     """Return ``{phrase_id: (engine_name, [url, ...])}``.
 
     Google rows are preferred, then Yandex, matching the vendor sample which
     contains a single engine's results.  URLs are de-duplicated per phrase and
-    truncated to ``top_n``.
+    truncated to ``top_n``.  When ``max_position`` is set, rows deeper than
+    that SERP position are skipped too.
     """
     conn = project.connection
     if not (db.table_exists(conn, "SprUrls") and db.table_exists(conn, "UrlsAll")):
         return {}
-    rows = conn.execute(
+    sql = (
         "SELECT s.id_phrase AS phrase_id, s.SearchSystem AS engine, s.npp AS position, "
         "u.url AS url FROM SprUrls s JOIN UrlsAll u ON u.id = s.id_url "
-        "WHERE u.url <> '' ORDER BY s.id_phrase, s.SearchSystem, s.npp"
-    ).fetchall()
+        "WHERE u.url <> ''"
+    )
+    params: list[Any] = []
+    if max_position is not None:
+        sql += " AND s.npp <= ?"
+        params.append(int(max_position))
+    rows = conn.execute(sql + " ORDER BY s.id_phrase, s.SearchSystem, s.npp", params).fetchall()
     collected: dict[int, dict[int, list[str]]] = defaultdict(lambda: defaultdict(list))
     for row in rows:
         phrase_id = int(row["phrase_id"])
@@ -955,7 +980,13 @@ def _find_group_node(nodes: Sequence[Any], group_id: int) -> Any | None:
     return None
 
 
-def write_kc_xml(project: Any, path: str | Path, group_id: int | None = None) -> int:
+def write_kc_xml(
+    project: Any,
+    path: str | Path,
+    group_id: int | None = None,
+    *,
+    marked_only: bool = False,
+) -> int:
     """Export the results tree as Key Collector XML.
 
     Args:
@@ -963,6 +994,8 @@ def write_kc_xml(project: Any, path: str | Path, group_id: int | None = None) ->
         path: Destination ``.xml`` file.
         group_id: Export only this group subtree; ``None`` exports the whole
             results tree.
+        marked_only: Export only phrases with ``Phrases.Marker = 1`` (IO-20).
+            Groups are still written so the structure is preserved.
 
     Returns:
         Number of phrases written.
@@ -982,6 +1015,7 @@ def write_kc_xml(project: Any, path: str | Path, group_id: int | None = None) ->
     target = Path(path)
     labels = _param_labels(project)
     url_map = _serp_by_phrase(project, top_n=10)
+    marked = _marked_phrase_ids(project) if marked_only else None
     root = ET.Element("XMLFieldsKC")
     groups_element = ET.SubElement(root, "groups")
     count = 0
@@ -991,6 +1025,8 @@ def write_kc_xml(project: Any, path: str | Path, group_id: int | None = None) ->
         element = ET.Element("group", {"name": node.name})
         phrases_element = ET.SubElement(element, "phrases")
         for phrase in project.phrases(group_id=node.id, limit=0):
+            if marked is not None and phrase.phrase_id not in marked:
+                continue
             phrase_element = ET.SubElement(phrases_element, "phrase", {"text": phrase.text})
             params_element = ET.SubElement(phrase_element, "params")
             for name, value in sorted(phrase.params.items()):
@@ -1061,7 +1097,9 @@ def _append(worksheet: Any, values: Sequence[Any], width: int) -> None:
     worksheet.append(row[:width])
 
 
-def export_three_sheet(project: Any, path: str | Path) -> int:
+def export_three_sheet(
+    project: Any, path: str | Path, *, marked_only: bool = False
+) -> int:
     """Write the vendor three-sheet Excel export.
 
     Sheets and columns match ``docs/audit/sources/samples/export.xlsx``:
@@ -1075,6 +1113,8 @@ def export_three_sheet(project: Any, path: str | Path) -> int:
     Args:
         project: Open :class:`keyassort.kap.KapProject`.
         path: Destination ``.xlsx`` file.
+        marked_only: Export only phrases with ``Phrases.Marker = 1`` (IO-20).
+            Groups are still written so the structure is preserved.
 
     Returns:
         Number of phrase rows written to the first sheet.
@@ -1092,6 +1132,9 @@ def export_three_sheet(project: Any, path: str | Path) -> int:
         raise FormatError("openpyxl is required to export XLSX files") from exc
 
     phrases = project.phrases(limit=0)
+    if marked_only:
+        marked = _marked_phrase_ids(project)
+        phrases = [phrase for phrase in phrases if phrase.phrase_id in marked]
     phrases_by_group: dict[int, list[Any]] = defaultdict(list)
     for phrase in phrases:
         phrases_by_group[int(phrase.group_id)].append(phrase)
@@ -1292,6 +1335,78 @@ def export_three_sheet(project: Any, path: str | Path) -> int:
     except OSError as exc:
         raise FormatError(f"cannot write {path}: {exc}") from exc
     return sheet1_rows
+
+
+# ---------------------------------------------------------------------------
+# TOP URLs export
+# ---------------------------------------------------------------------------
+
+
+def export_top_urls(
+    project: Any,
+    path: str | Path,
+    *,
+    group_id: int | None = None,
+    cluster_id: int | None = None,
+    engine: str = "google",
+    top_n: int = 10,
+) -> int:
+    """Export the «ТОП по группе» view as XLSX (NIC-06/IO-23).
+
+    Every row is one ``URL``/phrase/position pair; ``Кол-во фраз`` repeats the
+    number of phrases the URL ranks for.  The header uses the same grey bold
+    style as the three-sheet export.
+
+    Args:
+        project: Open :class:`keyassort.kap.KapProject`.
+        path: Destination ``.xlsx`` file.
+        group_id: ``ResTable`` group subtree; mutually exclusive with
+            ``cluster_id``.
+        cluster_id: ``Clusters`` subtree; mutually exclusive with
+            ``group_id``.
+        engine: ``"yandex"`` or ``"google"`` (default ``"google"``).
+        top_n: SERP depth to include (default 10).
+
+    Returns:
+        Number of data rows written (one per phrase-position pair).
+
+    Note:
+        ponytail: a flat table instead of the vendor form's per-URL grid;
+        ceiling: very broad groups repeat the URL and count on many rows.
+        Upgrade: switch to paired phrase/position columns if the UI needs it.
+    """
+    try:
+        from openpyxl import Workbook
+    except ImportError as exc:  # pragma: no cover - dependency is declared
+        raise FormatError("openpyxl is required to export XLSX files") from exc
+
+    details = NicheAnalysis(project).top_urls_with_phrases(
+        group_id=group_id,
+        cluster_id=cluster_id,
+        engine=engine,
+        top_n=top_n,
+    )
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "ТОП по группе"
+    worksheet.append(["URL", "Кол-во фраз", "Фраза", "Позиция"])
+    _header_style(worksheet, 4)
+    written = 0
+    # ponytail: flat table, vendor form is a per-URL grid; add paired columns
+    # only if the UI needs the grid shape.
+    for item in details:
+        for phrase in item["phrases"]:
+            worksheet.append(
+                [item["url"], item["count"], phrase["text"], phrase["position"]]
+            )
+            written += 1
+    worksheet.column_dimensions["A"].width = 60
+    worksheet.column_dimensions["C"].width = 60
+    try:
+        workbook.save(Path(path))
+    except OSError as exc:
+        raise FormatError(f"cannot write {path}: {exc}") from exc
+    return written
 
 
 # ---------------------------------------------------------------------------
@@ -1930,7 +2045,13 @@ def merge_projects(
 # ---------------------------------------------------------------------------
 
 
-def export_serp_csv(project: Any, path: str | Path, group_id: int | None = None) -> int:
+def export_serp_csv(
+    project: Any,
+    path: str | Path,
+    group_id: int | None = None,
+    *,
+    top_n: int | None = None,
+) -> int:
     """Export collected SERP data as CSV.
 
     The layout matches the vendor ``kei.xlsx`` import sample: a phrase in the
@@ -1941,6 +2062,9 @@ def export_serp_csv(project: Any, path: str | Path, group_id: int | None = None)
         project: Open :class:`keyassort.kap.KapProject`.
         path: Destination CSV file (UTF-8 with BOM, ``;`` delimiter).
         group_id: Restrict to a group subtree.
+        top_n: Export only SERP positions ``1..top_n`` (IO-24); ``None`` keeps
+            the existing behaviour (the delegated path exports every stored
+            position, the local fallback caps at 10 URLs).
 
     Returns:
         Number of CSV data rows written.  When ``keyassort.serp`` is present
@@ -1952,16 +2076,22 @@ def export_serp_csv(project: Any, path: str | Path, group_id: int | None = None)
         delegated to its ``export_csv`` method; otherwise this local
         implementation is used.
     """
+    if top_n is not None and int(top_n) < 1:
+        raise FormatError("top_n must be >= 1")
     try:
         from .serp import SerpRepository  # type: ignore[import-not-found]
     except ImportError:
         SerpRepository = None  # type: ignore[assignment]
     if SerpRepository is not None:
-        return int(SerpRepository(project).export_csv(path, group_id=group_id))
+        return int(
+            SerpRepository(project).export_csv(path, group_id=group_id, top_n=top_n)
+        )
 
     url_map = {
         phrase_id: urls
-        for phrase_id, (_, urls) in _serp_by_phrase(project, top_n=10).items()
+        for phrase_id, (_, urls) in _serp_by_phrase(
+            project, top_n=top_n or 10, max_position=top_n
+        ).items()
     }
     phrases = project.phrases(group_id=group_id, limit=0, recursive=True)
     target = Path(path)

@@ -54,6 +54,24 @@ SEARCH_LIMIT = 200
 FLASH_COOKIE = "ka_flash"
 MAX_TREE_DEPTH = 64
 
+#: SET-18 sort scopes accepted by the tree and phrase listings.
+SORT_KEYS = ("name", "count", "sort_order")
+
+#: SET-05..SET-07: clustering defaults live in ``Properties`` under these keys.
+CLUSTER_MODES = ("soft", "middle", "hard")
+SETTINGS_KEYS = {
+    "mode": "OSS.ClusteringMode",
+    "strength": "OSS.ClusteringStrength",
+    "top_n": "OSS.TopN",
+    "migration": "OSS.Migration",
+}
+SETTINGS_DEFAULTS: dict[str, Any] = {
+    "mode": "middle",
+    "strength": 3,
+    "top_n": 10,
+    "migration": True,
+}
+
 
 # ---------------------------------------------------------------------------
 # errors
@@ -285,6 +303,7 @@ def _group_view(group: Any, parent_id: int | None = None, tab: str = "results") 
         "name": _as_str(_get(group, *_GROUP_NAME_FIELDS, default="")),
         "parent_id": resolved_parent,
         "count": _as_int(_get(group, *_GROUP_COUNT_FIELDS, default=0)),
+        "sort_order": _as_int(_get(group, "sort_order", "SortOrder", "order", default=0)),
         "tab": _as_str(_get(group, *_GROUP_TAB_FIELDS, default=tab), tab),
         "language": _as_str(_get(group, "language", "lang", default="")),
         "children": [],
@@ -353,6 +372,48 @@ def _tree(project: KapProject, tab: str) -> list[dict[str, Any]]:
         with contextlib.suppress(Exception):
             items = project.groups(None, tab)
     return _assemble(_flatten_tree(items, tab))
+
+
+def _check_sort(sort: str) -> str:
+    """Validate a SET-18 sort scope; an empty value keeps the stored order."""
+    value = (sort or "").strip()
+    if value and value not in SORT_KEYS:
+        raise WebError(f"Неизвестная сортировка: {value}", 400)
+    return value
+
+
+def _node_order(node: Mapping[str, Any], sort: str) -> tuple[Any, ...]:
+    name = _as_str(node.get("name")).casefold()
+    if sort == "count":
+        return (-_as_int(node.get("count")), name, _as_int(node.get("id")))
+    if sort == "sort_order":
+        return (_as_int(node.get("sort_order")), _as_int(node.get("id")))
+    return (name, _as_int(node.get("id")))
+
+
+def _sort_nodes(nodes: list[dict[str, Any]], sort: str) -> list[dict[str, Any]]:
+    """Sort group lists at every level (web-layer only, SET-18)."""
+    for node in nodes:
+        node["children"] = _sort_nodes(node.get("children") or [], sort)
+    return sorted(nodes, key=lambda node: _node_order(node, sort))
+
+
+def _sort_phrases(phrases: list[dict[str, Any]], sort: str) -> list[dict[str, Any]]:
+    """Sort the phrases of one page; ``sort_order`` is the stored default."""
+    # ponytail: sorting is page-local because KapProject.phrases() only takes
+    # limit/offset. Ceiling: a globally sorted page needs an order_by argument.
+    if sort == "name":
+        return sorted(phrases, key=lambda item: (item["text"].casefold(), item["id"]))
+    if sort == "count":
+        return sorted(
+            phrases,
+            key=lambda item: (
+                -_as_int(item.get("frequency"), 0),
+                item["text"].casefold(),
+                item["id"],
+            ),
+        )
+    return phrases
 
 
 def _walk(nodes: Iterable[dict[str, Any]], depth: int = 0) -> Iterator[tuple[dict[str, Any], int]]:
@@ -484,6 +545,51 @@ def _require_writable(request: Request) -> None:
 
 
 # ---------------------------------------------------------------------------
+# settings (SET-05..SET-07)
+#
+# The clustering defaults are stored in the project's own ``Properties`` table
+# so KeyAssort and the CLI see the same values.  ``KapProject`` exposes no
+# property accessor, but it does document ``connection`` as public; the two
+# helpers below are the only code that touches that table.
+# ---------------------------------------------------------------------------
+
+
+def _read_settings(project: KapProject) -> dict[str, Any]:
+    values = dict(SETTINGS_DEFAULTS)
+    try:
+        rows = project.connection.execute(
+            "SELECT PropertyName, PropertyValue FROM Properties WHERE PropertyName IN (?, ?, ?, ?)",
+            tuple(SETTINGS_KEYS.values()),
+        ).fetchall()
+    except sqlite3.Error:
+        return values
+    stored = {str(row[0]): str(row[1]) for row in rows}
+    mode = stored.get(SETTINGS_KEYS["mode"], "")
+    if mode in CLUSTER_MODES:
+        values["mode"] = mode
+    for field in ("strength", "top_n"):
+        number = _as_int(stored.get(SETTINGS_KEYS[field]), 0)
+        if number >= 1:
+            values[field] = number
+    migration = stored.get(SETTINGS_KEYS["migration"], "").strip().lower()
+    if migration in ("0", "1", "true", "false", "yes", "no"):
+        values["migration"] = migration in ("1", "true", "yes")
+    return values
+
+
+def _write_settings(project: KapProject, values: Mapping[str, Any]) -> None:
+    conn = project.connection
+    for field, key in SETTINGS_KEYS.items():
+        value = values[field]
+        text = "1" if value is True else "0" if value is False else str(value)
+        conn.execute(
+            "INSERT OR REPLACE INTO Properties (PropertyName, PropertyValue) VALUES (?, ?)",
+            (key, text),
+        )
+    conn.commit()
+
+
+# ---------------------------------------------------------------------------
 # application factory
 # ---------------------------------------------------------------------------
 
@@ -526,6 +632,9 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
 
     def render(request: Request, name: str, context: dict[str, Any] | None, status: int = 200):
         flash = _decode_flash(request.cookies.get(FLASH_COOKIE))
+        current_url = request.url.path
+        if request.url.query:
+            current_url = f"{current_url}?{request.url.query}"
         ctx: dict[str, Any] = {
             "request": request,
             "readonly": request.app.state.readonly,
@@ -536,6 +645,7 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             "tab_labels": TAB_LABELS,
             "flash": flash,
             "current_path": request.url.path,
+            "current_url": current_url,
         }
         if context:
             ctx.update(context)
@@ -590,13 +700,14 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         page: int,
         limit: int,
         search: str,
+        sort: str = "",
     ) -> dict[str, Any]:
         page = max(1, page)
         limit = min(max(1, limit), MAX_PAGE_SIZE)
         offset = (page - 1) * limit
         tab = group.get("tab") if group.get("tab") in TABS else "results"
         items = _call(project.phrases, group["id"], search or None, limit, offset, tab=tab)
-        phrases = [_phrase_view(item) for item in items or []]
+        phrases = _sort_phrases([_phrase_view(item) for item in items or []], sort)
         total = group.get("count") or 0
         if search:
             total = 0
@@ -607,11 +718,13 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             "limit": limit,
             "offset": offset,
             "search": search,
+            "sort": sort,
             "total": total,
             "has_prev": page > 1,
             "has_next": len(phrases) >= limit,
             "base_url": f"/groups/{group['id']}/phrases",
             "tab_query": f"&tab={tab}" if tab != "results" else "",
+            "sort_query": f"&sort={sort}" if sort else "",
             "editable": tab == "results",
         }
 
@@ -709,11 +822,14 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
 
     # -- tree ----------------------------------------------------------------
 
-    def tree_page(request: Request, tab: str):
+    def tree_page(request: Request, tab: str, sort: str = ""):
         if tab not in TABS:
             raise WebError(f"Неизвестная вкладка: {tab}", 400)
+        sort = _check_sort(sort)
         with _open(request.app.state.kap_path, readonly=True) as project:
             nodes = _tree(project, tab)
+            if sort:
+                nodes = _sort_nodes(nodes, sort)
             options = _group_options(nodes)
         flat = list(_walk(nodes))
         return render(
@@ -725,14 +841,15 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 "tab_label": TAB_LABELS[tab],
                 "nodes": nodes,
                 "group_options": options,
+                "sort": sort,
                 "total_groups": len(flat),
                 "max_depth": max((depth for _node, depth in flat), default=0),
             },
         )
 
     @app.get("/tree", response_class=HTMLResponse)
-    def tree_view(request: Request, tab: str = "results"):
-        return tree_page(request, tab)
+    def tree_view(request: Request, tab: str = "results", sort: str = ""):
+        return tree_page(request, tab, sort)
 
     # -- group detail --------------------------------------------------------
 
@@ -743,7 +860,9 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         limit: int,
         search: str,
         tab_hint: str | None = None,
+        sort: str = "",
     ):
+        sort = _check_sort(sort)
         with _open(request.app.state.kap_path, readonly=True) as project:
             view, nodes = load_group(project, group_id, tab_hint)
             tab = view["tab"] if view["tab"] in TABS else "results"
@@ -752,7 +871,7 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             excluded = _descendants(node) | {group_id} if node else {group_id}
             options = _group_options(nodes, excluded)
             crumbs = breadcrumbs(project, view)
-            phrases_ctx = phrase_context(project, view, page, limit, search)
+            phrases_ctx = phrase_context(project, view, page, limit, search, sort)
         return render(
             request,
             "group.html",
@@ -766,6 +885,7 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 "group_options": options,
                 "parent": crumbs[-1] if crumbs else None,
                 "phrases_ctx": phrases_ctx,
+                "sort": sort,
                 "export_group_id": group_id if tab == "results" else None,
                 "back_url": (
                     f"/groups/{group_id}?tab={tab}" if tab != "results" else f"/groups/{group_id}"
@@ -781,8 +901,9 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         limit: int = DEFAULT_PAGE_SIZE,
         search: str = "",
         tab: str = "",
+        sort: str = "",
     ):
-        return group_page(request, group_id, page, limit, search.strip(), tab or None)
+        return group_page(request, group_id, page, limit, search.strip(), tab or None, sort)
 
     @app.get("/groups/{group_id}/phrases", response_class=HTMLResponse)
     def group_phrases(
@@ -792,18 +913,20 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         limit: int = DEFAULT_PAGE_SIZE,
         search: str = "",
         tab: str = "",
+        sort: str = "",
     ):
         search = search.strip()
+        sort = _check_sort(sort)
         wants_fragment = (
             request.headers.get("HX-Request") == "true"
             or request.headers.get("X-Requested-With") == "fetch"
             or request.query_params.get("fragment") == "1"
         )
         if not wants_fragment:
-            return group_page(request, group_id, page, limit, search, tab or None)
+            return group_page(request, group_id, page, limit, search, tab or None, sort)
         with _open(request.app.state.kap_path, readonly=True) as project:
             view, _nodes = load_group(project, group_id, tab or None)
-            phrases_ctx = phrase_context(project, view, page, limit, search)
+            phrases_ctx = phrase_context(project, view, page, limit, search, sort)
         flash = _decode_flash(request.cookies.get(FLASH_COOKIE))
         response = templates.TemplateResponse(
             request=request,
@@ -1025,6 +1148,67 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 "rows": rows,
             },
         )
+
+    # -- settings ------------------------------------------------------------
+
+    @app.get("/settings", response_class=HTMLResponse)
+    def settings_page(request: Request):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            info = _as_mapping(_call(project.info))
+            settings = _read_settings(project)
+        info["readonly"] = request.app.state.readonly
+        keys = ("name", "path", "version", "readonly", "counts")
+        return render(
+            request,
+            "settings.html",
+            {
+                "active": "settings",
+                "info_rows": _rows({key: info.get(key) for key in keys if key in info}),
+                "settings": settings,
+                "modes": CLUSTER_MODES,
+                "setting_keys": SETTINGS_KEYS,
+            },
+        )
+
+    @app.post("/settings", dependencies=writable)
+    def settings_save(
+        request: Request,
+        mode: str = Form("middle"),
+        strength: str = Form("3"),
+        top_n: str = Form("10"),
+        migration: str = Form(""),
+    ):
+        mode = mode.strip()
+        if mode not in CLUSTER_MODES:
+            return _redirect("/settings", "error", "Неизвестный тип кластеризации")
+        strength_value = _as_int(strength.strip(), 0)
+        top_value = _as_int(top_n.strip(), 0)
+        if strength_value < 1 or top_value < 1:
+            return _redirect(
+                "/settings",
+                "error",
+                "Сила кластеризации и TOP N должны быть целыми числами не меньше 1",
+            )
+        values = {
+            "mode": mode,
+            "strength": strength_value,
+            "top_n": top_value,
+            "migration": migration.strip().lower() in ("1", "on", "true", "yes"),
+        }
+        try:
+            with _open(request.app.state.kap_path, readonly=False) as project:
+                _call(_write_settings, project, values)
+        except WebError as exc:
+            return _redirect("/settings", "error", exc.message)
+        return _redirect("/settings", "success", "Настройки сохранены")
+
+    # -- notifications (SET-19) ----------------------------------------------
+
+    @app.get("/flash/clear")
+    def flash_clear(request: Request, next: str = ""):
+        response = RedirectResponse(_safe_next(next, "/"), status_code=303)
+        response.delete_cookie(FLASH_COOKIE, path="/")
+        return response
 
     # -- export --------------------------------------------------------------
 

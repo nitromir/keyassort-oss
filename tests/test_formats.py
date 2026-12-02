@@ -28,6 +28,7 @@ from keyassort.formats import (
     FormatError,
     export_serp_csv,
     export_three_sheet,
+    export_top_urls,
     import_kc4,
     import_positions,
     import_structure_txt,
@@ -151,6 +152,57 @@ def test_three_sheet_group_urls_and_top_thematic_threshold(project, tmp_path):
         if sheet2.cell(row, 1).value == "agency" and sheet2.cell(row, 2).value == "12"
     )
     assert sheet2.cell(agency_row, 6).value == shared
+
+
+def test_three_sheet_marked_only(project, tmp_path):
+    marked = project.phrases(limit=0)[:2]
+    with transaction(project.connection):
+        for phrase in marked:
+            project.connection.execute(
+                "UPDATE Phrases SET Marker = 1 WHERE Id = ?", (phrase.phrase_id,)
+            )
+
+    target = tmp_path / "marked.xlsx"
+    assert export_three_sheet(project, target, marked_only=True) == 2
+    sheet1 = _workbook(target)["Ключевые фразы"]
+    assert sheet1.max_row == 3
+    assert {sheet1.cell(row, 2).value for row in (2, 3)} == {
+        phrase.text for phrase in marked
+    }
+
+    # Default export still writes every phrase.
+    assert export_three_sheet(project, tmp_path / "all.xlsx") == 17
+
+
+def test_export_top_urls_writes_phrase_positions(project, tmp_path):
+    agency = _group_id(project, "agency")
+    phrases = project.phrases(group_id=agency, limit=0)
+    first, second = phrases[0], phrases[1]
+    _add_serp(project, [first.phrase_id], ["https://top.example/a", "https://top.example/b"])
+    _add_serp(project, [second.phrase_id], ["https://top.example/a"])
+
+    target = tmp_path / "top.xlsx"
+    assert export_top_urls(project, target, group_id=agency) == 3
+    worksheet = _workbook(target)["ТОП по группе"]
+    assert [cell.value for cell in worksheet[1]] == [
+        "URL",
+        "Кол-во фраз",
+        "Фраза",
+        "Позиция",
+    ]
+    data = {
+        (worksheet.cell(row, 1).value, worksheet.cell(row, 3).value): (
+            worksheet.cell(row, 2).value,
+            worksheet.cell(row, 4).value,
+        )
+        for row in range(2, worksheet.max_row + 1)
+    }
+    assert data[("https://top.example/a", first.text)] == (2, 1)
+    assert data[("https://top.example/a", second.text)] == (2, 1)
+    assert data[("https://top.example/b", first.text)] == (1, 2)
+
+    # top_n is the SERP depth, not the number of URLs.
+    assert export_top_urls(project, tmp_path / "top1.xlsx", group_id=agency, top_n=1) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -297,6 +349,18 @@ def test_write_kc_xml_group_filter(project, tmp_path):
     imported = read_kc4(target)
     assert len(imported.phrases) == 14
     assert {group.name for group in imported.groups} == {"agency", "crm"}
+
+
+def test_write_kc_xml_marked_only(project, tmp_path):
+    phrase = project.phrases(limit=0)[0]
+    with transaction(project.connection):
+        project.connection.execute(
+            "UPDATE Phrases SET Marker = 1 WHERE Id = ?", (phrase.phrase_id,)
+        )
+    target = tmp_path / "marked.xml"
+    assert write_kc_xml(project, target, marked_only=True) == 1
+    imported = read_kc4(target)
+    assert [item.text for item in imported.phrases] == [phrase.text]
 
 
 # ---------------------------------------------------------------------------
@@ -574,6 +638,35 @@ def test_export_serp_csv_delegates_or_falls_back(project, tmp_path, monkeypatch)
     assert data[1][1] == "https://serp.example/one"
     assert data[2][0] == ""
     assert data[2][1] == "https://serp.example/two"
+
+
+def test_export_serp_csv_top_n_limits_positions(project, tmp_path, monkeypatch):
+    phrases = project.phrases(limit=0)[:2]
+    _add_serp(
+        project,
+        [phrase.phrase_id for phrase in phrases],
+        [
+            "https://serp.example/one",
+            "https://serp.example/two",
+            "https://serp.example/three",
+        ],
+    )
+
+    delegated = tmp_path / "serp_delegated_top2.csv"
+    assert export_serp_csv(project, delegated, top_n=2) == 4
+
+    monkeypatch.setitem(sys.modules, "keyassort.serp", None)
+    local = tmp_path / "serp_local_top2.csv"
+    assert export_serp_csv(project, local, top_n=2) == 4
+    with local.open(encoding="utf-8-sig", newline="") as handle:
+        data = list(csv.reader(handle, delimiter=";"))
+    assert [row[1] for row in data[1:]] == [
+        "https://serp.example/one",
+        "https://serp.example/two",
+    ] * 2
+
+    with pytest.raises(FormatError, match="top_n"):
+        export_serp_csv(project, tmp_path / "bad.csv", top_n=0)
 
 
 # ---------------------------------------------------------------------------

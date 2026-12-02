@@ -439,6 +439,73 @@ def test_filter_errors(project: KapProject) -> None:
         tools.filter_phrases("crm", tab="middle")
 
 
+def test_filter_by_parameters(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    agency = _phrase_id(project, "crm for agency")
+    pricing = _phrase_id(project, "crm pricing")
+    _raw(project, "UPDATE ParValueImp SET P_S3 = 'xx'")
+    _raw(
+        project,
+        "UPDATE ParValueImp SET P_N1 = 1000, P_S3 = 'en' WHERE ID = ?",
+        (agency,),
+    )
+    _raw(
+        project,
+        "UPDATE ParValueImp SET P_N1 = 10, P_S3 = 'ru' WHERE ID = ?",
+        (pricing,),
+    )
+    assert tools.filter_by_parameters("P_N1 >= 1000") == [agency]
+    assert tools.filter_by_parameters("phrase LIKE '%agency%' AND P_N1 >= 1000") == [
+        agency
+    ]
+    assert tools.filter_by_parameters("P_S3 = 'ru' AND phrase LIKE '%pricing%'") == [
+        pricing
+    ]
+    assert tools.filter_by_parameters("P_N1 > 1000 OR P_S3 = 'ru'") == [pricing]
+    with pytest.raises(KapError):
+        tools.filter_by_parameters("NoSuchColumn = 1")
+    with pytest.raises(KapError):
+        tools.filter_by_parameters("P_N1 >")
+
+
+def test_phrases_without_serp(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    agency = _phrase_id(project, "crm for agency")
+    other = _phrase_id(project, "crm pricing")
+    cursor = project.connection.execute(
+        "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) "
+        "VALUES ('https://example.test/', 'example.test', '/', 'https')"
+    )
+    url_id = int(cursor.lastrowid or 0)
+    project.connection.execute(
+        "INSERT INTO SprUrls (id_phrase, npp, id_url, SearchSystem) VALUES (?, 1, ?, 2)",
+        (agency, url_id),
+    )
+    without = tools.phrases_without_serp("results")
+    assert agency not in without
+    assert other in without
+    assert set(tools.phrases_without_serp("clusters")) == {
+        _phrase_id(project, "cluster phrase one"),
+        _phrase_id(project, "cluster phrase two"),
+    }
+
+
+def test_find_groups_and_markers(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    groups = tools.find_groups("agency")
+    assert groups
+    assert set(tools.find_groups("")) == set(tools.find_groups("", tab="results"))
+    agency = _phrase_id(project, "crm for agency")
+    assert tools.set_marker([agency], True) == 1
+    assert _raw(project, "SELECT Marker FROM Phrases WHERE Id = ?", (agency,))[0][0] == 1
+    assert tools.set_marker([agency], False) == 1
+    assert _raw(project, "SELECT Marker FROM Phrases WHERE Id = ?", (agency,))[0][0] == 0
+
+    with KapProject(project.path, readonly=True) as readonly:
+        with pytest.raises(KapError):
+            CleaningTools(readonly).set_marker([agency], True)
+
+
 # ----------------------------------------------------------------------
 # colours and trash
 # ----------------------------------------------------------------------

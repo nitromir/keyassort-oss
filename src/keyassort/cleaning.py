@@ -108,7 +108,7 @@ import re
 import threading
 from collections import defaultdict, namedtuple
 from functools import lru_cache
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from . import crypto, db
 from .db import KapError, transaction
@@ -157,6 +157,9 @@ _COLOR_PALETTE: dict[str, int] = {
 _HEX_COLOR_RE = re.compile(r"^#?(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _CYRILLIC_RE = re.compile(r"[а-я]")
+_PARAM_TOKEN_RE = re.compile(
+    r"""\s*(>=|<=|!=|<>|=|>|<|\(|\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s()<>=!]+)"""
+)
 
 _SCOPES = {
     "all": "all",
@@ -491,6 +494,155 @@ def _compile_filter(expression: str) -> Any:
     if not tokens:
         raise KapError("filter expression is empty")
     return _compile_node(_FilterParser(tokens).parse())
+
+
+def _param_tokens(expression: str) -> list[str]:
+    if not isinstance(expression, str):
+        raise KapError("parameter filter expression must be a string")
+    tokens: list[str] = []
+    position = 0
+    while position < len(expression):
+        match = _PARAM_TOKEN_RE.match(expression, position)
+        if match is None:
+            if expression[position:].strip():
+                raise KapError(f"unexpected character {expression[position]!r} in filter")
+            break
+        tokens.append(match.group(1))
+        position = match.end()
+    if not tokens:
+        raise KapError("parameter filter expression is empty")
+    return tokens
+
+
+class _ParamParser:
+    """Recursive-descent parser for ``field OP value`` filters."""
+
+    def __init__(self, tokens: list[str]) -> None:
+        self._tokens = tokens
+        self._pos = 0
+
+    def _peek(self) -> str | None:
+        return self._tokens[self._pos] if self._pos < len(self._tokens) else None
+
+    def _take(self) -> str | None:
+        token = self._peek()
+        if token is not None:
+            self._pos += 1
+        return token
+
+    def parse(self) -> tuple:
+        node = self._parse_or()
+        if self._peek() is not None:
+            raise KapError(f"unexpected token {self._peek()!r} in filter")
+        return node
+
+    def _parse_or(self) -> tuple:
+        node = self._parse_and()
+        while (self._peek() or "").casefold() in ("or", "или", "||"):
+            self._take()
+            node = ("or", node, self._parse_and())
+        return node
+
+    def _parse_and(self) -> tuple:
+        node = self._parse_unary()
+        while True:
+            token = self._peek()
+            if token is None or token == ")" or token.casefold() in ("or", "или", "||"):
+                break
+            if token.casefold() in ("and", "и", "&&"):
+                self._take()
+            node = ("and", node, self._parse_unary())
+        return node
+
+    def _parse_unary(self) -> tuple:
+        token = self._peek()
+        if token is None:
+            raise KapError("unexpected end of filter")
+        if token.casefold() in ("not", "не", "-"):
+            self._take()
+            return ("not", self._parse_unary())
+        if token == "+":
+            self._take()
+            return self._parse_unary()
+        return self._parse_primary()
+
+    def _parse_primary(self) -> tuple:
+        token = self._take()
+        if token is None:
+            raise KapError("unexpected end of filter")
+        if token == "(":
+            node = self._parse_or()
+            if self._take() != ")":
+                raise KapError("missing ')' in filter")
+            return node
+        field = token
+        operator = self._take()
+        value = self._take()
+        if operator is None or value is None:
+            raise KapError(f"expected 'field OP value' near {field!r}")
+        operator = operator.upper()
+        if operator == "<>":
+            operator = "!="
+        if operator not in ("=", "!=", ">", ">=", "<", "<=", "LIKE"):
+            raise KapError(f"unsupported operator {operator!r}")
+        return ("cmp", field, operator, value)
+
+
+def _param_fields(node: tuple) -> Iterator[str]:
+    kind = node[0]
+    if kind == "cmp":
+        yield node[1]
+    elif kind == "not":
+        yield from _param_fields(node[1])
+    else:
+        yield from _param_fields(node[1])
+        yield from _param_fields(node[2])
+
+
+def _unquote(value: str) -> str:
+    if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+        return re.sub(r"\\(.)", r"\1", value[1:-1])
+    return value
+
+
+def _param_compare(value: Any, operator: str, expected: str) -> bool:
+    right = _unquote(expected)
+    if operator == "LIKE":
+        pattern = re.escape(right).replace("%", ".*").replace("_", ".")
+        return re.fullmatch(pattern, str(value or ""), flags=re.IGNORECASE | re.DOTALL) is not None
+    if operator in (">", ">=", "<", "<="):
+        try:
+            left_number = float(str(value).replace(",", "."))
+            right_number = float(right.replace(",", "."))
+        except (TypeError, ValueError) as exc:
+            raise KapError(f"cannot compare {value!r} {operator} {right!r} numerically") from exc
+        return {
+            ">": left_number > right_number,
+            ">=": left_number >= right_number,
+            "<": left_number < right_number,
+            "<=": left_number <= right_number,
+        }[operator]
+    try:
+        left_number = float(str(value).replace(",", "."))
+        right_number = float(right.replace(",", "."))
+        equal = left_number == right_number
+    except (TypeError, ValueError):
+        equal = str(value or "").casefold() == right.casefold()
+    return equal if operator == "=" else not equal
+
+
+def _eval_param(node: tuple, row: Mapping[str, Any]) -> bool:
+    kind = node[0]
+    if kind == "cmp":
+        field = node[1].casefold()
+        if field not in row:
+            raise KapError(f"unknown filter field {node[1]!r}")
+        return _param_compare(row[field], node[2], node[3])
+    if kind == "not":
+        return not _eval_param(node[1], row)
+    if kind == "and":
+        return _eval_param(node[1], row) and _eval_param(node[2], row)
+    return _eval_param(node[1], row) or _eval_param(node[2], row)
 
 
 class CleaningTools:
@@ -1107,6 +1259,97 @@ class CleaningTools:
             if predicate(text):
                 result.append(record.pid)
         return result
+
+    def filter_by_parameters(
+        self, expression: str, tab: str = "results"
+    ) -> list[int]:
+        """Return phrase ids matching ``field OP value`` comparisons (CLN-06).
+
+        Fields are ``ParValueImp`` columns (``P_N1``, ``CPC``, ...) plus
+        ``phrase``/``text``, ``marker``, ``cluster`` and ``sort_order``.
+        Operators are ``= != > >= < <= LIKE``; combine with AND/OR/NOT and
+        parentheses.  Numeric operators require numeric values.
+        """
+        tab = db.normalize_tab(tab)
+        tree = _ParamParser(_param_tokens(expression)).parse()
+        conn = self._conn
+        allowed = {
+            str(row[1]).casefold()
+            for row in conn.execute("PRAGMA table_info(ParValueImp)")
+        }
+        allowed |= {"pid", "phrase", "text", "marker", "cluster", "sort_order"}
+        for field in _param_fields(tree):
+            if field.casefold() not in allowed:
+                raise KapError(f"unknown filter field {field!r}")
+        sql = (
+            "SELECT p.Id AS pid, p.Phrase AS p_phrase, p.Marker AS marker, "
+            "p.SortOrder AS sort_order, p.Cluster AS cluster, v.* "
+            "FROM Phrases p LEFT JOIN ParValueImp v ON v.ID = p.Id"
+        )
+        if tab == db.RESULT_TAB:
+            sql += (
+                " WHERE EXISTS (SELECT 1 FROM ResTable r WHERE r.isGroup = 0 "
+                "AND r.PhraseID = p.Id)"
+            )
+        else:
+            sql += " WHERE p.Cluster > 0"
+        result: list[int] = []
+        for row in conn.execute(sql):
+            values = {str(key).casefold(): row[key] for key in row.keys()}
+            text = crypto.decrypt_text(str(row["p_phrase"] or ""))
+            values["pid"] = int(row["pid"])
+            values["phrase"] = text
+            values["text"] = text
+            if _eval_param(tree, values):
+                result.append(int(row["pid"]))
+        return sorted(result)
+
+    def phrases_without_serp(self, tab: str = "results") -> list[int]:
+        """Return phrase ids with no ``SprUrls`` rows (CLN-07)."""
+        tab = db.normalize_tab(tab)
+        conn = self._conn
+        if not db.table_exists(conn, "SprUrls"):
+            return [record.pid for record in self._iter_phrases(tab)]
+        sql = (
+            "SELECT p.Id FROM Phrases p WHERE NOT EXISTS "
+            "(SELECT 1 FROM SprUrls s WHERE s.id_phrase = p.Id)"
+        )
+        if tab == db.RESULT_TAB:
+            sql += (
+                " AND EXISTS (SELECT 1 FROM ResTable r WHERE r.isGroup = 0 "
+                "AND r.PhraseID = p.Id)"
+            )
+        else:
+            sql += " AND p.Cluster > 0"
+        return sorted(int(row[0]) for row in conn.execute(sql + " ORDER BY p.Id"))
+
+    def find_groups(self, query: str, tab: str = "results") -> list[int]:
+        """Return group ids whose name or path contains ``query`` (CLN-10)."""
+        tab = db.normalize_tab(tab)
+        needle = (query or "").casefold()
+        paths = self._group_paths(tab)
+        return sorted(
+            group_id
+            for group_id, path in paths.items()
+            if not needle or needle in path.casefold()
+        )
+
+    def set_marker(self, phrase_ids: Iterable[int], marker: bool = True) -> int:
+        """Set or clear ``Phrases.Marker`` for ``phrase_ids`` (CLN-11)."""
+        ids = sorted({int(phrase_id) for phrase_id in phrase_ids})
+        if not ids:
+            return 0
+        conn = self._write_conn()
+        changed = 0
+        with self._lock, transaction(conn):
+            for chunk in _chunks(ids):
+                marks = ",".join("?" * len(chunk))
+                cursor = conn.execute(
+                    f"UPDATE Phrases SET Marker = ? WHERE Id IN ({marks})",
+                    (1 if marker else 0, *chunk),
+                )
+                changed += int(cursor.rowcount or 0)
+        return changed
 
     # ------------------------------------------------------------------
     # colours

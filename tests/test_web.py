@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import html
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Iterator
@@ -21,7 +22,7 @@ pytest.importorskip("fastapi.testclient", reason="fastapi test client is require
 from fastapi.testclient import TestClient  # noqa: E402
 
 from keyassort.kap import KapProject  # noqa: E402
-from keyassort.web.app import create_app  # noqa: E402
+from keyassort.web.app import _sort_nodes, create_app  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -128,6 +129,26 @@ def _create_group(client: TestClient, name: str, parent_id: int = 0, tab: str = 
     location = response.headers["location"]
     assert location.startswith("/groups/"), location
     return int(location.rsplit("/", 1)[-1])
+
+
+def _drain_flash(client: TestClient) -> None:
+    """Render any pending flash so later pages contain only page content."""
+    client.get("/")
+
+
+def _properties(project_path: Path) -> dict[str, str]:
+    with KapProject(str(project_path), readonly=True) as project:
+        rows = project.connection.execute(
+            "SELECT PropertyName, PropertyValue FROM Properties WHERE PropertyName LIKE 'OSS.%'"
+        ).fetchall()
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
+def _phrase_rows(body: str) -> list[tuple[int, str]]:
+    matches = re.findall(
+        r'<td class="mono muted">(\d+)</td>\s*<td class="phrase">(.*?)</td>', body, re.S
+    )
+    return [(int(row_id), html.unescape(text)) for row_id, text in matches]
 
 
 # ---------------------------------------------------------------------------
@@ -457,6 +478,150 @@ def test_export_xlsx(client: TestClient, project_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# settings (SET-05..SET-07)
+# ---------------------------------------------------------------------------
+
+
+def test_settings_page(client: TestClient) -> None:
+    response = client.get("/settings")
+    assert response.status_code == 200
+    body = response.text
+    assert "Настройки" in body
+    assert "OSS.ClusteringMode" in body
+    assert 'name="mode"' in body and 'name="mode" disabled' not in body
+    assert 'name="strength"' in body
+    assert 'name="top_n"' in body
+    assert 'name="migration"' in body
+
+
+def test_settings_save(client: TestClient, project_path: Path) -> None:
+    response = client.post(
+        "/settings",
+        data={"mode": "hard", "strength": "5", "top_n": "25", "migration": "1"},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "Настройки сохранены" in response.text
+    assert _properties(project_path) == {
+        "OSS.ClusteringMode": "hard",
+        "OSS.ClusteringStrength": "5",
+        "OSS.TopN": "25",
+        "OSS.Migration": "1",
+    }
+    page = client.get("/settings").text
+    assert 'value="5"' in page
+    assert 'value="25"' in page
+    assert "checked" in page
+
+
+def test_settings_rejects_invalid(client: TestClient, project_path: Path) -> None:
+    response = client.post(
+        "/settings",
+        data={"mode": "nope", "strength": "0", "top_n": "0"},
+        follow_redirects=True,
+    )
+    assert response.status_code == 200
+    assert "Неизвестный тип кластеризации" in response.text
+    assert _properties(project_path) == {}
+
+
+# ---------------------------------------------------------------------------
+# sorting scopes (SET-18)
+# ---------------------------------------------------------------------------
+
+
+def test_tree_sort_by_name(client: TestClient, project_path: Path) -> None:
+    _create_group(client, "Яяя сортировка QA")
+    _create_group(client, "Ааа сортировка QA")
+    _drain_flash(client)
+    default = client.get("/tree?tab=results").text
+    ordered = client.get("/tree?tab=results&sort=name").text
+    assert "Яяя сортировка QA" in default and "Ааа сортировка QA" in default
+    assert default.index("Яяя сортировка QA") < default.index("Ааа сортировка QA")
+    assert ordered.index("Ааа сортировка QA") < ordered.index("Яяя сортировка QA")
+
+
+def test_tree_sort_count_and_order(client: TestClient) -> None:
+    for sort in ("count", "sort_order"):
+        response = client.get(f"/tree?tab=results&sort={sort}")
+        assert response.status_code == 200, sort
+        assert "Дерево групп" in response.text
+
+
+def test_tree_unknown_sort(client: TestClient) -> None:
+    response = client.get("/tree?tab=results&sort=bogus")
+    assert response.status_code == 400
+    assert "Неизвестная сортировка" in response.text
+
+
+def test_sort_nodes_scopes() -> None:
+    def nodes() -> list[dict]:
+        return [
+            {"id": 1, "name": "b", "count": 5, "sort_order": 2, "children": []},
+            {
+                "id": 2,
+                "name": "a",
+                "count": 1,
+                "sort_order": 1,
+                "children": [
+                    {"id": 3, "name": "z", "count": 9, "sort_order": 1, "children": []},
+                    {"id": 4, "name": "y", "count": 2, "sort_order": 2, "children": []},
+                ],
+            },
+        ]
+
+    assert [node["id"] for node in _sort_nodes(nodes(), "name")] == [2, 1]
+    assert [node["id"] for node in _sort_nodes(nodes(), "count")] == [1, 2]
+    by_order = _sort_nodes(nodes(), "sort_order")
+    assert [node["id"] for node in by_order] == [2, 1]
+    assert [child["id"] for child in by_order[0]["children"]] == [3, 4]
+
+
+def test_group_phrases_sort(client: TestClient, project_path: Path) -> None:
+    group_id, _name = _group_with_phrases(project_path)
+    headers = {"X-Requested-With": "fetch"}
+    default = client.get(f"/groups/{group_id}/phrases?limit=20", headers=headers)
+    ordered = client.get(f"/groups/{group_id}/phrases?limit=20&sort=name", headers=headers)
+    assert default.status_code == 200 and ordered.status_code == 200
+    rows = _phrase_rows(default.text)
+    assert rows, "expected phrases in the sample group"
+    assert _phrase_rows(ordered.text) == sorted(rows, key=lambda row: (row[1].casefold(), row[0]))
+
+
+# ---------------------------------------------------------------------------
+# notifications (SET-19)
+# ---------------------------------------------------------------------------
+
+
+def test_flash_panel_visible(client: TestClient) -> None:
+    response = client.post(
+        "/groups",
+        data={"name": "Флеш QA", "parent_id": "0", "tab": "results", "next": "/tree?tab=results"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    page = client.get("/tree?tab=results")
+    assert page.status_code == 200
+    assert "data-flash" in page.text
+    assert "создана" in page.text
+    assert 'href="/flash/clear?next=' in page.text
+
+
+def test_flash_dismiss_clears_cookie(client: TestClient) -> None:
+    client.post(
+        "/groups",
+        data={"name": "Флеш закрытие QA", "parent_id": "0", "tab": "results", "next": "/tree?tab=results"},
+        follow_redirects=False,
+    )
+    assert client.cookies.get("ka_flash")
+    cleared = client.get("/flash/clear?next=/tree?tab=results", follow_redirects=False)
+    assert cleared.status_code == 303
+    assert cleared.headers["location"] == "/tree?tab=results"
+    assert client.cookies.get("ka_flash") is None
+    assert "data-flash" not in client.get("/tree?tab=results").text
+
+
+# ---------------------------------------------------------------------------
 # read-only mode and safety
 # ---------------------------------------------------------------------------
 
@@ -480,6 +645,20 @@ def test_readonly_blocks_writes(readonly_client: TestClient, project_path: Path)
     assert response.status_code == 403
     assert "только для чтения" in response.text
     assert _group_ids(project_path) == before
+
+
+def test_readonly_settings(readonly_client: TestClient, project_path: Path) -> None:
+    page = readonly_client.get("/settings")
+    assert page.status_code == 200
+    assert 'name="mode" disabled' in page.text
+    assert "только для чтения" in page.text
+
+    response = readonly_client.post(
+        "/settings",
+        data={"mode": "soft", "strength": "9", "top_n": "99", "migration": "1"},
+    )
+    assert response.status_code == 403
+    assert _properties(project_path) == {}
 
 
 def test_source_project_is_not_modified(client: TestClient, kap_source: Path) -> None:

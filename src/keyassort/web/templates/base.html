@@ -14,6 +14,7 @@
     <a href="/tree?tab=results" class="{% if active == 'tree' %}active{% endif %}">Дерево</a>
     <a href="/search" class="{% if active == 'search' %}active{% endif %}">Поиск</a>
     <a href="/niche" class="{% if active == 'niche' %}active{% endif %}">Топ тематики</a>
+    <a href="/settings" class="{% if active == 'settings' %}active{% endif %}">Настройки</a>
   </nav>
   <form class="nav-search" action="/search" method="get" role="search">
     <input type="search" name="q" placeholder="Фраза, группа…" aria-label="Глобальный поиск"
@@ -24,7 +25,11 @@
 </header>
 
 {% if flash %}
-<div class="flash flash-{{ flash.kind }}" role="status" data-flash>{{ flash.message }}</div>
+<div class="flash flash-{{ flash.kind }}" role="status" data-flash>
+  <span>{{ flash.message }}</span>
+  <a class="flash-close" href="/flash/clear?next={{ current_url|urlencode }}"
+     aria-label="Закрыть уведомление" title="Закрыть">×</a>
+</div>
 {% endif %}
 
 <main class="page">

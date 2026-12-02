@@ -31,7 +31,7 @@
 - [x] Position history import/report
 - [x] Top thematic and top URLs per group/cluster
 - [x] XMLRiver SERP/Wordstat/suggestion collection
-- [ ] Settings page and notifications
+- [x] Settings page and notifications
 - [ ] Remaining gaps in `docs/audit/WAVE1-STATUS.md`
 
 ## Later

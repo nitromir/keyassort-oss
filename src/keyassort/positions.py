@@ -39,11 +39,12 @@ from __future__ import annotations
 
 import csv
 import io
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from . import crypto, db, exporter
 from .db import KapError
@@ -113,6 +114,14 @@ _PHRASE_HEADERS = {"ключевое слово", "phrase", "keyword"}
 _TARGET_HEADERS = {"целевой url", "target url"}
 _RELEVANT_HEADERS = {"релевантный url", "relevant url"}
 
+#: ``history_matrix()`` never returns more phrases than this.  The view is a
+#: UI/export convenience, so it is cut instead of loading a 500k-phrase
+#: project; pass ``phrase_ids`` to read a specific slice.
+_HISTORY_MATRIX_LIMIT = 5000
+
+#: ``url_part_analysis()`` parts.
+_URL_PARTS = ("host", "path", "query")
+
 
 @dataclass(slots=True)
 class PositionColumn:
@@ -164,13 +173,17 @@ def _column_from_row(row: Any) -> PositionColumn:
     )
 
 
-def _host(url: str) -> str:
+def _split_url(url: str) -> SplitResult:
     text = (url or "").strip()
     if not text:
-        return ""
+        return urlsplit("")
     if "//" not in text:
         text = "//" + text
-    return (urlsplit(text).hostname or "").lower()
+    return urlsplit(text)
+
+
+def _host(url: str) -> str:
+    return (_split_url(url).hostname or "").lower()
 
 
 def _parse_header_date(value: Any) -> str | None:
@@ -351,6 +364,57 @@ class PositionStore:
             )
             return int(cursor.lastrowid or 0)
 
+    def duplicate_column(
+        self, name: str, new_name: str, *, copy_history: bool = False
+    ) -> int:
+        """Duplicate the settings of ``name`` under ``new_name`` (POS-03).
+
+        The new column is an independent copy that can be edited with
+        :meth:`update_column`.  With ``copy_history=True`` the existing
+        ``Positions`` and ``RelevantURL`` rows are copied as well; otherwise
+        the copy starts empty.
+
+        Returns:
+            The SQLite rowid of the new ``PositionColumnsSettings`` row.
+
+        Raises:
+            KapError: If the source is missing, the target name is empty or
+                already configured, or the project is read-only.
+        """
+        target = (new_name or "").strip()
+        if not target:
+            raise KapError("position column name must not be empty")
+        conn = self._require_write()
+        with db.transaction(conn):
+            self._ensure_schema(conn)
+            self._require_column(conn, name)
+            if conn.execute(
+                "SELECT 1 FROM PositionColumnsSettings WHERE NameIn = ? LIMIT 1", (target,)
+            ).fetchone():
+                raise KapError(f"position column {target!r} already exists")
+            cursor = conn.execute(
+                "INSERT INTO PositionColumnsSettings (NameIn, ParsingType, URL, Subdomain, TOP, "
+                "GoogleDomain, RegionId, Language, Device, AdvancedColumnMode, UrlMatchMode) "
+                "SELECT ?, ParsingType, URL, Subdomain, TOP, GoogleDomain, RegionId, Language, "
+                "Device, AdvancedColumnMode, UrlMatchMode FROM PositionColumnsSettings "
+                "WHERE NameIn = ?",
+                (target, name),
+            )
+            if copy_history:
+                conn.execute(
+                    "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+                    "SELECT PhraseId, ?, Date, Value, SearchSystems, URLID FROM Positions "
+                    "WHERE NameIn = ?",
+                    (target, name),
+                )
+                conn.execute(
+                    "INSERT INTO RelevantURL (PhraseId, NameIn, SearchSystems, URLID, Nps) "
+                    "SELECT PhraseId, ?, SearchSystems, URLID, Nps FROM RelevantURL "
+                    "WHERE NameIn = ?",
+                    (target, name),
+                )
+            return int(cursor.lastrowid or 0)
+
     def update_column(self, column_name: str, **fields: Any) -> None:
         """Update settings of ``column_name``; ``name=`` renames the column.
 
@@ -443,6 +507,81 @@ class PositionStore:
             )
             for row in rows
         ]
+
+    def history_matrix(
+        self,
+        column_names: Iterable[str] | None = None,
+        phrase_ids: Iterable[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return the extended history view as one row per phrase (POS-08).
+
+        Each row is ``{"phrase_id": int, "phrase": str, "target_url": str,
+        "values": {column_name: {iso_date: value}}}``.  ``column_names``
+        defaults to every configured column; ``phrase_ids`` narrows the rows.
+        The view is read-only, ordered by phrase id, and capped at
+        ``_HISTORY_MATRIX_LIMIT`` (5000) phrases so a large project cannot
+        load unbounded history; narrow ``phrase_ids`` to read the rest.  If a
+        phrase/column/date repeats, the last stored row wins.
+        """
+        conn = self._connection()
+        if not db.table_exists(conn, "Positions"):
+            return []
+        if column_names is None:
+            names = [column.name for column in self.columns()]
+        else:
+            names = list(dict.fromkeys(str(name) for name in column_names))
+        if not names:
+            return []
+        ids: list[int] | None = None
+        if phrase_ids is not None:
+            ids = [int(phrase_id) for phrase_id in phrase_ids]
+            if not ids:
+                return []
+        params: list[Any] = list(names)
+        sql = (
+            "SELECT PhraseId, NameIn, Date, Value FROM Positions "
+            f"WHERE NameIn IN ({','.join('?' * len(names))})"
+        )
+        if ids is not None:
+            sql += f" AND PhraseId IN ({','.join('?' * len(ids))})"
+            params.extend(ids)
+        sql += " ORDER BY PhraseId, Date, id"
+        points: dict[int, dict[str, dict[str, int]]] = {}
+        for row in conn.execute(sql, params):
+            phrase_id = int(row["PhraseId"])
+            column = str(row["NameIn"])
+            points.setdefault(phrase_id, {}).setdefault(column, {})[
+                str(row["Date"] or "")
+            ] = _int(row["Value"])
+        if not points:
+            return []
+        ordered = sorted(points)[:_HISTORY_MATRIX_LIMIT]
+        details: dict[int, tuple[str, str]] = {}
+        for row in conn.execute(
+            "SELECT p.Id AS phrase_id, p.Phrase AS cipher, u.url AS url FROM Phrases p "
+            f"LEFT JOIN UrlsAll u ON u.id = p.TargetURLId "
+            f"WHERE p.Id IN ({','.join('?' * len(ordered))})",
+            ordered,
+        ):
+            details[int(row["phrase_id"])] = (str(row["cipher"] or ""), str(row["url"] or ""))
+        fallback = ""
+        if db.table_exists(conn, "PositionColumnsSettings"):
+            row = conn.execute(
+                "SELECT URL FROM PositionColumnsSettings WHERE NameIn = ?", (names[0],)
+            ).fetchone()
+            fallback = str(row[0] or "") if row is not None else ""
+        result: list[dict[str, Any]] = []
+        for phrase_id in ordered:
+            cipher, target = details.get(phrase_id, ("", ""))
+            result.append(
+                {
+                    "phrase_id": phrase_id,
+                    "phrase": crypto.decrypt_cached(cipher),
+                    "target_url": target or fallback,
+                    "values": points[phrase_id],
+                }
+            )
+        return result
 
     def import_history(self, path: str | Path) -> int:
         """Import the vendor position-history file and return rows stored.
@@ -631,6 +770,47 @@ class PositionStore:
                 continue
             hosts.append(host)
         return hosts
+
+    # ------------------------------------------------------------------
+    # URL-part analysis
+    # ------------------------------------------------------------------
+    def url_part_analysis(
+        self, column_name: str, part: str = "host"
+    ) -> list[tuple[str, int]]:
+        """Count stored positions grouped by a part of the result URL (POS-10).
+
+        ``Positions.URLID`` is joined to ``UrlsAll``; ``part`` is ``host``,
+        ``path`` or ``query``.  Empty parts are skipped.  The result is
+        ordered by count descending, then by part, so the most frequent URL
+        parts (a domain, a page prefix or a query string) come first.
+
+        Raises:
+            KapError: If ``part`` is not one of ``host``, ``path``, ``query``.
+        """
+        key = (part or "").strip().lower()
+        if key not in _URL_PARTS:
+            raise KapError(
+                f"unknown URL part {part!r}; expected one of {', '.join(_URL_PARTS)}"
+            )
+        conn = self._connection()
+        if not db.table_exists(conn, "Positions") or not db.table_exists(conn, "UrlsAll"):
+            return []
+        counts: Counter[str] = Counter()
+        for row in conn.execute(
+            "SELECT u.url AS url, u.host AS host FROM Positions p "
+            "JOIN UrlsAll u ON u.id = p.URLID WHERE p.NameIn = ?",
+            (column_name,),
+        ):
+            parsed = _split_url(str(row["url"] or ""))
+            if key == "host":
+                value = (str(row["host"] or "") or (parsed.hostname or "")).lower()
+            elif key == "path":
+                value = parsed.path
+            else:
+                value = parsed.query
+            if value:
+                counts[value] += 1
+        return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
 
     # ------------------------------------------------------------------
     # report

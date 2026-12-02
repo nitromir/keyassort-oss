@@ -9,7 +9,7 @@
 
 <nav class="tabs">
   {% for tab in tabs %}
-  <a href="/tree?tab={{ tab }}" class="tab {% if tab == request.query_params.get('tab', 'results') %}active{% endif %}">{{ tab_labels[tab] }}</a>
+  <a href="/tree?tab={{ tab }}{% if sort %}&sort={{ sort }}{% endif %}" class="tab {% if tab == request.query_params.get('tab', 'results') %}active{% endif %}">{{ tab_labels[tab] }}</a>
   {% endfor %}
 </nav>
 
@@ -33,6 +33,16 @@
 <section class="panel">
   <div class="panel-head">
     <h2>{{ tab_label }}</h2>
+    <form class="form-inline" method="get" action="/tree">
+      <input type="hidden" name="tab" value="{{ tab }}">
+      <select name="sort" aria-label="Сортировка групп">
+        <option value=""{% if not sort %} selected{% endif %}>по порядку</option>
+        <option value="name"{% if sort == 'name' %} selected{% endif %}>по названию</option>
+        <option value="count"{% if sort == 'count' %} selected{% endif %}>по числу фраз</option>
+        <option value="sort_order"{% if sort == 'sort_order' %} selected{% endif %}>по SortOrder</option>
+      </select>
+      <button class="btn" type="submit">Сортировать</button>
+    </form>
     {{ ui.export_links() }}
   </div>
   {% if nodes %}

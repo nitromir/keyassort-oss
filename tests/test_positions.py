@@ -372,3 +372,123 @@ def test_real_project_search_system_mapping(real_kap_path: Path) -> None:
         assert thematic == sorted(thematic, key=lambda item: (-item[1], item[0]))
         # Positions/PositionColumnsSettings are empty in the reference project.
         assert PositionStore(project).columns() == []
+
+
+def test_duplicate_column_settings_and_history(project: KapProject) -> None:
+    store = PositionStore(project)
+    store.add_column(
+        PositionColumn(name="Y", url="https://target.example/", top=100, region_id=213)
+    )
+    phrase_id = _phrase_id(project, "crm for agency")
+    conn = project.connection
+    conn.execute(
+        "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems) "
+        "VALUES (?, 'Y', '2024-01-01', 5, 1)",
+        (phrase_id,),
+    )
+    conn.execute(
+        "INSERT INTO RelevantURL (PhraseId, NameIn, SearchSystems, URLID, Nps) "
+        "VALUES (?, 'Y', 1, 7, 0)",
+        (phrase_id,),
+    )
+
+    rowid = store.duplicate_column("Y", "Y copy")
+    assert rowid > 0
+    copy = {column.name: column for column in store.columns()}["Y copy"]
+    assert (copy.url, copy.top, copy.region_id) == ("https://target.example/", 100, 213)
+    assert store.history(phrase_id, "Y copy") == []
+    assert conn.execute(
+        "SELECT count(*) FROM RelevantURL WHERE NameIn = 'Y copy'"
+    ).fetchone()[0] == 0
+
+    store.duplicate_column("Y", "Y history", copy_history=True)
+    assert [point.value for point in store.history(phrase_id, "Y history")] == [5]
+    relevant = conn.execute(
+        "SELECT URLID FROM RelevantURL WHERE NameIn = 'Y history'"
+    ).fetchall()
+    assert [int(row[0]) for row in relevant] == [7]
+
+    with pytest.raises(KapError):
+        store.duplicate_column("Y", "Y copy")
+    with pytest.raises(KapError):
+        store.duplicate_column("Y", "  ")
+    with pytest.raises(KapError):
+        store.duplicate_column("missing", "Z")
+
+
+def test_history_matrix_rows_filters_and_bound(
+    project: KapProject, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = PositionStore(project)
+    store.add_column(PositionColumn(name="2024-01-01"))
+    store.add_column(PositionColumn(name="2024-02-01"))
+    first = _phrase_id(project, "crm for agency")
+    second = _phrase_id(project, "crm demo")
+    conn = project.connection
+    cursor = conn.execute(
+        "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) "
+        "VALUES ('https://target.example/landing', 'target.example', '/landing', 'https')"
+    )
+    conn.execute(
+        "UPDATE Phrases SET TargetURLId = ? WHERE Id = ?", (int(cursor.lastrowid), first)
+    )
+    for phrase_id, name, point_date, value in (
+        (first, "2024-01-01", "2024-01-01", 5),
+        (first, "2024-02-01", "2024-02-01", 3),
+        (second, "2024-01-01", "2024-01-01", 9),
+    ):
+        conn.execute(
+            "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems) "
+            "VALUES (?, ?, ?, ?, 1)",
+            (phrase_id, name, point_date, value),
+        )
+
+    rows = store.history_matrix()
+    assert [row["phrase_id"] for row in rows] == [first, second]
+    assert rows[0]["phrase"] == "crm for agency"
+    assert rows[0]["target_url"] == "https://target.example/landing"
+    assert rows[0]["values"] == {
+        "2024-01-01": {"2024-01-01": 5},
+        "2024-02-01": {"2024-02-01": 3},
+    }
+    assert rows[1]["target_url"] == ""
+    assert rows[1]["values"] == {"2024-01-01": {"2024-01-01": 9}}
+
+    assert [row["phrase_id"] for row in store.history_matrix(phrase_ids=[second])] == [second]
+    assert store.history_matrix(phrase_ids=[]) == []
+    only_february = store.history_matrix(column_names=["2024-02-01"])
+    assert [row["values"] for row in only_february] == [{"2024-02-01": {"2024-02-01": 3}}]
+
+    monkeypatch.setattr("keyassort.positions._HISTORY_MATRIX_LIMIT", 1)
+    assert len(store.history_matrix()) == 1
+
+
+def test_url_part_analysis_counts_and_validation(project: KapProject) -> None:
+    store = PositionStore(project)
+    store.add_column(PositionColumn(name="Y"))
+    phrase_id = _phrase_id(project, "crm for agency")
+    conn = project.connection
+    url_ids: list[int] = []
+    for url, host in (
+        ("https://target.example/a?q=1", "target.example"),
+        ("https://target.example/a?q=2", "target.example"),
+        ("https://other.example/b", "other.example"),
+    ):
+        cursor = conn.execute(
+            "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) "
+            "VALUES (?, ?, '', 'https')",
+            (url, host),
+        )
+        url_ids.append(int(cursor.lastrowid))
+    for url_id in url_ids:
+        conn.execute(
+            "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+            "VALUES (?, 'Y', '2024-01-01', 1, 1, ?)",
+            (phrase_id, url_id),
+        )
+
+    assert store.url_part_analysis("Y") == [("target.example", 2), ("other.example", 1)]
+    assert store.url_part_analysis("Y", "path") == [("/a", 2), ("/b", 1)]
+    assert store.url_part_analysis("Y", "query") == [("q=1", 1), ("q=2", 1)]
+    with pytest.raises(KapError):
+        store.url_part_analysis("Y", "fragment")

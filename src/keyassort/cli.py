@@ -590,6 +590,54 @@ def cmd_cluster(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_filter_params(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        ids = CleaningTools(project).filter_by_parameters(args.expression, args.tab)
+    if args.json:
+        _print_json(ids)
+        return 0
+    for phrase_id in ids:
+        print(phrase_id)
+    return 0
+
+
+def cmd_no_serp(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        ids = CleaningTools(project).phrases_without_serp(args.tab)
+    if args.json:
+        _print_json(ids)
+        return 0
+    for phrase_id in ids:
+        print(phrase_id)
+    return 0
+
+
+def cmd_find_groups(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        ids = CleaningTools(project).find_groups(args.query, args.tab)
+    if args.json:
+        _print_json(ids)
+        return 0
+    for group_id in ids:
+        print(group_id)
+    return 0
+
+
+def cmd_mark(args: argparse.Namespace) -> int:
+    with _open(args) as project:
+        tools = CleaningTools(project)
+        if args.expression:
+            if args.params:
+                ids = tools.filter_by_parameters(args.expression, args.tab)
+            else:
+                ids = tools.filter_phrases(args.expression, args.tab)
+        else:
+            ids = args.phrase
+        count = tools.set_marker(ids, not args.unmark)
+    print(f"{'unmarked' if args.unmark else 'marked'} {count} phrase(s)")
+    return 0
+
+
 def cmd_positions(args: argparse.Namespace) -> int:
     with _open(args, readonly=True) as project:
         columns = PositionStore(project).columns()
@@ -627,6 +675,52 @@ def cmd_positions_import(args: argparse.Namespace) -> int:
             search_system=args.search_system,
         )
     print(f"imported {count} position row(s) from {args.file}")
+    return 0
+
+
+def cmd_positions_duplicate(args: argparse.Namespace) -> int:
+    with _open(args) as project:
+        rowid = PositionStore(project).duplicate_column(
+            args.name, args.new_name, copy_history=args.copy_history
+        )
+    print(f"duplicated position column {args.name!r} as {args.new_name!r} (rowid {rowid})")
+    return 0
+
+
+def cmd_positions_history(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        rows = PositionStore(project).history_matrix(args.column, args.phrase)
+    if args.json:
+        _print_json(rows)
+        return 0
+    if not rows:
+        print("no history")
+        return 0
+    for row in rows:
+        values = row.get("values", {})
+        dates = sorted({date for column in values.values() for date in column})
+        print(f"{row['phrase_id']:>8}  {row['phrase']}  {row.get('target_url', '')}")
+        for date in dates:
+            parts = [
+                f"{column}={values[column][date]}"
+                for column in values
+                if date in values[column]
+            ]
+            print(f"          {date}  " + "  ".join(parts))
+    return 0
+
+
+def cmd_positions_url_parts(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        rows = PositionStore(project).url_part_analysis(args.column, args.part)
+    if args.json:
+        _print_json([{"part": part, "count": count} for part, count in rows])
+        return 0
+    if not rows:
+        print("no positions")
+        return 0
+    for part, count in rows:
+        print(f"{count:>8}  {part}")
     return 0
 
 
@@ -730,15 +824,54 @@ def cmd_kc4_import(args: argparse.Namespace) -> int:
 
 def cmd_export_kc_xml(args: argparse.Namespace) -> int:
     with _open(args, readonly=True) as project:
-        count = formats.write_kc_xml(project, args.output, args.group)
+        count = formats.write_kc_xml(
+            project, args.output, args.group, marked_only=args.marked_only
+        )
     print(f"exported {count} phrases to {args.output}")
     return 0
 
 
 def cmd_export_vendor(args: argparse.Namespace) -> int:
     with _open(args, readonly=True) as project:
-        count = formats.export_three_sheet(project, args.output)
+        count = formats.export_three_sheet(
+            project, args.output, marked_only=args.marked_only
+        )
     print(f"exported {count} phrases to {args.output}")
+    return 0
+
+
+def cmd_export_top_urls(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        count = formats.export_top_urls(
+            project,
+            args.output,
+            group_id=args.group,
+            cluster_id=args.cluster,
+            engine=args.engine,
+            top_n=args.top_n,
+        )
+    print(f"exported {count} phrase-position rows to {args.output}")
+    return 0
+
+
+def cmd_niche_details(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        rows = NicheAnalysis(project).top_urls_with_phrases(
+            group_id=args.group,
+            cluster_id=args.cluster,
+            engine=args.engine,
+            top_n=args.top_n,
+        )
+    if args.json:
+        _print_json(rows)
+        return 0
+    if not rows:
+        print("no URLs")
+        return 0
+    for item in rows:
+        print(f"{item['count']:>6}  {item['url']}")
+        for phrase in item["phrases"]:
+            print(f"          {phrase['position']:>3}  {phrase['text']}")
     return 0
 
 
@@ -769,7 +902,9 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
 def cmd_export_serp_vendor(args: argparse.Namespace) -> int:
     with _open(args, readonly=True) as project:
-        count = formats.export_serp_csv(project, args.output, args.group)
+        count = formats.export_serp_csv(
+            project, args.output, args.group, top_n=args.top_n
+        )
     print(f"exported {count} SERP rows to {args.output}")
     return 0
 
@@ -1153,6 +1288,40 @@ def build_parser() -> argparse.ArgumentParser:
     filter_cmd.add_argument("--json", action="store_true")
     filter_cmd.set_defaults(func=cmd_filter)
 
+    filter_params = subparsers.add_parser(
+        "filter-params", help="filter by ParValueImp parameters"
+    )
+    filter_params.add_argument("project")
+    filter_params.add_argument("--expression", required=True)
+    filter_params.add_argument("--tab", choices=("results", "clusters"), default="results")
+    filter_params.add_argument("--json", action="store_true")
+    filter_params.set_defaults(func=cmd_filter_params)
+
+    no_serp = subparsers.add_parser(
+        "no-serp", help="phrases without collected SERP data"
+    )
+    no_serp.add_argument("project")
+    no_serp.add_argument("--tab", choices=("results", "clusters"), default="results")
+    no_serp.add_argument("--json", action="store_true")
+    no_serp.set_defaults(func=cmd_no_serp)
+
+    find_groups = subparsers.add_parser("find-groups", help="search group headings")
+    find_groups.add_argument("project")
+    find_groups.add_argument("--query", required=True)
+    find_groups.add_argument("--tab", choices=("results", "clusters"), default="results")
+    find_groups.add_argument("--json", action="store_true")
+    find_groups.set_defaults(func=cmd_find_groups)
+
+    mark = subparsers.add_parser("mark", help="mark or unmark phrases")
+    mark.add_argument("project")
+    mark_target = mark.add_mutually_exclusive_group(required=True)
+    mark_target.add_argument("--phrase", action="append", type=int)
+    mark_target.add_argument("--expression")
+    mark.add_argument("--params", action="store_true", help="use filter-params grammar")
+    mark.add_argument("--tab", choices=("results", "clusters"), default="results")
+    mark.add_argument("--unmark", action="store_true")
+    mark.set_defaults(func=cmd_mark)
+
     cluster = subparsers.add_parser("cluster", help="cluster phrases by SERP overlap")
     cluster.add_argument("project")
     cluster.add_argument("--mode", choices=("soft", "middle", "hard"), default="middle")
@@ -1192,6 +1361,35 @@ def build_parser() -> argparse.ArgumentParser:
     positions_report.add_argument("-o", "--output", required=True)
     positions_report.add_argument("--column", action="append", required=True)
     positions_report.set_defaults(func=cmd_positions_report)
+
+    positions_duplicate = subparsers.add_parser(
+        "positions-duplicate", help="duplicate a position column"
+    )
+    positions_duplicate.add_argument("project")
+    positions_duplicate.add_argument("--name", required=True)
+    positions_duplicate.add_argument("--new-name", required=True)
+    positions_duplicate.add_argument("--copy-history", action="store_true")
+    positions_duplicate.set_defaults(func=cmd_positions_duplicate)
+
+    positions_history = subparsers.add_parser(
+        "positions-history", help="extended position history"
+    )
+    positions_history.add_argument("project")
+    positions_history.add_argument("--column", action="append", required=True)
+    positions_history.add_argument("--phrase", action="append", type=int, default=None)
+    positions_history.add_argument("--json", action="store_true")
+    positions_history.set_defaults(func=cmd_positions_history)
+
+    positions_url_parts = subparsers.add_parser(
+        "positions-url-parts", help="positions grouped by URL part"
+    )
+    positions_url_parts.add_argument("project")
+    positions_url_parts.add_argument("--column", required=True)
+    positions_url_parts.add_argument(
+        "--part", choices=("host", "path", "query"), default="host"
+    )
+    positions_url_parts.add_argument("--json", action="store_true")
+    positions_url_parts.set_defaults(func=cmd_positions_url_parts)
 
     niche_top = subparsers.add_parser("niche-top", help="top thematic sites")
     niche_top.add_argument("project")
@@ -1240,6 +1438,7 @@ def build_parser() -> argparse.ArgumentParser:
     export_kc_xml.add_argument("project")
     export_kc_xml.add_argument("-o", "--output", required=True)
     export_kc_xml.add_argument("--group", type=int, default=None)
+    export_kc_xml.add_argument("--marked-only", action="store_true")
     export_kc_xml.set_defaults(func=cmd_export_kc_xml)
 
     export_vendor = subparsers.add_parser(
@@ -1247,7 +1446,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     export_vendor.add_argument("project")
     export_vendor.add_argument("-o", "--output", required=True)
+    export_vendor.add_argument("--marked-only", action="store_true")
     export_vendor.set_defaults(func=cmd_export_vendor)
+
+    export_top_urls = subparsers.add_parser(
+        "export-top-urls", help="export TOP URLs for a group or cluster"
+    )
+    export_top_urls.add_argument("project")
+    export_top_urls.add_argument("-o", "--output", required=True)
+    export_top_target = export_top_urls.add_mutually_exclusive_group(required=True)
+    export_top_target.add_argument("--group", type=int)
+    export_top_target.add_argument("--cluster", type=int)
+    export_top_urls.add_argument(
+        "--engine", choices=("yandex", "google"), default="google"
+    )
+    export_top_urls.add_argument("--top-n", type=int, default=10)
+    export_top_urls.set_defaults(func=cmd_export_top_urls)
+
+    niche_details = subparsers.add_parser(
+        "niche-details", help="TOP URLs with phrase-position details"
+    )
+    niche_details.add_argument("project")
+    niche_details_target = niche_details.add_mutually_exclusive_group(required=True)
+    niche_details_target.add_argument("--group", type=int)
+    niche_details_target.add_argument("--cluster", type=int)
+    niche_details.add_argument(
+        "--engine", choices=("yandex", "google"), default="google"
+    )
+    niche_details.add_argument("--top-n", type=int, default=10)
+    niche_details.add_argument("--json", action="store_true")
+    niche_details.set_defaults(func=cmd_niche_details)
 
     import_structure = subparsers.add_parser(
         "import-structure", help="import a tab-indented structure TXT"
@@ -1269,6 +1497,7 @@ def build_parser() -> argparse.ArgumentParser:
     export_serp_vendor.add_argument("project")
     export_serp_vendor.add_argument("-o", "--output", required=True)
     export_serp_vendor.add_argument("--group", type=int, default=None)
+    export_serp_vendor.add_argument("--top-n", type=int, default=None)
     export_serp_vendor.set_defaults(func=cmd_export_serp_vendor)
 
     collect_serp = subparsers.add_parser(

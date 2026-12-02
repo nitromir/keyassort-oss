@@ -123,8 +123,10 @@ manual structure ──► ResTable (right tree)   [separate from clustering]
 
 - `SearchSystems` enum in the .NET assembly: **1 = Yandex, 2 = Google**.
   The reference project's 278,000 `SprUrls` rows are all `SearchSystem=2`
-  (Google). The Yandex tab is therefore empty for this file; the Google tab
-  shows the numbers above.
+  (Google). Verified live on 2026-12-02 in KeyAssort 3.2.5: the Yandex tab is
+  empty, and the Google tab shows the numbers above. Screenshot 20 appears to
+  show Yandex selected while displaying Google data; that was a transient
+  capture state, not a different mapping.
 - `nps`, `prSpectr`, `prNewRes`, `Disabled` are all 0 in the reference project;
   they are exclusion flags used by the clustering settings.
 - `UrlsAll` contains empty URL/host rows (30,452 mentions). The UI excludes

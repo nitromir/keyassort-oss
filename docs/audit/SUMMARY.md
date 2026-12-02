@@ -4,6 +4,10 @@ Date: 2026-12-02. Evidence-based audit, no feature implementation in this pass.
 Full evidence: `website-features.md`, `feature-matrix.md`, `keyassort-ui-map.md`,
 `compatibility.md`, `stack-fit.md`, `approach.md`, `sources/`.
 
+> Implementation after the audit is tracked in
+> [`WAVE1-STATUS.md`](WAVE1-STATUS.md): 252 tests pass, the clustering writer
+> was opened by KeyAssort 3.2.5, and the remaining gaps are listed there.
+
 ## 1. Did we extract and implement the whole program?
 
 No. The current keyassort-oss is a **format-compatible toolkit**, not a full

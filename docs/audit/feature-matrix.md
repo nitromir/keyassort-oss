@@ -3,6 +3,10 @@
 Status: audit artefact, generated 2026-12-02. No source changes.
 Companion: `website-features.md` (claim catalog), `PLAN.md` (schema), `real-types.txt` (extracted .NET inventory).
 
+> Current implementation status is tracked in [`WAVE1-STATUS.md`](WAVE1-STATUS.md).
+> This matrix is the pre-implementation audit snapshot; its counts below are
+> intentionally left as the audit found them.
+
 ## Method and limits
 
 - The 174 feature rows are parsed verbatim from `docs/audit/website-features.md`; no claim was added or dropped.

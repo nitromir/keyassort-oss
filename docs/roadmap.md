@@ -1,32 +1,41 @@
 # Roadmap
 
-## 0.1 — format-compatible toolkit (current)
+## 0.1 — format-compatible toolkit (done)
 
 - [x] Reverse-engineer the `.kap` schema and encryption
-- [ ] Read/write `KapProject` core
-- [ ] CLI: info, tree, groups, phrases, export, import, edit, validate, vacuum
-- [ ] Language grouping and mixed-group splitting
-- [ ] Local web UI
-- [ ] Tests against a real project copy
+- [x] Read/write `KapProject` core
+- [x] CLI: info, tree, groups, phrases, export, import, edit, validate, vacuum
+- [x] Language grouping and mixed-group splitting
+- [x] Local web UI
+- [x] Tests against a real project copy
 
-## 0.2 — keyword workflows
+## 0.2 — keyword workflows (done)
 
-- [ ] CSV/XLSX column mapping presets
-- [ ] Frequency (`PhrasesWordstat`) import and display
-- [ ] URL/SERP table browsing (`SprUrls`, `UrlsAll`)
-- [ ] Duplicate and near-duplicate phrase detection
-- [ ] Bulk group operations (merge, clone, sort by frequency)
+- [x] CSV/XLSX column mapping presets
+- [x] Frequency (`PhrasesWordstat`) import and display
+- [x] URL/SERP table browsing (`SprUrls`, `UrlsAll`)
+- [x] Duplicate and near-duplicate phrase detection
+- [x] Bulk group operations (merge, clone, sort by frequency)
 
-## 0.3 — clustering
+## 0.3 — clustering (done)
 
-- [ ] Offline token-overlap clustering
-- [ ] SERP-overlap clustering from imported SERP snapshots
-- [ ] Wordstat / search-engine loaders behind a plugin interface
-- [ ] Clustering quality metrics and comparison
+- [x] Offline token-overlap clustering
+- [x] SERP-overlap clustering from imported SERP snapshots
+- [x] Wordstat / search-engine loaders behind a plugin interface
+- [x] Clustering quality metrics and comparison
+
+## 0.4 — full parity (in progress)
+
+- [x] Key Collector 4 import/export
+- [x] Three-sheet Excel export
+- [x] Position history import/report
+- [x] Top thematic and top URLs per group/cluster
+- [x] XMLRiver SERP/Wordstat/suggestion collection
+- [ ] Settings page and notifications
+- [ ] Remaining gaps in `docs/audit/WAVE1-STATUS.md`
 
 ## Later
 
-- [ ] Import/export of KeyAssort-native formats beyond CSV/XLSX
 - [ ] Multi-project workspace
 - [ ] Packaging (PyInstaller / pipx)
 - [ ] English UI alongside Russian

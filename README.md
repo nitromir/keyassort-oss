@@ -12,22 +12,25 @@ inspection; always keep backups of your `.kap` files.
 
 ## Status
 
-MVP works and is tested against a real 48 MB `.kap` project (132 tests pass).
+The toolkit is tested against a real 48 MB `.kap` project (252 tests pass).
 It covers the day-to-day operations on an existing `.kap` project:
 
 - open a `.kap` project read-only or read/write;
 - browse the cluster tree and the results tree;
 - search phrases and groups;
 - create/rename/move/delete groups and phrases;
-- import keyword lists from CSV/XLSX;
-- export groups and phrases to CSV/XLSX;
+- import/export keyword lists, SERP data, positions and Key Collector files;
+- clean phrases (stop words, duplicates, find/replace, boolean filters);
+- cluster by SERP overlap (soft/middle/hard, strength, migration, TOP-N,
+  markers, exclusions, compare tops, expansion);
+- analyse top thematic sites and top URLs per phrase/group/cluster;
+- collect SERP, Wordstat and suggestions through XMLRiver;
 - split mixed-language groups and organise groups by language;
 - validate the database and vacuum it;
 - run everything from a CLI or a local web UI.
 
-Not implemented yet: SERP-overlap clustering and Wordstat loading. The format
-layer, editing and language tools are complete; clustering is the next
-milestone (see [docs/roadmap.md](docs/roadmap.md)).
+Remaining gaps are tracked in
+[docs/audit/WAVE1-STATUS.md](docs/audit/WAVE1-STATUS.md).
 
 ## Install
 
@@ -46,6 +49,13 @@ ka groups project.kap --language ru
 ka phrases project.kap --group 123 --search "crm"
 ka export project.kap --group 123 --format xlsx -o group.xlsx
 ka import project.kap --group 123 keywords.csv
+ka serp-import project.kap serp.csv --engine google
+ka cluster project.kap --mode middle --strength 3 --top-n 10 --engine google
+ka niche-top project.kap --engine google --limit 20
+ka niche-urls project.kap --cluster 4479 --engine google
+ka stopwords project.kap --create "Мои стоп-слова"
+ka duplicates project.kap --mode general
+ka export-vendor project.kap -o report.xlsx
 ka validate project.kap
 ka vacuum project.kap
 ka web project.kap --port 8765
@@ -74,6 +84,7 @@ for the full table map and invariants.
 - [docs/dotnet-api.md](docs/dotnet-api.md) — .NET assembly map
 - [docs/native-core.md](docs/native-core.md) — Ghidra analysis of the native core
 - [docs/roadmap.md](docs/roadmap.md) — planned work
+- [docs/audit/WAVE1-STATUS.md](docs/audit/WAVE1-STATUS.md) — implemented modules and remaining gaps
 
 ## License
 

@@ -1,0 +1,576 @@
+# KeyAssort real type inventory (script-extracted from docs/dotnet-types.json)
+# filter: namespace startswith KeyAssort; excludes ILProtector thunks (<...> names,
+# single/double-letter nested delegates whose only methods are Invoke/BeginInvoke/EndInvoke)
+# format: namespace<TAB>type<TAB>public methods (cap 40)<TAB>public properties (cap 20)
+# types: 447  namespaces: 62  generated: 2026-12-02
+
+## KeyAssort  (69 types)
+KeyAssort	ClickedColumns	Clear	
+KeyAssort	ClusteringQuery	SetClusteringQuery	
+KeyAssort	ClustersShort		
+KeyAssort	CntRight	CompareTo	
+KeyAssort	ColorSelectContextMenu	SetColor	
+KeyAssort	MethodContainer	Invoke, BeginInvoke, EndInvoke	
+KeyAssort	PerformClick	Invoke, BeginInvoke, EndInvoke	
+KeyAssort	ColumnGroupOperations		
+KeyAssort	DialogColorFilter		
+KeyAssort	SelectColor	Invoke, BeginInvoke, EndInvoke	
+KeyAssort	DialogColorFilterEventArgs		
+KeyAssort	ExceptionsAccesFileProject		
+KeyAssort	ExceptionsYandex		
+KeyAssort	FilterControl	ShowNextPanelAND, ShowNextPanelOR	
+KeyAssort	FrmGroupClusteringResult	Load_tlvNewGroup, EnabledBtnSave	
+KeyAssort	GlobalParams	SaveSetting, SaveUserIdFromUrl, LoadSettings, LoadProjectSettings, LoadWordstatProjectParams, GetLastVersionDB, AllOperationsEnded, CheckOperationEnded, GetCurrentTop	
+KeyAssort	AntigateSettings		
+KeyAssort	ClusteringSettings		
+KeyAssort	DBConnectionStrings		
+KeyAssort	GeneralSettings		
+KeyAssort	ProxySettings	Clone	
+KeyAssort	GoogleParsingServices		
+KeyAssort	IdName		
+KeyAssort	InnerBuffer	AddToBuffer, ClearBuffer, GetCountStr	
+KeyAssort	Language	Refresh, ChangeLanguageMenuStripDropDownItem, GetBitmap, GetString_en, GetString	
+KeyAssort	LeftTab	DeleteFromLeftTree, AddRowsToBuffer, InsertFromBuffer, RemoveTab, AddClusterListToLeftTable, GetCheckedPhrases, GetRoot, CopyColumnProperty, SetMainProgressBarMinMax, SetMainProgressBarValue, CountСollectedPhrases, SetProgressBarStyleLeftTab, ShowProgressBar, ClearSelectedTextItems, SelectTextItems, SetPositionTable, HideProgressBar, FindAllWords, FindAllWordFromPhrases, FindAllWordFromPhrasesImplDupl, FindAllWordsLemma, ClearParamDataByTabInMemory, SetKeyboardShortcuts, RebuildLeftColumns, LeftTreeCreateAsync, LeftTreeReFresh, LoadStatistic, LoadStatisticAsync, CalcWordstatCollected, CalcGeoDependencyCollected, RefreshAllGroupOperationLeft, tlvLeft_Sorting, tlvLeft_SortingList, MultiFilterLeftTextChange, Clusterization, DeleteRowsLeft, ResetСlusteringToolStripMenuItem_Click, AddNewCategoryAsync, ClearCntMainPageOnTab, SetContextMenu ...	
+KeyAssort	LeftTabControl	RefreshEvent, SetVisibleStatusLabelWordstat, Refresh, tbWWW_Location	
+KeyAssort	MainForm	StatusLeftPanelChangeSizeFont, Show_frmNewGroup, ShowformStopWordsCollectingList, CreateProgressBarsForm, MergeIcons, ResizeImage, GetScaleFactor, SetShortCuts	
+KeyAssort	MessageForm	SetMessageText, SetButtonsText, SetSizeButtons	
+KeyAssort	MoveEventArgs		
+KeyAssort	MoveTypesEnum		
+KeyAssort	Mover	MoveRightToRightAsync, MoveLeftToRightAsync, MoveLeftStructAsync, MoveLeftPhrasesAsync, CanMoveToRight, CanMoveToLeft, StatisticListClusters, StatisticListResTree	
+KeyAssort	MyPromtService	PromptAuth	
+KeyAssort	ParamColumn		
+KeyAssort	PhraseUrlsNpp		
+KeyAssort	Program		
+KeyAssort	ProjectDBUtility	ClearDB, ExistsLoadedColumns, ClearDisabledTrash, ListUrlsFromSettingsToProject	
+KeyAssort	RightTab	GetCheckedPhrases, RemoveTab, SearchInSearchEngineClick, RemoveOldColumnsInAdvancedColumnMode, CopyColumnProperty, DeleteColumns, CalculatePositionStatisticsOnTab, CalculateStatistics, RebuildColumsPositions, LoadPositionDataRigth, CreateFieldPhrasesLeft, CreateAllColumnsInTab, AddFieldToPhrases, AdvancedModeCreateColumn, CreateColumnWithAspectGetters, LoadPreviewDataInColumn, RebuidColumnsPositions, LoadPositionDataLeft, SetProgressBarStyleRightTab, SetStatusPanelLeftPhrasesGroup, CopyToolStripMenuItem_Click, ShowProgressBar, HideProgressBar, SetExportAndShortcuts, tlvRight_Sorting, ClearSelectedTextItems, SelectTextItems, SetPositionTable, RebuildRightColumns, RightTreeReFreshAsync, LoadStatistic, LoadStatisticAsync, CalcWordstatCollected, CalcGeoDependencyCollected, ExportControl_onClickButton, SetContextMenu, SetColumnsWidth, MultiFilterRightTextChange, TimedMultiFilterRight, AddNewCategoryAsync ...	
+KeyAssort	SelectingTreeParams	setMousButton, ClearSelect, Clear, SelectingSingleCell, AddSingleCell, СlickedColumnAdd	
+KeyAssort	Socks5ClientConnect	OnStart, OnConnectOverride	
+KeyAssort	SocksProxy	StartProxy, StopProxy	
+KeyAssort	SpecialTabIds		
+KeyAssort	Tab	KeyUpTlv, Load_aryColIndex, IsKeyControl, SynchronizeSelCell, CellClick, tlv_Expanded, tlv_Collapsed, ClearSelection, AddNewCategoryAsync, AddRowsToBuffer, InsertFromBuffer, RemoveTab, SelectTextItems, GetFilterByField, PressKeyEditBoxNumber, EditBoxNumber_TextChanged, GetDisabledTab, SetStatusPanelUrlsText, SetTabProgressBarMinMax, SetTabProgressBarValue, SetTabProgressBarStyle, HideProgressBar, TopPanelTabSetEnabled, CountСollectedPhrases	
+KeyAssort	Tabs		
+KeyAssort	TextBoxExtended		
+KeyAssort	TopCompare		
+KeyAssort	TopCompareItem		
+KeyAssort	Tops		
+KeyAssort	TypeTab		
+KeyAssort	TypeTabExtension	ToFriendlyString	
+KeyAssort	UrlTreeKind		
+KeyAssort	YandexParsingServices		
+KeyAssort	frmAbout		
+KeyAssort	frmBrowser		
+KeyAssort	frmColumnGroupOperations		
+KeyAssort	frmCompare		
+KeyAssort	frmProxyAdd		
+KeyAssort	frmRename		
+KeyAssort	frmSelectCodePage	setCodePage	
+KeyAssort	frmSelectTypeCluster	SelectRadioButton	
+KeyAssort	frmSetup		
+KeyAssort	HeightTipPanel		
+KeyAssort	ProxyItems		
+KeyAssort	frmSplashScreen	frmNewFormThread	
+KeyAssort	frmTop	LoadfrmTop	
+KeyAssort	Hosts		
+KeyAssort	PhraseHost		
+KeyAssort	SetProgress	Invoke, BeginInvoke, EndInvoke	
+KeyAssort	sSizeFont		
+
+## KeyAssort.Clustering  (14 types)
+KeyAssort.Clustering	Clustering	SetStatusText, SetProgressBarStyle, SetProgressBarMinMax, SetProgressBarValue, LoadForClusterizationSite, LoadForClusterization, FormulateClustersListSite, FormulateClustersList, AddListCluster, UpdateListClusters, AllToOneClaster, Clusterings, Clusterization, ClusterizationForSite, ExtendSemantic, LoadLeftForExtendSemantic, SaveLeftToRightPhrases	
+KeyAssort.Clustering	ClusteringGlobalParams		
+KeyAssort.Clustering	ClusteringHard	ClusterizationForSite, Clusterization, ExtendSemantic, LoadRightForExtendSemantic	
+KeyAssort.Clustering	ClusteringMiddle	ClusterizationForSite, Clusterization, ExtendSemantic	
+KeyAssort.Clustering	KeyPhraseCount		
+KeyAssort.Clustering	PhraseUrls		
+KeyAssort.Clustering	RightGroupPhrases		
+KeyAssort.Clustering	RightPhraseGroups		
+KeyAssort.Clustering	ClusteringSoft	ClusterizationForSite, Clusterization, ExtendSemantic, LoadRightForExtendSemantic	
+KeyAssort.Clustering	ClusteringTypeEnum		
+KeyAssort.Clustering	LeftPhraseUrls		
+KeyAssort.Clustering	PhraseCnt		
+KeyAssort.Clustering	RightUrlsGroups		
+KeyAssort.Clustering	StCluster		
+
+## KeyAssort.Controls  (25 types)
+KeyAssort.Controls	ButtonsStrengthClustering		
+KeyAssort.Controls	ColumnSettingsControl		
+KeyAssort.Controls	ExportControl		
+KeyAssort.Controls	ClickButton	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.Controls	ExportTypes		
+KeyAssort.Controls	FilterRowControl	SetData	
+KeyAssort.Controls	GoogleParsingRelatedSearchesControl	Phrases, GetParsingParams	
+KeyAssort.Controls	GoogleParsingTipsCollectorControl	Phrases, GetParsingParams	
+KeyAssort.Controls	KA_Button		
+KeyAssort.Controls	KA_Notification		
+KeyAssort.Controls	KA_TipControl		
+KeyAssort.Controls	KA_TopMenuButton		
+KeyAssort.Controls	KeyedImageCache	Get, Clear, Dispose	
+KeyAssort.Controls	ParsingWSWordsControl	AddPhrase, ClearPhrases	
+KeyAssort.Controls	ProgressBarControl	SetProgressBarMinMax, DisposeControlOnProgresBars, SetStatusCollectionCompleted, AddProgressBarValue	
+KeyAssort.Controls	RightTabControl	SetVisibleStatusLabelWordstat, SetStatusPanelRightUrlsText, Refresh, ChartChangesShow	
+KeyAssort.Controls	SelectSearchSystemMenu		
+KeyAssort.Controls	StopWordsControl		
+KeyAssort.Controls	TabControlWithoutHeader		
+KeyAssort.Controls	TabToolsScrollControl	MakeControlsEditable, RefreshScrollLayout, MoveControlsInPanel	
+KeyAssort.Controls	TextBoxWWW		
+KeyAssort.Controls	SaveChanged	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.Controls	TopMenuSubElements		
+KeyAssort.Controls	YandexParsingRelatedSearchesCollectorControl	Phrases, GetParsingParams	
+KeyAssort.Controls	YandexParsingTipsCollectorControl	Phrases, GetParsingParams	
+
+## KeyAssort.DAL  (19 types)
+KeyAssort.DAL	AutoCollectDAL	SaveAutoCollectionFields, GetAutoCollectionFields, DeleteColumnCollectionSettings	
+KeyAssort.DAL	ColumnsSettingsByTabsDAL	SaveColumnsInTabs, SaveColumnsAllInTabs, DeleteAllFromColumnsSettingsByTabs, InsertColumnsSettingsByTabs, GetColumnSettings	
+KeyAssort.DAL	DAL	InitConnection, OpenConnection, CloseConnection, BeginTransaction, Dispose, GetNextID, DelDisabledRows, GetMapParamsImp, ClearDatabase, CheckDatabaseErrors, ExecuteNonQueryScript	
+KeyAssort.DAL	ImpDuplDAL	SelectWordsfromDB, DeleteWordDB, InsertListWordsToDB	
+KeyAssort.DAL	LeftTabDAL	GetAllLeftDataByTab, GetClustersDict, GetParamColumns, GetCountPhrasesInTab, GetCountGroupsInTab, ResetСlusteringOfTab, DeletePhrasesOfTab, AddInItemFromRight, AddInItemFromLeft, UpdateListClusters, AddListCluster, SetURLforClustering, GetURLforClustering, GetIdUrlSiteCluster, GetNextIdCluster, InsertNewCluster, GetRelevantPage, OffVisibleClusters, GetCountPhrasesWithUrlsInTab, GetCountPhrasesWithGeodependencyPercentage, DeleteForCollection, ClearGeoDependencyDataWhenRecollected, ReNameCluster, SetPhraseParameter, ChangingPhraseParameter, DisablePhrasesOnTab, SetClustersDisable, SetClustersVisible, UpdatePhraseList, SortOrderUpdate	
+KeyAssort.DAL	LockedTransaction	Commit, Rollback, Dispose	
+KeyAssort.DAL	LogDAL	AddToLog, GetAllLogs	
+KeyAssort.DAL	NotificationsDAL	AddNotice, GetNotViewedNotifications, GetAllNotifications, ClearNotifications, SetNoticeViewed	
+KeyAssort.DAL	PhrasesDAL	GetCountCollectedDataUnderTopLeftTab, isURLPhrase, GetListPhrasesTabForCollection, GetPhrase, GetCountPhrasesTab, GetCountPhrasesDisabled, AddPhrasesFromDataTable, AddPhrasesWithParamsToProject, AddTipsToProject, AddPhrasesToProject, GetNextPhraseSortOrder, GetNextClusterSortOrder, SavePhrasesIntoDB, UpdateFieldIdUrlRelevantPage, UpdateFieldCountMainPages, GetUrlsByPhrase, GetHashsetPhrasesWithoutURLs, SetRowInParValueImp, SetMarkerCluster, SetMarkerPhrase, GetPhrasesInTrash, CheckExistsPhrases, PhraseDisableList, DeleteForCollection, UpdateGeoMatches, ChangesPositions	
+KeyAssort.DAL	PositionsDAL	CountPhrasesPositionsCollected, DeletePositionsByListPhrases, DeletePositions, DeletePositionsByNameIn, ListPhrasesPositionsNotCollected, GetUrlId, InsertPositions, DeleteOldPositions, GetPhrasePositionValues, GetPhrasePositionValuesAdvancedMode, GetPhrasePositionValuesByTabId, GetNameInAndColumnNames, GetPositionsByPhrase, GetURL, GetURLbyURLId, GetPositionCollectionDates, GetPercent, GetDictionaryPositions, GetAverageValue, SaveTargetURL, PositionExists, AddNewPositions, GetDateList	
+KeyAssort.DAL	ProjectSettingsDAL	AddParamToSettings, NextRowId, EditColumn, SavingPositionData, SaveColumnSettings, GetColumnSettings, GetPropertyValueDefalut, GeListPropertyValue_WidthRight, GeListPropertyValue_WidthLeft, GetPropertyValue, SetPropertyValue, CompareVersion, IsPositionColumnSettingsExists	
+KeyAssort.DAL	RightTabDAL	GetAllRightDataByTab, GetCountPhrasesInTab, GetCountGroupsInTab, AddInItemFromRightAsync, AddItemFromRight, AddItemFromRightGroups, AddItemFromRightPhrases, AddInItemFromLeft, AddItemFromLeft, GetNextIdResTable, GetNextSortOrderByTab, AddNewGroup, GetBasket, EnsureBasket, GetUrlsFromSiteClustering, GetColorsTab, GetCountPhrasesWithUrlsInTab, DeleteForCollection, ClearGeoDependencyDataWhenRecollected, ChangingRightTabParameter, GetPhraseUrlsNppByItem, DisabledPhrasesOfTab, ResTreeDisable, GetParentId, UpdatePhraseList, UpdateSortOrder, IsSearchResultsReady	
+KeyAssort.DAL	SettingsDAL	BeginTransaction, InitConnection, OpenConnection, CloseConnection, Dispose, AddParamToSettings, GetParamValueDefalut, GetParamValue, SetParamValue, ExecuteNonQueryScript, GetProxyById	
+KeyAssort.DAL	SprParamsDAL	IsPhraseInParams, GetDictWSColumnsMapping, SaveColumn, ClearParamDataByTab, ClearParamDataByList, ClearСolumn, DeleteColumnsSettings, DeletePositionColumnsSettings, DeletePositionPositionCollectionData, DeleteRelevantURL, DeleteColumnDataByTab, DeleteСolumn	
+KeyAssort.DAL	StopWordsDAL	BeginTransaction, GetNextID, SelectTabsfromDB, SelectLastWordsfromDB, SelectWordsfromDB, DeleteTabDB, DeleteWordDB, DeleteListWordsDB, InsertTabsToDB, InsertWordsToDB, InsertListWordsToDB, UpdateTabsInDB	
+KeyAssort.DAL	TabsDAL	GetTabsFromDB, InsertTabsToDB, GetTypeTabTab, GetNextTabId, GetCountTabs, RenameTab, GetDisabledTab, NotDisabledAllTabs, RemoveTab, TabDisable, UpdateTabsPositions	
+KeyAssort.DAL	UndoDAL	GetClusterValues, GetListClusters, GetListResTableRows, GetListTabsValues, GetListPhrases, GetPhrasesParams, RestoreListClusters, RestoreListPhrases, RestoreListRestTable, RestoreParValueImp, RestoreListTabs, GetResTableLevel	
+KeyAssort.DAL	UpdateDAL	OpenConnectionUpdates, CloseConnectionUpdates, GetLastVersionDB, Dispose, GetCreatePorjectScripts, GetUpdateSetupDBScripts	
+KeyAssort.DAL	YxmlDAL	SaveIdToDb, GetSavedIds, DeleteOldIds, DeleteByYandexId	
+
+## KeyAssort.DAL.ConvertToSQLite  (2 types)
+KeyAssort.DAL.ConvertToSQLite	ProjectToSQLiteDAL	Dispose, ConvertProject, GetTableProperty, GetNameColumnPrimeryKey	
+KeyAssort.DAL.ConvertToSQLite	SettingsToSQLiteDAL	LoadDataToSQLite	
+
+## KeyAssort.DAL.MSSQLCE  (6 types)
+KeyAssort.DAL.MSSQLCE	DAL_CE	OpenConnection, CloseConnection, Dispose, GetPrimaryIndexName, ExecuteNonQueryScript	
+KeyAssort.DAL.MSSQLCE	PhrasesDAL_CE	UpdateFieldCountMainPages	
+KeyAssort.DAL.MSSQLCE	ProjectSettingsDAL_CE	AddParamToSettings, GetPropertyValueDefalut, GetPropertyValue, SetPropertyValue	
+KeyAssort.DAL.MSSQLCE	SettingsDAL_CE	OpenConnection, CloseConnection, Dispose, AddParamToSettings, GetParamValueDefalut, SetParamValue, ExecuteNonQueryScript	
+KeyAssort.DAL.MSSQLCE	SprParamsDAL_CE	GetDictWSColumnsMapping	
+KeyAssort.DAL.MSSQLCE	TabsDAL_CE	GetTabsFromDB	
+
+## KeyAssort.Export  (13 types)
+KeyAssort.Export	BaseExport	Export	
+KeyAssort.Export	BorderTypes		
+KeyAssort.Export	ExportPositions	GetExcelColumnName, Export	
+KeyAssort.Export	ExportToExcel	Export	
+KeyAssort.Export	TopUrls		
+KeyAssort.Export	UrlsExportKey		
+KeyAssort.Export	exportStack		
+KeyAssort.Export	ExportTop	Export	
+KeyAssort.Export	ExportXmlFormatKC	Export	
+KeyAssort.Export	PhraseParamsXML		
+KeyAssort.Export	StyleSheet	ApplyStylesheet, ColorToHex, GetUserStyleId, GetNeedBorder	
+KeyAssort.Export	Utility	GetColumnName, FixData_Replace, Fix	
+KeyAssort.Export	WorksheetInfo		
+
+## KeyAssort.Extensions  (10 types)
+KeyAssort.Extensions	COMBOBOXINFO	GetInfo	
+KeyAssort.Extensions	ComboBoxAutoSelect	AutoSelectOff, AutoSelectOn	
+KeyAssort.Extensions	Data	Register	
+KeyAssort.Extensions	NW		
+KeyAssort.Extensions	NW2		
+KeyAssort.Extensions	DictionaryExtensions	RemoveAll	
+KeyAssort.Extensions	EnumerableExtensions	ForEach, GetItemType	
+KeyAssort.Extensions	Extensions	ToHex, RemoveSpecialCharacters, CharCount, HasDuplicates, CastTo, IsNumber	
+KeyAssort.Extensions	ListExtensions	RemoveAll	
+KeyAssort.Extensions	RECT		
+
+## KeyAssort.Filter  (10 types)
+KeyAssort.Filter	ComparisonTypeEnum		
+KeyAssort.Filter	FilterChangeEventArgs		
+KeyAssort.Filter	FilterSettingRow	CriterionIsMet	
+KeyAssort.Filter	FilterSettings	CreateControl	
+KeyAssort.Filter	MoreLessEnum		
+KeyAssort.Filter	MoreLessExtensions	ToFriendlyString	
+KeyAssort.Filter	OtherTypesComparisonsEnum		
+KeyAssort.Filter	OtherTypesComparisonsExtensions	ToFriendlyString	
+KeyAssort.Filter	SearchModeFilterEnum		
+KeyAssort.Filter	SearchModeFilterExtensions	ToFriendlyString	
+
+## KeyAssort.Import  (10 types)
+KeyAssort.Import	ColumnFromFile		
+KeyAssort.Import	FileErrorMessages	Describe, TryShow	
+KeyAssort.Import	Import	ImportAsync	
+KeyAssort.Import	ImportClipboard	ImportAsync	
+KeyAssort.Import	ImportLib	InsertPhrases, InserClustersStructure, InsertResTableStructure, InsertClusters, InsertResTable	
+KeyAssort.Import	ImportMain	CreateStructureTable, AddCategoryInTable, AddPathToResTable, ImportParams, LoadFields, IsFolderInRoot, ImportParamsExcelXLSX, LoadFieldsXLSX, ImportParamsCSV, LoadFieldsCSV, OrganizeColumnHeadings, ImportingSiteStructure	
+KeyAssort.Import	ImportTXT	ImportAsync	
+KeyAssort.Import	ParamsBWImport		
+KeyAssort.Import	ParamsImport		
+KeyAssort.Import	UrlsImport		
+
+## KeyAssort.Import.ImportKeyAssort  (3 types)
+KeyAssort.Import.ImportKeyAssort	DALImportKeyAssort	GetTabs, GetClusters, GetResTable, GetPhrases, GetUrls, GetParams, Dispose	
+KeyAssort.Import.ImportKeyAssort	ImportKeyAssort	ImportAsync, Dispose	
+KeyAssort.Import.ImportKeyAssort	frmImportKA		
+
+## KeyAssort.Import.ImportKeyCollector  (10 types)
+KeyAssort.Import.ImportKeyCollector	DataAccessLayerKeyCollector	GetGroupsDB, GetSearchEnginesDB, CheckGroupsToLoad, CheckKeywordsToLoad, GetKeywordsDB, GetUrls, GetParams, GetParamsFromDB, Dispose	
+KeyAssort.Import.ImportKeyCollector	ImportKK	ImportAsync	
+KeyAssort.Import.ImportKeyCollector	SetProgress	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.Import.ImportKeyCollector	ImportKKResource		
+KeyAssort.Import.ImportKeyCollector	ImportKKTypes		
+KeyAssort.Import.ImportKeyCollector	KKGroups		
+KeyAssort.Import.ImportKeyCollector	KKKeywords		
+KeyAssort.Import.ImportKeyCollector	KKSearchEngines		
+KeyAssort.Import.ImportKeyCollector	ListColumnsKK	GetFieldsByParentField	
+KeyAssort.Import.ImportKeyCollector	frmImportKK		
+
+## KeyAssort.Import.ImportPositions  (5 types)
+KeyAssort.Import.ImportPositions	ComboboxColumnItem	ToString	
+KeyAssort.Import.ImportPositions	ImportFromCSV	LoadDataFromFileAsync, LoadColumnsAsync	
+KeyAssort.Import.ImportPositions	ImportFromExcel	LoadDataFromFileAsync, LoadColumnsAsync	
+KeyAssort.Import.ImportPositions	ImportPositions	ImportAsync, TryConvertStringToInt	
+KeyAssort.Import.ImportPositions	ImportedPosition		
+
+## KeyAssort.Import.ImportUrls  (3 types)
+KeyAssort.Import.ImportUrls	ImportUrls	SelectFields, ImportAsync, SetUrlIDList, SetPhraseIDList	
+KeyAssort.Import.ImportUrls	ImportUrlsFromCSV	LoadFieldsFromFileAsync, LoadToDataTableFromFileAsync	
+KeyAssort.Import.ImportUrls	ImportUrlsFromXLSX	LoadFieldsFromFileAsync, LoadToDataTableFromFileAsync	
+
+## KeyAssort.Import.Intarfaces  (2 types)
+KeyAssort.Import.Intarfaces	IPositionsImport	LoadDataFromFileAsync, LoadColumnsAsync	
+KeyAssort.Import.Intarfaces	IUrlsFromFile	LoadFieldsFromFileAsync, LoadToDataTableFromFileAsync	
+
+## KeyAssort.Import.Utils  (4 types)
+KeyAssort.Import.Utils	ExcelHelper	GetCellValue	
+KeyAssort.Import.Utils	ImportDataTypes		
+KeyAssort.Import.Utils	ImportDataTypesExtensions	ToFriendlyString	
+KeyAssort.Import.Utils	ListColumns		
+
+## KeyAssort.Import.Views  (9 types)
+KeyAssort.Import.Views	frmImport	IsFileLocked	
+KeyAssort.Import.Views	frmImportFromBuffer		
+KeyAssort.Import.Views	frmImportPositions	GetImportParams	
+KeyAssort.Import.Views	Tab		
+KeyAssort.Import.Views	_GetColumnPositions	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.Import.Views	_GetColumnsForPhrase	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.Import.Views	_GetColumnsForPositionsFromFile	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.Import.Views	frmImportUrls	GetCellValue	
+KeyAssort.Import.Views	Item	ToString	
+
+## KeyAssort.Model  (8 types)
+KeyAssort.Model	BasketAction		
+KeyAssort.Model	BasketDrop	ParseSource, CanDrop	
+KeyAssort.Model	BasketDropSource		
+KeyAssort.Model	BasketDropSourceKind		
+KeyAssort.Model	Clusters	CompareTo, StringMeetsTheCriteriaInLevel, IsFilter, IsFilterColor	
+KeyAssort.Model	Phrase	SetProperty, RemoveProperty, GetProperty, GetProperties	
+KeyAssort.Model	ResTree	IsFilterMulti, StringMeetsTheCriteriaInLevel, IsFilter, isFilterColor, SetTab, maxSortOrder, FindGroupObject, GetAllChilds	
+KeyAssort.Model	ResTreeBasket	GetId, ShouldHide, HideEmpty, FindEmptyBaskets, ContainsBasket, CanEditCell, IsBasket	
+
+## KeyAssort.Model.AutomaticPositionsCheck  (3 types)
+KeyAssort.Model.AutomaticPositionsCheck	AutoCollectSettings	SaveSettings, LoadSettings	
+KeyAssort.Model.AutomaticPositionsCheck	CollectionColumn		
+KeyAssort.Model.AutomaticPositionsCheck	Scheduler	RunTasks	
+
+## KeyAssort.Model.ClusteringSettings  (3 types)
+KeyAssort.Model.ClusteringSettings	ClusteringDialogModel		
+KeyAssort.Model.ClusteringSettings	ClusteringSettingsDialog	ShowForm	
+KeyAssort.Model.ClusteringSettings	ClusteringType		
+
+## KeyAssort.Model.CollectPositions  (9 types)
+KeyAssort.Model.CollectPositions	CheckPositions	ShowForm	
+KeyAssort.Model.CollectPositions	CollectPositions	ShowForm, SaveColumnSettingsToProject	
+KeyAssort.Model.CollectPositions	ColumnPosition	NewNameIn, CreateNewColumn, DuplicateColumn, UpdateFullName, GetNameTabForExport, GetColumnFullName, Equal	
+KeyAssort.Model.CollectPositions	DeleteOldPositions	ShowForm	
+KeyAssort.Model.CollectPositions	ParsingServicesEnum		
+KeyAssort.Model.CollectPositions	PositionData		
+KeyAssort.Model.CollectPositions	PositionsChangesChart	ShowForm	
+KeyAssort.Model.CollectPositions	UrlMatchModeEnum		
+KeyAssort.Model.CollectPositions	UrlMatchModeEnumExtensions	ToFriendlyString	
+
+## KeyAssort.Model.CollectingListStopWords  (1 types)
+KeyAssort.Model.CollectingListStopWords	StopWordsCollectingList	GetListTabs, GetListPhrases, ShowForm	
+
+## KeyAssort.Model.ColumnSettings  (6 types)
+KeyAssort.Model.ColumnSettings	ColumnKA		
+KeyAssort.Model.ColumnSettings	ColumnOperationsEnum		
+KeyAssort.Model.ColumnSettings	ColumnSettings	ColumnsRebuildAll, ColumnsDeleteAll, SaveColumnSettings, ShowForm, NormalizeColumnOrder, GetColumnKA, AddColumn, AddAndDisplaysColumn, RemoveColumn, CopyColumn, CreateOrUpdateColumnInAllTabs, GetColumnSettingsByTabId, ColumnExists	
+KeyAssort.Model.ColumnSettings	ColumnTypeEnum		
+KeyAssort.Model.ColumnSettings	ColumnsSettingsByTabs		
+KeyAssort.Model.ColumnSettings	SearchAreaEnumExtensions	ToFriendlyString	
+
+## KeyAssort.Model.Find  (15 types)
+KeyAssort.Model.Find	FindParams		
+KeyAssort.Model.Find	FindReplace	ShowForm, RegularExpression, SerchNextDataClear, CalculateCount, SearchNext, SelectAllTextItems, SerchAllTextItems, ReplaceOnePhrase, SerchAll, SelectItems, SelectItem, ClearSelectedTextItemsAll, SerchNextReplace, ReplaceAllAsync	
+KeyAssort.Model.Find	replaceAllList		
+KeyAssort.Model.Find	Found		
+KeyAssort.Model.Find	FoundReturn		
+KeyAssort.Model.Find	ReplaceAllData		
+KeyAssort.Model.Find	ReplaceAllDataReturn		
+KeyAssort.Model.Find	SearchAreaEnum		
+KeyAssort.Model.Find	SearchAreaEnumExtensions	ToFriendlyString	
+KeyAssort.Model.Find	SearchModeEnum		
+KeyAssort.Model.Find	SearchModeEnumExtensions	ToFriendlyString	
+KeyAssort.Model.Find	SearchTabsEnum		
+KeyAssort.Model.Find	SearchTabsEnumExtensions	ToFriendlyString	
+KeyAssort.Model.Find	WordsModeEnum		
+KeyAssort.Model.Find	WordsModeEnumExtensions	ToFriendlyString	
+
+## KeyAssort.Model.GeoDependency  (7 types)
+KeyAssort.Model.GeoDependency	EventParserArgs		
+KeyAssort.Model.GeoDependency	GeoDependency	ShowForm	
+KeyAssort.Model.GeoDependency	GeoDependencyGoogle	ShowForm, SaveGeoDependencyParsingDataToProject, TextEditChanged, RegionGoogleOpenForm	
+KeyAssort.Model.GeoDependency	GeoDependencyGoogleControl	chkbSaveData_UnChecked	
+KeyAssort.Model.GeoDependency	GeoDependencyYandex	ShowForm, TextEditChanged, RegionYandexOpenForm, SaveGeoDependencyParsingDataToProject	
+KeyAssort.Model.GeoDependency	GeoDependencyYandexControl	chkbSaveData_UnChecked	
+KeyAssort.Model.GeoDependency	IGeoDependencyControl	chkbSaveData_UnChecked	
+
+## KeyAssort.Model.Helpers  (2 types)
+KeyAssort.Model.Helpers	ComboboxItem	ToString	
+KeyAssort.Model.Helpers	ComboboxItemEnum`1		
+
+## KeyAssort.Model.ImplicitDuplicates  (7 types)
+KeyAssort.Model.ImplicitDuplicates	ImplDuplTab	DeleteFromTab, AddRowsToBuffer, RefreshTab, SmartSelect_click, LoadStatisticAsync, LeftTreeCreateAsync	
+KeyAssort.Model.ImplicitDuplicates	ImplicitDuplicates	SetStatusText, SetProgressBarStyle, SetProgressBarMinMax, SetProgressBarValue, ShowForm, RefreshImplDuplTab, SerchData, SerchAllTextItemsImplDuplLemma, SerchAllTextItemsImplDupl, SelectFindedItems, RemovingExceptionWords, FindingImplicitDuplicates, PhraseIDInClastersAndRestree	
+KeyAssort.Model.ImplicitDuplicates	SearchAreaEnumExtensions	ToFriendlyString	
+KeyAssort.Model.ImplicitDuplicates	TabIDParams		
+KeyAssort.Model.ImplicitDuplicates	WordFormEnum		
+KeyAssort.Model.ImplicitDuplicates	WordImpDupl		
+KeyAssort.Model.ImplicitDuplicates	WordImpDuplParams		
+
+## KeyAssort.Model.Logs  (2 types)
+KeyAssort.Model.Logs	Log	LogMessageToFile, ShowLogFormAsync	
+KeyAssort.Model.Logs	LogItem		
+
+## KeyAssort.Model.Notifications  (4 types)
+KeyAssort.Model.Notifications	Notice		
+KeyAssort.Model.Notifications	NoticeClient	Dispose, GetNotificationsFromServer	
+KeyAssort.Model.Notifications	NoticeManager	GetNotViewdNotificationsAsync, ShowFormListNotice, CloseNotice	
+KeyAssort.Model.Notifications	NoticeRecipientEnum		
+
+## KeyAssort.Model.ProgressBars  (3 types)
+KeyAssort.Model.ProgressBars	IProgressBarManager	SetMinMax, UpdateValue, AddProgressBar, DisposeControl, SetStatusCollectionCompleted	
+KeyAssort.Model.ProgressBars	ProgressBarManager	AddProgressBar, SetMinMax, UpdateValue, DisposeControl, SetStatusCollectionCompleted	
+KeyAssort.Model.ProgressBars	ProgressBars	CreateForm, ShowForm, AddProgressBar, DisposeForm	
+
+## KeyAssort.Model.ProjectDBInfo  (2 types)
+KeyAssort.Model.ProjectDBInfo	IndexProperty		
+KeyAssort.Model.ProjectDBInfo	TableColunmProperty		
+
+## KeyAssort.Model.StopWords  (9 types)
+KeyAssort.Model.StopWords	DependWordForm		
+KeyAssort.Model.StopWords	FoundClusters		
+KeyAssort.Model.StopWords	MyStem	LemmatizeWordsWithMyStem, SelectAllImplDuplLemma, SelectAllTextItemsLemma, ConverWordsInMyStem, Wait_mystem, CreateInputFile, ConvertString, LoadDataFromResultFile, LoadDataFromResultFileImpDupl	
+KeyAssort.Model.StopWords	PhrasesAndIDs		
+KeyAssort.Model.StopWords	StopWords	ShowForm, GetAllTabs, SearchData, SerchAllTextItemsStopWords, SerchAllTextItemsStopWordsLemma, RefreshStopWordsTab, SelectFindedItems	
+KeyAssort.Model.StopWords	StopWordsControl	GetParamsValues	
+KeyAssort.Model.StopWords	StopWordsTab	RefreshTab, LoadStatisticAsync, LeftTreeCreateAsync, DeleteFromTab, AddRowsToBuffer	
+KeyAssort.Model.StopWords	TabControlParams	WordsFilter	
+KeyAssort.Model.StopWords	Word		
+
+## KeyAssort.Model.StopWords.Interfaces  (1 types)
+KeyAssort.Model.StopWords.Interfaces	ILemma	SelectAllTextItemsLemma, SelectAllImplDuplLemma	
+
+## KeyAssort.Model.StopWordsCollectingList  (4 types)
+KeyAssort.Model.StopWordsCollectingList	StopWordsCollectingParams		
+KeyAssort.Model.StopWordsCollectingList	TabComboItem		
+KeyAssort.Model.StopWordsCollectingList	WholeOrPartEnum		
+KeyAssort.Model.StopWordsCollectingList	WholeOrPartExtensions	ToFriendlyString	
+
+## KeyAssort.Model.Trash  (2 types)
+KeyAssort.Model.Trash	Trash	RefreshTab, Add, RefreshTrash, ShowForm, SetStatusText, Restore	
+KeyAssort.Model.Trash	TrashItem		
+
+## KeyAssort.Params  (7 types)
+KeyAssort.Params	DataCollectionSettings	Clone, GetNumberThreadsXMLRiver	
+KeyAssort.Params	Parameter`1	SetValue, GetValue, SaveToDb, SaveToProjectDb, SetValueFromGlobalSettings, SetValueFromProjectSettings, ToString, Clone	
+KeyAssort.Params	PhraseParsingResult		
+KeyAssort.Params	WSTypes		
+KeyAssort.Params	WSWordsParams	IsFrequencyInRange, Clone	
+KeyAssort.Params	WordstatColumnEnum		
+KeyAssort.Params	WordstatColumnEnumExtensions	ToFriendlyString	
+
+## KeyAssort.Parsing  (21 types)
+KeyAssort.Parsing	CollectParsingProcess		
+KeyAssort.Parsing	CollectionParameters		
+KeyAssort.Parsing	ConnectionHelper	GetMaxTotalXMLRiverThreads, EnsureXMLRiverConnectionLimit	
+KeyAssort.Parsing	DomainsYandexEnum		
+KeyAssort.Parsing	IParser		
+KeyAssort.Parsing	MoreLessExtensions	ToFriendlyString	
+KeyAssort.Parsing	ParsingElement		
+KeyAssort.Parsing	ParsingName		
+KeyAssort.Parsing	ParsingResult		
+KeyAssort.Parsing	ParsingTask	Clone	
+KeyAssort.Parsing	ParsingTasksController	SetProgressBarAddMinMax, SetProgressBarMinMax, DisposeControlOnProgresBars, SetStatusCollectionCompleted, AddProgressBarValue, SetProgressBarStyle, SetStatusLabelAnticaptchaText, CountPhrasesWithUrls, IsTaskInList, StopTasks, AddNewTaskPositions, AddNewTask, AddNewProgessBar, ExecuteCollectionQueue, GroupColumnsToEvents, StopProcess	
+KeyAssort.Parsing	ParsingYxmlElementGeoDependence		
+KeyAssort.Parsing	PooledConnection		
+KeyAssort.Parsing	ProgressBarEventArgs		
+KeyAssort.Parsing	ProgressBarMinMax		
+KeyAssort.Parsing	Proxy	Refresh, UpdateProxy, ClearProxyStat	
+KeyAssort.Parsing	SelectTabsCollectingDataEnum		
+KeyAssort.Parsing	SocksConnectionPool	Rent, Return, Discard, CreateProxyClient	
+KeyAssort.Parsing	TypeOfDataCollection		
+KeyAssort.Parsing	TypeOfDataCollectionExtensions	ToFriendlyString	
+KeyAssort.Parsing	URLCollectingPosition		
+
+## KeyAssort.Parsing.CollectPhrases  (5 types)
+KeyAssort.Parsing.CollectPhrases	Parser	LogMessageToFile, SetStatusLabelXMLRiverBalance, SetStatusToolTipText, SetStatusText, HideProgressBar, PanelTopSetEnabled, SetProgressBarMinMax, SetProgressBarValue, RefreshTab, SaveResult	
+KeyAssort.Parsing.CollectPhrases	ParsingController	LogMessageToFile, SetStatusLabelXMLRiverBalance, SetStatusToolTipText, SetStatusText, HideProgressBar, PanelTopSetEnabled, SetProgressBarMinMax, SetProgressBarValue, RefreshTab, StartTipsParser, StartRelatedSearchesr, ShowForm	
+KeyAssort.Parsing.CollectPhrases	PhraseContainer		
+KeyAssort.Parsing.CollectPhrases	PhraseHelper	CountPages, GetQueryList	
+KeyAssort.Parsing.CollectPhrases	TabsPhrases		
+
+## KeyAssort.Parsing.CollectPhrases.RelatedSearches  (1 types)
+KeyAssort.Parsing.CollectPhrases.RelatedSearches	RelatedSearchesParser	GetPhrases, Start	
+
+## KeyAssort.Parsing.CollectPhrases.Tips  (1 types)
+KeyAssort.Parsing.CollectPhrases.Tips	TipsParser	GetPhrases, Start	
+
+## KeyAssort.Parsing.CollectPhrases.Tips.Google  (1 types)
+KeyAssort.Parsing.CollectPhrases.Tips.Google	TipsParserGoogle		
+
+## KeyAssort.Parsing.CollectPhrases.Tips.Yandex  (1 types)
+KeyAssort.Parsing.CollectPhrases.Tips.Yandex	TipsParserYandex		
+
+## KeyAssort.Parsing.Dialogs  (3 types)
+KeyAssort.Parsing.Dialogs	ReParsingSearchSystemsEnum		
+KeyAssort.Parsing.Dialogs	frmDialogSelectTabDataCollect	TabsForCollect, Init	
+KeyAssort.Parsing.Dialogs	frmReParsingDialog		
+
+## KeyAssort.Parsing.RelatedSearches.Google  (1 types)
+KeyAssort.Parsing.RelatedSearches.Google	RelatedSearchesParserGoogle		
+
+## KeyAssort.Parsing.RelatedSearches.Yandex  (1 types)
+KeyAssort.Parsing.RelatedSearches.Yandex	RelatedSearchesParserYandex		
+
+## KeyAssort.Parsing.SERP  (4 types)
+KeyAssort.Parsing.SERP	DataRowStruct		
+KeyAssort.Parsing.SERP	ParsingData		
+KeyAssort.Parsing.SERP	ParsingTypeEnum		
+KeyAssort.Parsing.SERP	SERPParser	LogMessageToFile, SetStatusLabelAnticaptchaText, SetStatusLabelXMLRiverBalance, SetStatusToolTipText, SetStatusText, CountPhrasesWithUrlsAsync, HideProgressBar, PanelTopSetEnabled, SetProgressBarMinMax, SetProgressBarValue, DisposeControlOnProgresBars, SetStatusCollectionCompleted, RefreshTab, CollectionUrlsTab, GetAdditionalData, RemoveGeoDependencyPercentLeftTab, RemoveGeoDependencyPercentRightTab, RefreshStatusPanel, GetBalanceAntigate, GetValue, RemoveExcessInString	
+
+## KeyAssort.Parsing.SERP.Google  (3 types)
+KeyAssort.Parsing.SERP.Google	DevicesGoogleEnum		
+KeyAssort.Parsing.SERP.Google	DevicesGoogleEnumExtensions	ToFriendlyString	
+KeyAssort.Parsing.SERP.Google	GoogleParser	SetGeoMatcheInLeftTab, AddToResultRowsListByPhrase	
+
+## KeyAssort.Parsing.SERP.Yandex  (8 types)
+KeyAssort.Parsing.SERP.Yandex	BaseRequestResponse		
+KeyAssort.Parsing.SERP.Yandex	DevicesYandexRiverEnum		
+KeyAssort.Parsing.SERP.Yandex	DevicesYandexRiverEnumExtensions	ToFriendlyString	
+KeyAssort.Parsing.SERP.Yandex	DevicesYandexXMLEnum		
+KeyAssort.Parsing.SERP.Yandex	DevicesYandexXMLEnumExtensions	ToFriendlyString	
+KeyAssort.Parsing.SERP.Yandex	YandexLiveParser		
+KeyAssort.Parsing.SERP.Yandex	YandexParser	SetGeoMatchesInLeftTab, AddToResultRowsListByPhrase	
+KeyAssort.Parsing.SERP.Yandex	YandexXMLParser		
+
+## KeyAssort.Parsing.SERP.Yandex.YandexSearchAPI  (3 types)
+KeyAssort.Parsing.SERP.Yandex.YandexSearchAPI	GeoDependenceParser	ParseGeoDependence	
+KeyAssort.Parsing.SERP.Yandex.YandexSearchAPI	ParsingYxmlElement		
+KeyAssort.Parsing.SERP.Yandex.YandexSearchAPI	YandexXMLDelayedParser		
+
+## KeyAssort.Parsing.Wordstat  (3 types)
+KeyAssort.Parsing.Wordstat	DeviceWordstatExtensions	ToFriendlyString, Value	
+KeyAssort.Parsing.Wordstat	DevicesWordstat		
+KeyAssort.Parsing.Wordstat	ParsingTasksControllerWordstat	ExecuteCollectionQueue	
+
+## KeyAssort.Parsing.Wordstat.Freq  (4 types)
+KeyAssort.Parsing.Wordstat.Freq	WordstatFreqParsers	LogMessageToFile, SetStatusLabelAnticaptchaText, SetStatusLabelXMLRiverBalance, SetStatusToolTipText, SetStatusText, CalcCollectedWS, HideProgressBar, PanelTopSetEnabled, SetProgressBarMinMax, DisposeControlOnProgresBars, SetStatusCollectionCompleted, SetProgressBarValue, RefreshTab, SetVisibleStatusLabelWordstat, StartCollect, CollectWS, RefreshStatusPanel	
+KeyAssort.Parsing.Wordstat.Freq	dataRowStruct		
+KeyAssort.Parsing.Wordstat.Freq	WordstatFrequencyColumnsParams	GetAllParamFields	
+KeyAssort.Parsing.Wordstat.Freq	frmWordstatInit	Init	
+
+## KeyAssort.Parsing.Wordstat.Words  (6 types)
+KeyAssort.Parsing.Wordstat.Words	PhraseParse	ToString, GetRootPhrase	
+KeyAssort.Parsing.Wordstat.Words	TabsWSWords		
+KeyAssort.Parsing.Wordstat.Words	WordStatValues		
+KeyAssort.Parsing.Wordstat.Words	WordstatWordsParser	LogMessageToFile, SetStatusLabelXMLRiverBalance, SetStatusToolTipText, SetStatusText, HideProgressBar, PanelTopSetEnabled, SetProgressBarMinMax, SetProgressBarValue, RefreshTab, Start, GetWSWordsNew	
+KeyAssort.Parsing.Wordstat.Words	WordstatWordsParsingProcess		
+KeyAssort.Parsing.Wordstat.Words	frmWordstatWords		
+
+## KeyAssort.Properties  (2 types)
+KeyAssort.Properties	Resources		
+KeyAssort.Properties	Settings		
+
+## KeyAssort.Regions  (4 types)
+KeyAssort.Regions	RegionGoogle		
+KeyAssort.Regions	RegionWordstat		
+KeyAssort.Regions	RegionYandex	GetNameRegion	
+KeyAssort.Regions	Region`1	GetRegions, UncheckAllRegions, SetChecked, GetRegionById, GetParentRegion	
+
+## KeyAssort.Security  (2 types)
+KeyAssort.Security	Encryptor	Encrypt, Decrypt	
+KeyAssort.Security	LicenseData		
+
+## KeyAssort.UndoRedo  (7 types)
+KeyAssort.UndoRedo	ClustersUndo		
+KeyAssort.UndoRedo	ParValueImpUndo		
+KeyAssort.UndoRedo	PhrasesUndo		
+KeyAssort.UndoRedo	ResTableUndo		
+KeyAssort.UndoRedo	TabsUndo		
+KeyAssort.UndoRedo	UndoElement		
+KeyAssort.UndoRedo	UndoRedoMain	StartAction, FinishAction, Undo, Redo, Init, AddPhrases, AddClusters, AddResTree, AddAllNewPhrases, AddAllNewResTable, AddAllNewClusters, AddParValueImp, AddTabs	
+
+## KeyAssort.Utils  (14 types)
+KeyAssort.Utils	FileHelpers	TestFileAcces	
+KeyAssort.Utils	InstallStatus		
+KeyAssort.Utils	Reinstaller	CheckForUpdates	
+KeyAssort.Utils	EnumWindowsCallbackDelegate	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.Utils	FLASHWINFO		
+KeyAssort.Utils	StringHelpers	Base64Encode, Base64Decode	
+KeyAssort.Utils	UiHangEvent		
+KeyAssort.Utils	UiHangLog	Append	
+KeyAssort.Utils	UiHangTracker	OnProbe	
+KeyAssort.Utils	UiHangWatchdog	Start	
+KeyAssort.Utils	UiPost	Run	
+KeyAssort.Utils	UrlUtils	GetDomenFromURL, RemoveProtocolFromUrl	
+KeyAssort.Utils	Utils	SetNumberFormat, getCPUID, ReorderArray, GetTopFromString, GetSearchResultsByPhrase, Is64Bit, BackupSettingsSDF, RestoreSettingsSDF, MoveSettingsDBToLocalApplicationData, DownloadFireFoxAsync, ResizeImageList, ResizeImage, LeaveOnlyNumbers, IsFileSQLiteDB, RemoveSpecificQueryFromUrl, IsValidUrl	
+KeyAssort.Utils	FileInfoFF		
+
+## KeyAssort.VersionUpdate  (3 types)
+KeyAssort.VersionUpdate	ProjectUpdateCE	Update, UpdateVersionUrls, UpdateVersionUrls_2018, FillDbProject	
+KeyAssort.VersionUpdate	Updater	CheckUpdates, CreateDbProject, FillDbProject, CheckUpdatesKeyAssort	
+KeyAssort.VersionUpdate	UpdaterCE	DbSetupExists_MSSQLCE	
+
+## KeyAssort.View  (33 types)
+KeyAssort.View	FrmColumnSettings		
+KeyAssort.View	frmChartChanges		
+KeyAssort.View	frmCheckPositions		
+KeyAssort.View	frmClusteringSettings	UploadDataToForm, LoadDataFromForm	
+KeyAssort.View	frmCollectionPositionSettings	OnSaveColumnSettingsDataToProject	
+KeyAssort.View	frmDeleteOldPositions		
+KeyAssort.View	frmFindReplace	DeletePhrases, CreateTable	
+KeyAssort.View	_Calculate	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.View	_ClearSelectedText	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.View	_ReplaceAllAsync	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.View	_ReplaceOnePhrase	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.View	_SearchAll	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.View	_SearchAllTextItems	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.View	_SearchNext	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.View	_SearchNextDataClear	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.View	_SearchNextReplace	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.View	_SelectItem	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.View	frmGeoDependency	StartParsingTwoRegions	
+KeyAssort.View	frmImplicitDuplicates	GetParamsValues	
+KeyAssort.View	frmInformationPositions		
+KeyAssort.View	frmLog		
+KeyAssort.View	frmNotifications		
+KeyAssort.View	frmProgressBars	FindControl, AddProgressBar, SetFormLocation, ShowForm	
+KeyAssort.View	frmRegionSelect		
+KeyAssort.View	frmStopWords		
+KeyAssort.View	_SerchAllTextItemsStopWords	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.View	_SerchAllTextItemsStopWordsLemma	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.View	_mystemTransform	Invoke, BeginInvoke, EndInvoke	
+KeyAssort.View	frmStopWordsCollectingList	SetDataToCombobox, CreateListStopWords	
+KeyAssort.View	frmTargetURLOnePhrase	TargetURLSaved, CorrectnessTargetURL	
+KeyAssort.View	frmTipsCollector	GetParsingParams, GetPhraseTips	
+KeyAssort.View	frmTrash	Restore, RemoveAll, SetObjects	
+KeyAssort.View	frmWRegions`1		
+
+## KeyAssort.View.Dialogs  (1 types)
+KeyAssort.View.Dialogs	frmGetTextValueDialog		
+
+## KeyAssort.View.Helpers  (2 types)
+KeyAssort.View.Helpers	DropdownMenuClass	HorizontalMenu, VerticalMenu, CollapseAllVerticalMenu, ExpandVerticalMenu, CollapseVerticalMenu, ChangeVerticalMenuState	
+KeyAssort.View.Helpers	DropdownMenuEnum		
+
+## KeyAssort.XMLRiver  (4 types)
+KeyAssort.XMLRiver	ExceptionsXMLRiver		
+KeyAssort.XMLRiver	RiverApiClient	GetData	
+KeyAssort.XMLRiver	Services		
+KeyAssort.XMLRiver	XMLRiver	ValidateUrl, GetProxyYandex, GetProxyGoogle, GetBalance, ParsingXMLRiverURL, ExistXMLRiverClient, GetAllowedThreadsXMLRiver	

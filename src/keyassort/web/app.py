@@ -30,12 +30,13 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from fastapi import Depends, FastAPI, Form, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from keyassort.clustering import ClusterEngine, apply_clusters
 from keyassort.kap import KapProject
 from keyassort.niche import NicheAnalysis
 
@@ -416,6 +417,154 @@ def _sort_phrases(phrases: list[dict[str, Any]], sort: str) -> list[dict[str, An
     return phrases
 
 
+def _volume_map(project: KapProject, tab: str) -> dict[int, tuple[float, float]]:
+    """Return ``{group_id: (volume_sum, volume_min)}`` for direct phrases."""
+    if tab == "clusters":
+        sql = (
+            "SELECT p.Cluster, COALESCE(SUM(v.P_N1), 0), COALESCE(MIN(v.P_N1), 0) "
+            "FROM Phrases p LEFT JOIN ParValueImp v ON v.ID = p.Id "
+            "GROUP BY p.Cluster"
+        )
+    else:
+        sql = (
+            "SELECT r.parentID, COALESCE(SUM(v.P_N1), 0), COALESCE(MIN(v.P_N1), 0) "
+            "FROM ResTable r LEFT JOIN ParValueImp v ON v.ID = r.PhraseID "
+            "WHERE r.isGroup = 0 GROUP BY r.parentID"
+        )
+    return {
+        int(row[0]): (float(row[1] or 0), float(row[2] or 0))
+        for row in project.connection.execute(sql)
+    }
+
+
+def _workspace_cluster_tree(project: KapProject) -> list[dict[str, Any]]:
+    """Return the visible cluster tree with strength and phrase counts."""
+    volumes = _volume_map(project, "clusters")
+    nodes: dict[int, dict[str, Any]] = {}
+    for cluster in project.clusters():
+        if not cluster.visible and cluster.id != -1:
+            continue
+        volume, min_volume = volumes.get(int(cluster.id), (0.0, 0.0))
+        nodes[int(cluster.id)] = {
+            "id": int(cluster.id),
+            "name": cluster.name,
+            "parent_id": int(cluster.parent_id),
+            "count": int(cluster.phrase_count),
+            "total": int(cluster.phrase_count),
+            "volume": volume,
+            "min_volume": min_volume,
+            "sort_order": int(cluster.sort_order),
+            "strength": int(cluster.strong_clustering),
+            "visible": bool(cluster.visible),
+            "language": "",
+            "vertical": "",
+            "children": [],
+        }
+    roots: list[dict[str, Any]] = []
+    for node in nodes.values():
+        parent = nodes.get(int(node["parent_id"]))
+        if parent is not None and parent is not node:
+            parent["children"].append(node)
+        else:
+            roots.append(node)
+
+    def total(node: dict[str, Any]) -> int:
+        own_count = int(node["count"])
+        own_min = float(node["min_volume"]) if own_count else 0.0
+        node["total"] = own_count + sum(total(child) for child in node["children"])
+        node["volume"] = float(node["volume"]) + sum(
+            float(child["volume"]) for child in node["children"]
+        )
+        candidates = [own_min] if own_count else []
+        candidates.extend(
+            float(child["min_volume"])
+            for child in node["children"]
+            if child["total"]
+        )
+        node["min_volume"] = min(candidates) if candidates else 0.0
+        return int(node["total"])
+
+    for root in roots:
+        total(root)
+    roots.sort(key=lambda node: (int(node["sort_order"]), int(node["id"])))
+    return roots
+
+
+def _workspace_result_tree(project: KapProject) -> list[dict[str, Any]]:
+    nodes = _tree(project, "results")
+    volumes = _volume_map(project, "results")
+
+    def decorate(items: list[dict[str, Any]]) -> tuple[int, float, float]:
+        total_count = 0
+        total_volume = 0.0
+        mins: list[float] = []
+        for node in items:
+            own_count = int(node.get("count") or 0)
+            own_volume, own_min = volumes.get(int(node["id"]), (0.0, 0.0))
+            child_count, child_volume, child_min = decorate(node.get("children") or [])
+            node["strength"] = 0
+            node["visible"] = True
+            node["vertical"] = node.get("vertical", "")
+            node["count"] = own_count
+            node["total"] = own_count + child_count
+            node["volume"] = float(own_volume) + float(child_volume)
+            candidates = [float(own_min)] if own_count else []
+            if child_count:
+                candidates.append(float(child_min))
+            node["min_volume"] = min(candidates) if candidates else 0.0
+            total_count += int(node["total"])
+            total_volume += float(node["volume"])
+            if node["min_volume"]:
+                mins.append(float(node["min_volume"]))
+        return total_count, total_volume, min(mins) if mins else 0.0
+
+    decorate(nodes)
+    return nodes
+
+
+def _workspace_stats(project: KapProject, tab: str) -> dict[str, int]:
+    stats = project.stats()
+    conn = project.connection
+    if tab == "clusters":
+        phrases = int(stats.get("cluster_phrases", 0))
+        collected = int(
+            conn.execute(
+                "SELECT count(DISTINCT s.id_phrase) FROM SprUrls s "
+                "JOIN Phrases p ON p.Id = s.id_phrase WHERE p.Cluster <> 0"
+            ).fetchone()[0]
+        )
+    else:
+        phrases = int(stats.get("phrases", 0))
+        collected = int(
+            conn.execute(
+                "SELECT count(DISTINCT s.id_phrase) FROM SprUrls s "
+                "JOIN ResTable r ON r.PhraseID = s.id_phrase AND r.isGroup = 0"
+            ).fetchone()[0]
+        )
+    return {"phrases": phrases, "collected": collected, "total": phrases}
+
+
+def _workspace_phrase_view(phrase: Any, metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    params = dict(getattr(phrase, "params", {}) or {})
+    if metadata:
+        params.update(metadata)
+    volume = getattr(phrase, "volume", None)
+    if volume is None:
+        volume = params.get("P_N1")
+    return {
+        "row_id": int(getattr(phrase, "row_id", 0) or 0),
+        "phrase_id": int(getattr(phrase, "phrase_id", 0) or 0),
+        "text": str(getattr(phrase, "text", "") or ""),
+        "group_id": int(getattr(phrase, "group_id", 0) or 0),
+        "sort_order": int(getattr(phrase, "sort_order", 0) or 0),
+        "volume": volume,
+        "language": getattr(phrase, "language", None) or params.get("P_S3", ""),
+        "vertical": params.get("P_S4", ""),
+        "competition": params.get("P_S1", ""),
+        "market": params.get("P_S2", ""),
+    }
+
+
 def _walk(nodes: Iterable[dict[str, Any]], depth: int = 0) -> Iterator[tuple[dict[str, Any], int]]:
     for node in nodes:
         yield node, depth
@@ -614,6 +763,8 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         asset_mtime = max(
             (STATIC_DIR / "app.css").stat().st_mtime,
             (STATIC_DIR / "app.js").stat().st_mtime,
+            (STATIC_DIR / "workspace.css").stat().st_mtime,
+            (STATIC_DIR / "workspace.js").stat().st_mtime,
         )
         app.state.asset_version = str(int(asset_mtime))
     except OSError:
@@ -666,6 +817,8 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
 
     @app.exception_handler(WebError)
     async def _handle_web_error(request: Request, exc: WebError):  # noqa: ANN202
+        if request.url.path.startswith("/api/"):
+            return JSONResponse({"error": exc.message}, status_code=exc.status)
         return project_error(request, exc)
 
     @app.exception_handler(StarletteHTTPException)
@@ -676,6 +829,8 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             405: "Метод не поддерживается",
         }
         detail = messages.get(exc.status_code) or str(exc.detail)
+        if request.url.path.startswith("/api/"):
+            return JSONResponse({"error": detail}, status_code=exc.status_code)
         return render(
             request,
             "error.html",
@@ -685,6 +840,8 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
 
     @app.exception_handler(Exception)
     async def _handle_unexpected(request: Request, exc: Exception):  # noqa: ANN202
+        if request.url.path.startswith("/api/"):
+            return JSONResponse({"error": _error_text(exc)}, status_code=400)
         return render(
             request,
             "error.html",
@@ -780,6 +937,17 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
     # -- overview ------------------------------------------------------------
 
     @app.get("/", response_class=HTMLResponse)
+    def workspace(request: Request):
+        return render(
+            request,
+            "workspace.html",
+            {
+                "active": "workspace",
+                "readonly": request.app.state.readonly,
+            },
+        )
+
+    @app.get("/overview", response_class=HTMLResponse)
     def overview(request: Request):
         project_path: Path = request.app.state.kap_path
         with _open(project_path, readonly=True) as project:
@@ -819,6 +987,216 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 "file_mtime": stat.st_mtime if stat else None,
             },
         )
+
+    # -- workspace API -------------------------------------------------------
+
+    @app.get("/api/workspace/tree")
+    def workspace_tree(request: Request, tab: str = "clusters"):
+        if tab not in TABS:
+            raise WebError(f"Неизвестная вкладка: {tab}", 400)
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            nodes = (
+                _workspace_cluster_tree(project)
+                if tab == "clusters"
+                else _workspace_result_tree(project)
+            )
+            stats = _workspace_stats(project, tab)
+        stats["groups"] = sum(1 for _node, _depth in _walk(nodes))
+        return {"tab": tab, "nodes": nodes, "stats": stats}
+
+    @app.get("/api/workspace/phrases")
+    def workspace_phrases(
+        request: Request,
+        tab: str = "clusters",
+        group_id: int = -1,
+        limit: int = 500,
+        offset: int = 0,
+        search: str = "",
+    ):
+        if tab not in TABS:
+            raise WebError(f"Неизвестная вкладка: {tab}", 400)
+        limit = max(1, min(int(limit or 500), 1000))
+        offset = max(0, int(offset or 0))
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            items = project.phrases(
+                int(group_id),
+                search.strip() or None,
+                limit,
+                offset,
+                tab=tab,
+            )
+            metadata: dict[int, dict[str, Any]] = {}
+            if tab == "clusters" and items:
+                ids = [int(item.phrase_id) for item in items]
+                marks = ",".join("?" * len(ids))
+                for row in project.connection.execute(
+                    "SELECT ID, P_N1, P_S1, P_S2, P_S3, P_S4 FROM ParValueImp "
+                    f"WHERE ID IN ({marks})",
+                    ids,
+                ):
+                    metadata[int(row[0])] = {
+                        "P_N1": row[1],
+                        "P_S1": row[2],
+                        "P_S2": row[3],
+                        "P_S3": row[4],
+                        "P_S4": row[5],
+                    }
+            phrases = [
+                _workspace_phrase_view(item, metadata.get(int(item.phrase_id)))
+                for item in items
+            ]
+            if search.strip():
+                total: int | None = None
+            elif tab == "clusters":
+                total = int(
+                    project.connection.execute(
+                        "SELECT count(*) FROM Phrases WHERE Cluster = ?",
+                        (int(group_id),),
+                    ).fetchone()[0]
+                )
+            else:
+                total = int(
+                    project.connection.execute(
+                        "SELECT count(*) FROM ResTable WHERE isGroup = 0 AND parentID = ?",
+                        (int(group_id),),
+                    ).fetchone()[0]
+                )
+        return {
+            "tab": tab,
+            "group_id": int(group_id),
+            "phrases": phrases,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @app.post("/api/workspace/cluster", dependencies=writable)
+    def workspace_cluster(
+        request: Request,
+        mode: str = Form("middle"),
+        strength: int = Form(3),
+        top_n: int = Form(10),
+        engine: str = Form("google"),
+    ):
+        if mode not in ("soft", "middle", "hard"):
+            raise WebError(f"Неизвестный режим кластеризации: {mode}", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            ids = [
+                int(row[0])
+                for row in project.connection.execute(
+                    "SELECT DISTINCT s.id_phrase FROM SprUrls s "
+                    "JOIN Phrases p ON p.Id = s.id_phrase WHERE s.Disabled = 0"
+                )
+            ]
+            if not ids:
+                return {"clusters": 0, "phrases": 0, "stats": _workspace_stats(project, "clusters")}
+            results = ClusterEngine(project).cluster(
+                ids,
+                mode=mode,
+                strength=max(1, int(strength)),
+                top_n=max(1, int(top_n)),
+                engine=engine if engine in ("yandex", "google") else None,
+            )
+            written = apply_clusters(project, results, replace=True)
+            stats = _workspace_stats(project, "clusters")
+            stats["groups"] = int(
+                project.connection.execute("SELECT count(*) FROM Clusters").fetchone()[0]
+            )
+        return {
+            "clusters": written["clusters"],
+            "phrases": written["phrases"],
+            "stats": stats,
+        }
+
+    # -- workspace writes (JSON, used by the dual-pane UI) -------------------
+
+    def _workspace_tab(tab: str) -> str:
+        if tab not in TABS:
+            raise WebError(f"Неизвестная вкладка: {tab}", 400)
+        return tab
+
+    @app.post("/api/workspace/groups", dependencies=writable)
+    def workspace_create_group(
+        request: Request,
+        name: str = Form(...),
+        parent_id: int = Form(0),
+        tab: str = Form("results"),
+    ):
+        tab = _workspace_tab(tab)
+        clean = name.strip()
+        if not clean:
+            raise WebError("Название группы не может быть пустым", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            new_id = _call(project.create_group, clean, int(parent_id), tab)
+        return {"id": int(new_id), "name": clean, "tab": tab}
+
+    @app.post("/api/workspace/groups/{group_id}/rename", dependencies=writable)
+    def workspace_rename_group(
+        request: Request,
+        group_id: int,
+        name: str = Form(...),
+        tab: str = Form("results"),
+    ):
+        tab = _workspace_tab(tab)
+        clean = name.strip()
+        if not clean:
+            raise WebError("Название группы не может быть пустым", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            _call(project.rename_group, int(group_id), clean, tab)
+        return {"ok": True, "id": int(group_id), "name": clean, "tab": tab}
+
+    @app.post("/api/workspace/groups/{group_id}/move", dependencies=writable)
+    def workspace_move_group(
+        request: Request,
+        group_id: int,
+        parent_id: int = Form(0),
+        tab: str = Form("results"),
+    ):
+        tab = _workspace_tab(tab)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            _call(project.move_group, int(group_id), int(parent_id), tab)
+        return {"ok": True, "id": int(group_id), "parent_id": int(parent_id), "tab": tab}
+
+    @app.post("/api/workspace/groups/{group_id}/delete", dependencies=writable)
+    def workspace_delete_group(
+        request: Request,
+        group_id: int,
+        recursive: int = Form(0),
+        tab: str = Form("results"),
+    ):
+        tab = _workspace_tab(tab)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            _call(project.delete_group, int(group_id), bool(recursive), tab)
+        return {"ok": True, "id": int(group_id), "tab": tab}
+
+    @app.post("/api/workspace/phrases", dependencies=writable)
+    def workspace_add_phrase(
+        request: Request,
+        group_id: int = Form(...),
+        text: str = Form(...),
+    ):
+        clean = text.strip()
+        if not clean:
+            raise WebError("Фраза не может быть пустой", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            row_id = _call(project.add_phrase, int(group_id), clean)
+        return {"ok": True, "row_id": int(row_id), "group_id": int(group_id), "text": clean}
+
+    @app.post("/api/workspace/phrases/{phrase_id}/move", dependencies=writable)
+    def workspace_move_phrase(
+        request: Request,
+        phrase_id: int,
+        group_id: int = Form(...),
+    ):
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            _call(project.move_phrase, int(phrase_id), int(group_id))
+        return {"ok": True, "row_id": int(phrase_id), "group_id": int(group_id)}
+
+    @app.post("/api/workspace/phrases/{phrase_id}/delete", dependencies=writable)
+    def workspace_delete_phrase(request: Request, phrase_id: int):
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            _call(project.delete_phrase, int(phrase_id))
+        return {"ok": True, "row_id": int(phrase_id)}
 
     # -- tree ----------------------------------------------------------------
 

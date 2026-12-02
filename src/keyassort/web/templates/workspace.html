@@ -1,0 +1,268 @@
+{% extends "base.html" %}
+{% block title %}Рабочее место{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="/static/workspace.css?v={{ asset_version }}">
+{% endblock %}
+{% block body_class %}workspace-body{% endblock %}
+{% block content %}
+<div class="ka-app" data-workspace data-readonly="{{ 'true' if readonly else 'false' }}">
+  <div class="ka-titlebar">
+    <span class="ka-logo" aria-hidden="true">K</span>
+    <span class="ka-title">KeyAssort <span class="ka-version">OSS</span></span>
+    <span class="ka-project" title="{{ kap_path }}">{{ kap_name }}</span>
+    <span class="ka-win-buttons" aria-hidden="true"><i>—</i><i>▢</i><i>×</i></span>
+  </div>
+
+  <div class="ka-ribbon" role="toolbar" aria-label="Лента команд">
+    <div class="ka-ribbon-group">
+      <div class="ka-ribbon-buttons">
+        <button type="button" class="ka-ribbon-btn" data-action="show-results">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 10h16M4 15h10M4 20h7"/></svg>
+          <span>Ключевые фразы</span>
+        </button>
+        <a class="ka-ribbon-btn" href="/overview">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+          <span>Статистика фраз</span>
+        </a>
+        <a class="ka-ribbon-btn" href="/niche">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m16.5 16.5 4 4"/></svg>
+          <span class="ka-serp">SERP</span>
+        </a>
+      </div>
+      <div class="ka-ribbon-label">Сбор данных</div>
+    </div>
+    <div class="ka-ribbon-group">
+      <div class="ka-ribbon-buttons">
+        <button type="button" class="ka-ribbon-btn" data-action="cluster">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M9 6h6M7.5 8.5 11 15M16.5 8.5 13 15"/></svg>
+          <span>Кластеризовать</span>
+        </button>
+        <a class="ka-ribbon-btn" href="/niche">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h11l-3-3M20 17H9l3 3"/></svg>
+          <span>Сравнить топы</span>
+        </a>
+      </div>
+      <div class="ka-ribbon-label">Кластеризация</div>
+    </div>
+    <div class="ka-ribbon-group">
+      <div class="ka-ribbon-buttons">
+        <a class="ka-ribbon-btn" href="/search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 18h10M17 4v16"/><circle cx="9" cy="14" r="3"/></svg>
+          <span>Найти/Заменить</span>
+        </a>
+        <a class="ka-ribbon-btn" href="/search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="12" height="12" rx="2"/><rect x="8" y="8" width="12" height="12" rx="2"/></svg>
+          <span>Неявные дубликаты</span>
+        </a>
+        <a class="ka-ribbon-btn" href="/settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M6 6l12 12"/></svg>
+          <span>Стоп-слова</span>
+        </a>
+        <a class="ka-ribbon-btn" href="/niche">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V8M9 20V4M14 20v-8M19 20V6"/></svg>
+          <span>Топ тематики</span>
+        </a>
+      </div>
+      <div class="ka-ribbon-label">Поиск и анализ</div>
+    </div>
+    <div class="ka-ribbon-spacer"></div>
+    <div class="ka-ribbon-meta">
+      <span class="ka-pill" data-readonly-pill hidden>Только чтение</span>
+    </div>
+  </div>
+
+  <div class="ka-menubar" role="menubar">
+    <div class="ka-menu" data-menu>
+      <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Файл</button>
+      <div class="ka-menu-list" role="menu">
+        <a role="menuitem" href="/overview">Обзор проекта</a>
+        <a role="menuitem" href="/export.csv">Экспорт CSV</a>
+        <a role="menuitem" href="/export.xlsx">Экспорт XLSX</a>
+        <span class="ka-menu-sep"></span>
+        <a role="menuitem" href="/settings">Настройки</a>
+      </div>
+    </div>
+    <div class="ka-menu" data-menu>
+      <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Сервис</button>
+      <div class="ka-menu-list" role="menu">
+        <button type="button" role="menuitem" data-action="cluster">Кластеризация…</button>
+        <a role="menuitem" href="/search">Поиск и замена</a>
+        <a role="menuitem" href="/niche">Топ тематики</a>
+        <a role="menuitem" href="/settings">Настройки сбора</a>
+      </div>
+    </div>
+    <div class="ka-menu" data-menu>
+      <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Вид</button>
+      <div class="ka-menu-list" role="menu">
+        <button type="button" role="menuitem" data-action="expand-all">Развернуть всё</button>
+        <button type="button" role="menuitem" data-action="collapse-all">Свернуть всё</button>
+        <span class="ka-menu-sep"></span>
+        <button type="button" role="menuitem" data-action="refresh">Обновить</button>
+      </div>
+    </div>
+    <div class="ka-menu" data-menu>
+      <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Справка</button>
+      <div class="ka-menu-list" role="menu">
+        <button type="button" role="menuitem" data-action="about">О программе</button>
+        <a role="menuitem" href="/overview">Состояние проекта</a>
+      </div>
+    </div>
+    <span class="ka-menubar-spacer"></span>
+    <span class="ka-menubar-hint" data-global-status>Готово.</span>
+  </div>
+
+  <div class="ka-workspace">
+    <section class="ka-pane" data-pane="clusters" aria-label="Кластеры">
+      <div class="ka-pane-toolbar">
+        <span class="ka-pane-title">Кластеры</span>
+        <input type="search" class="ka-filter" data-filter="clusters" placeholder="Содержит…" aria-label="Фильтр кластеров">
+        <button type="button" class="ka-icon-btn" data-action="filter" data-tab="clusters" title="Применить фильтр">▽</button>
+        <button type="button" class="ka-icon-btn" data-action="expand-all" data-tab="clusters" title="Развернуть всё">⊞</button>
+        <button type="button" class="ka-icon-btn" data-action="collapse-all" data-tab="clusters" title="Свернуть всё">⊟</button>
+        <span class="ka-toolbar-sep"></span>
+        <button type="button" class="ka-icon-btn" data-action="new-group" data-tab="clusters" title="Создать группу">＋</button>
+        <button type="button" class="ka-icon-btn" data-action="rename" data-tab="clusters" title="Переименовать">✎</button>
+        <button type="button" class="ka-icon-btn ka-danger" data-action="delete" data-tab="clusters" title="Удалить">🗑</button>
+      </div>
+      <div class="ka-grid-head ka-grid-clusters" role="row">
+        <span class="ka-col-name">Кластер / Фраза</span>
+        <span class="ka-col-num">кол-во</span>
+        <span class="ka-col-num">Σ</span>
+        <span class="ka-col-num">min</span>
+        <span class="ka-col-num">сила</span>
+        <span class="ka-col-lang">Language</span>
+        <span class="ka-col-vert">Vertical</span>
+      </div>
+      <div class="ka-table" data-table="clusters" role="tree" tabindex="0"></div>
+      <div class="ka-pane-status">
+        <span data-status="clusters">Фраз/групп: —</span>
+        <span data-collected="clusters">Собрано данных: —</span>
+        <span class="ka-spacer"></span>
+        <span class="ka-zoom"><button type="button" class="ka-icon-btn" data-zoom="-1" title="Мельче">−</button><span data-zoom-value>100%</span><button type="button" class="ka-icon-btn" data-zoom="1" title="Крупнее">+</button></span>
+      </div>
+    </section>
+
+    <div class="ka-splitter" role="separator" aria-orientation="vertical" aria-label="Изменить ширину панелей"></div>
+
+    <section class="ka-pane" data-pane="results" aria-label="Группы результатов">
+      <div class="ka-pane-toolbar">
+        <span class="ka-pane-title">Группы</span>
+        <input type="search" class="ka-filter" data-filter="results" placeholder="Содержит…" aria-label="Фильтр групп">
+        <button type="button" class="ka-icon-btn" data-action="filter" data-tab="results" title="Применить фильтр">▽</button>
+        <button type="button" class="ka-icon-btn" data-action="expand-all" data-tab="results" title="Развернуть всё">⊞</button>
+        <button type="button" class="ka-icon-btn" data-action="collapse-all" data-tab="results" title="Свернуть всё">⊟</button>
+        <span class="ka-toolbar-sep"></span>
+        <button type="button" class="ka-icon-btn" data-action="new-group" data-tab="results" title="Создать группу">＋</button>
+        <button type="button" class="ka-icon-btn" data-action="rename" data-tab="results" title="Переименовать">✎</button>
+        <button type="button" class="ka-icon-btn ka-danger" data-action="delete" data-tab="results" title="Удалить">🗑</button>
+        <button type="button" class="ka-icon-btn" data-action="add-phrase" data-tab="results" title="Добавить фразу">≡＋</button>
+      </div>
+      <div class="ka-grid-head ka-grid-results" role="row">
+        <span class="ka-col-name">Группа / Фраза</span>
+        <span class="ka-col-num">кол-во</span>
+        <span class="ka-col-num">Σ</span>
+        <span class="ka-col-num">min</span>
+        <span class="ka-col-lang">Language</span>
+        <span class="ka-col-vert">Vertical</span>
+      </div>
+      <div class="ka-table" data-table="results" role="tree" tabindex="0"></div>
+      <div class="ka-pane-status">
+        <span data-status="results">Фраз/групп: —</span>
+        <span data-collected="results">Собрано данных: —</span>
+        <span class="ka-spacer"></span>
+        <span class="ka-zoom"><button type="button" class="ka-icon-btn" data-zoom="-1" title="Мельче">−</button><span data-zoom-value>100%</span><button type="button" class="ka-icon-btn" data-zoom="1" title="Крупнее">+</button></span>
+      </div>
+    </section>
+  </div>
+
+  <div class="ka-bottom">
+    <div class="ka-engines" role="group" aria-label="Поисковая система">
+      <button type="button" class="ka-engine active" data-engine="google">Google</button>
+      <button type="button" class="ka-engine" data-engine="yandex">Yandex</button>
+    </div>
+    <span class="ka-bottom-sep"></span>
+    <span data-total-collected>Собрано всего: —</span>
+    <span class="ka-bottom-sep"></span>
+    <span>Баланс XMLRiver: —</span>
+    <span class="ka-spacer"></span>
+    <span data-ready>Готово.</span>
+  </div>
+
+  <div class="ka-overlay" data-modal="cluster" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-cluster-title">
+      <div class="ka-dialog-head"><span id="ka-cluster-title">Кластеризация по топам</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <label>Режим
+          <select name="mode">
+            <option value="soft">Мягкая</option>
+            <option value="middle" selected>Средняя</option>
+            <option value="hard">Жёсткая</option>
+          </select>
+        </label>
+        <label>Сила связи
+          <input type="number" name="strength" min="1" max="10" value="3">
+        </label>
+        <label>Глубина топа
+          <input type="number" name="top_n" min="1" max="50" value="10">
+        </label>
+        <label>Поисковая система
+          <select name="engine">
+            <option value="google">Google</option>
+            <option value="yandex">Yandex</option>
+          </select>
+        </label>
+        <p class="ka-hint">Используется собранная поисковая выдача. Текущие кластеры будут заменены.</p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Отмена</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="cluster">Кластеризовать</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="prompt" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-prompt-title">
+      <div class="ka-dialog-head"><span id="ka-prompt-title" data-prompt-title>Группа</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <label data-prompt-label>Название
+          <input type="text" name="value" data-prompt-input autocomplete="off">
+        </label>
+        <p class="ka-hint" data-prompt-hint></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Отмена</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="prompt">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="delete" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-delete-title">
+      <div class="ka-dialog-head"><span id="ka-delete-title">Удаление</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <p data-delete-text>Удалить выбранный элемент?</p>
+        <label class="ka-check"><input type="checkbox" data-delete-recursive> вместе с подгруппами и фразами</label>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Отмена</button>
+        <button type="button" class="ka-btn ka-btn-danger" data-confirm="delete">Удалить</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="about" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-about-title">
+      <div class="ka-dialog-head"><span id="ka-about-title">О программе</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <p><strong>KeyAssort OSS</strong> — открытая реализация рабочего места KeyAssort.</p>
+        <p class="ka-hint">Формат проекта: KeyAssort 3.2.5 (.kap, SQLite). Интерфейс работает локально и не отправляет данные наружу.</p>
+        <p class="ka-hint">Проект: <span class="mono">{{ kap_path }}</span></p>
+      </div>
+      <div class="ka-dialog-foot"><button type="button" class="ka-btn ka-btn-primary" data-close>Закрыть</button></div>
+    </div>
+  </div>
+
+  <div class="ka-context" data-context hidden role="menu"></div>
+</div>
+<script src="/static/workspace.js?v={{ asset_version }}" defer></script>
+{% endblock %}

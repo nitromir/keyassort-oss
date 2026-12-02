@@ -6,7 +6,7 @@ Date: 2026-12-02. This supersedes the implementation-status counts in
 
 ## Verification
 
-- Full suite: **277 passed, 1 skipped** (`PYTHONPATH=src python -m pytest -o addopts="" -q`).
+- Full suite: **285 passed, 1 skipped** (`PYTHONPATH=src python -m pytest -o addopts="" -q`).
 - KeyAssort 3.2.5 opened a project written by our clustering path
   (`cluster-test3.kap`): 1,614 visible clusters, strength 3, no error dialog,
   no repair prompt. The file was opened after our P0 indexes were added.
@@ -28,7 +28,7 @@ Date: 2026-12-02. This supersedes the implementation-status counts in
 | Collection | `collect.py` | `test_collect.py` | XMLRiver SERP/Wordstat/suggestions, proxy transport, captcha detection, stop/skip |
 | Performance | `db.py`, `kap.py`, `exporter.py` | `test_perf.py` | indexes, read cache, FTS5 sidecar, streaming CSV/XLSX; 500k targets met |
 | CLI | `cli.py` | `test_cli.py` | commands for all modules above |
-| Web | `web/app.py`, templates | `test_web.py` | cluster tree, niche top page, settings, sorting, notifications, existing editor |
+| Web | `web/app.py`, templates, `workspace.*` | `test_web.py` | KeyAssort-like dual-pane workspace (lazy phrase loading, filters, drag-move, CRUD, clustering dialog, engine switch, status bars), cluster tree, niche top page, settings, sorting, notifications, existing editor |
 
 ## Wave 2 extensions
 
@@ -65,8 +65,10 @@ Date: 2026-12-02. This supersedes the implementation-status counts in
 - Collection: frequency filter (COL-03), balance (COL-13), delayed Yandex mode
   (COL-15), Wordstat grouping (COL-17), similar questions (COL-05), concurrent
   threads (COL-14).
-- Full dual-pane WinForms-like workflow parity; the web UI is a single-pane
-  approximation with settings, sorting and notifications.
+- Workspace flyouts: phrase statistics, SERP details and compare-tops still
+  open the separate pages instead of docking inside the dual-pane window.
+- Multi-project workspace (several `.kap` files in one process) is not
+  implemented.
 - Position 100k claim (POS-12) remains a benchmark statement, not a hard limit.
 
 ## Divergences that remain explicit

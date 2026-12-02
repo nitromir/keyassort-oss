@@ -5,12 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}keyassort{% endblock %} · keyassort-oss</title>
   <link rel="stylesheet" href="/static/app.css?v={{ asset_version }}">
+  {% block head %}{% endblock %}
 </head>
-<body>
+<body class="{% block body_class %}{% endblock %}">
 <header class="topbar">
   <a class="brand" href="/">keyassort<span>oss</span></a>
   <nav class="nav">
-    <a href="/" class="{% if active == 'overview' %}active{% endif %}">Обзор</a>
+    <a href="/" class="{% if active == 'workspace' %}active{% endif %}">Рабочее место</a>
+    <a href="/overview" class="{% if active == 'overview' %}active{% endif %}">Обзор</a>
     <a href="/tree?tab=results" class="{% if active == 'tree' %}active{% endif %}">Дерево</a>
     <a href="/search" class="{% if active == 'search' %}active{% endif %}">Поиск</a>
     <a href="/niche" class="{% if active == 'niche' %}active{% endif %}">Топ тематики</a>

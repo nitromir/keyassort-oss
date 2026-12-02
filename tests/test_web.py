@@ -156,8 +156,138 @@ def _phrase_rows(body: str) -> list[tuple[int, str]]:
 # ---------------------------------------------------------------------------
 
 
-def test_overview(client: TestClient, project_path: Path) -> None:
+def test_workspace_page(client: TestClient) -> None:
     response = client.get("/")
+    assert response.status_code == 200
+    assert "ka-app" in response.text
+    assert "workspace.js" in response.text
+
+
+def test_workspace_tree_api(client: TestClient, project_path: Path) -> None:
+    clusters = client.get("/api/workspace/tree", params={"tab": "clusters"})
+    assert clusters.status_code == 200
+    payload = clusters.json()
+    assert payload["tab"] == "clusters"
+    assert payload["nodes"]
+    assert payload["stats"]["groups"] >= 1
+    assert any(node.get("strength") is not None for node in payload["nodes"])
+
+    results = client.get("/api/workspace/tree", params={"tab": "results"})
+    assert results.status_code == 200
+    assert results.json()["nodes"]
+
+
+def test_workspace_phrases_api(client: TestClient, project_path: Path) -> None:
+    group_id, _name = _group_with_phrases(project_path, "clusters")
+    response = client.get(
+        "/api/workspace/phrases",
+        params={"tab": "clusters", "group_id": group_id, "limit": 5},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["phrases"]
+    assert payload["total"] >= len(payload["phrases"])
+    assert "volume" in payload["phrases"][0]
+
+
+def test_workspace_cluster_api(client: TestClient) -> None:
+    response = client.post(
+        "/api/workspace/cluster",
+        data={"mode": "middle", "strength": "3", "top_n": "10", "engine": "google"},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["clusters"] > 0
+    assert payload["phrases"] > 0
+    assert payload["stats"]["groups"] >= 1
+
+
+def test_workspace_tree_volumes(client: TestClient) -> None:
+    response = client.get("/api/workspace/tree", params={"tab": "results"})
+    assert response.status_code == 200
+    nodes = response.json()["nodes"]
+
+    def first_with_phrases(items):
+        for node in items:
+            if node["total"]:
+                return node
+            found = first_with_phrases(node["children"])
+            if found:
+                return found
+        return None
+
+    node = first_with_phrases(nodes)
+    assert node is not None
+    assert isinstance(node["volume"], (int, float))
+    assert isinstance(node["min_volume"], (int, float))
+
+
+def test_workspace_group_writes(client: TestClient, project_path: Path) -> None:
+    created = client.post(
+        "/api/workspace/groups",
+        data={"tab": "results", "name": "OSS workspace group", "parent_id": "0"},
+    )
+    assert created.status_code == 200, created.text
+    group_id = created.json()["id"]
+    assert group_id in _group_ids(project_path, "results")
+
+    renamed = client.post(
+        f"/api/workspace/groups/{group_id}/rename",
+        data={"tab": "results", "name": "OSS workspace renamed"},
+    )
+    assert renamed.status_code == 200, renamed.text
+    assert _group_names(project_path, "results")[group_id] == "OSS workspace renamed"
+
+    parent_id, _name = _group_with_phrases(project_path, "results")
+    moved = client.post(
+        f"/api/workspace/groups/{group_id}/move",
+        data={"tab": "results", "parent_id": str(parent_id)},
+    )
+    assert moved.status_code == 200, moved.text
+    assert _project_group(project_path, group_id).parent_id == parent_id
+
+    deleted = client.post(
+        f"/api/workspace/groups/{group_id}/delete",
+        data={"tab": "results", "recursive": "1"},
+    )
+    assert deleted.status_code == 200, deleted.text
+    assert group_id not in _group_ids(project_path, "results")
+
+
+def test_workspace_phrase_writes(client: TestClient, project_path: Path) -> None:
+    source_id, _name = _group_with_phrases(project_path, "results")
+    target_id = _create_group(client, "OSS phrase target")
+    created = client.post(
+        "/api/workspace/phrases",
+        data={"group_id": str(source_id), "text": "oss workspace phrase"},
+    )
+    assert created.status_code == 200, created.text
+    row_id = created.json()["row_id"]
+    assert any(item.row_id == row_id for item in _phrases(project_path, source_id))
+
+    moved = client.post(
+        f"/api/workspace/phrases/{row_id}/move",
+        data={"group_id": str(target_id)},
+    )
+    assert moved.status_code == 200, moved.text
+    assert any(item.row_id == row_id for item in _phrases(project_path, target_id))
+
+    deleted = client.post(f"/api/workspace/phrases/{row_id}/delete")
+    assert deleted.status_code == 200, deleted.text
+    assert not any(item.row_id == row_id for item in _phrases(project_path, target_id))
+
+
+def test_workspace_writes_rejected_when_readonly(readonly_client: TestClient) -> None:
+    response = readonly_client.post(
+        "/api/workspace/groups",
+        data={"tab": "results", "name": "nope", "parent_id": "0"},
+    )
+    assert response.status_code == 403
+    assert "error" in response.json()
+
+
+def test_overview(client: TestClient, project_path: Path) -> None:
+    response = client.get("/overview")
     assert response.status_code == 200
     body = response.text
     assert "Обзор проекта" in body

@@ -12,10 +12,13 @@ inspection; always keep backups of your `.kap` files.
 
 ## Status
 
-The toolkit is tested against a real 48 MB `.kap` project (277 tests pass).
+The toolkit is tested against a real 48 MB `.kap` project (285 tests pass).
 It covers the day-to-day operations on an existing `.kap` project:
 
 - open a `.kap` project read-only or read/write;
+- work in a KeyAssort-like dual-pane workspace: cluster and result trees,
+  lazy phrase loading, filters, drag-and-drop moves, group/phrase CRUD,
+  clustering dialog, engine switch and status bars;
 - browse the cluster tree and the results tree;
 - search phrases and groups;
 - create/rename/move/delete groups and phrases;

@@ -32,6 +32,8 @@
 - [x] Top thematic and top URLs per group/cluster
 - [x] XMLRiver SERP/Wordstat/suggestion collection
 - [x] Settings page and notifications
+- [x] KeyAssort-like dual-pane workspace with lazy phrase loading, filters,
+      drag-and-drop, group/phrase CRUD and the clustering dialog
 - [ ] Remaining gaps in `docs/audit/WAVE1-STATUS.md`
 
 ## Later

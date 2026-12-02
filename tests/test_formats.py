@@ -28,6 +28,7 @@ from keyassort.formats import (
     FormatError,
     export_serp_csv,
     export_three_sheet,
+    import_kc4,
     import_positions,
     import_structure_txt,
     merge_projects,
@@ -384,6 +385,39 @@ def test_read_kc4_sqlite_without_groups_uses_root(tmp_path):
     assert imported.groups == []
     assert {phrase.group_id for phrase in imported.phrases} == {0}
     assert any("no group table" in warning for warning in imported.warnings)
+
+
+def test_import_kc4_writes_groups_phrases_params_and_serp(tmp_path):
+    source = _build_kc4_sqlite(tmp_path / "project.kc4")
+    target = tmp_path / "target.kap"
+    build_project(target)
+    with KapProject(target) as project:
+        summary = import_kc4(project, source)
+        assert summary["groups"] == 2
+        assert summary["phrases"] == 2
+        assert summary["serp_rows"] == 4
+        assert summary["params"] >= 4
+
+        names = {group.name for group in project.groups()}
+        assert {"Категория", "Подкатегория"} <= names
+        by_text = {phrase.text: phrase for phrase in project.phrases(limit=0)}
+        phrase = by_text["купить слона"]
+        rows = project.connection.execute(
+            "SELECT count(*) FROM SprUrls WHERE id_phrase = ?", (phrase.phrase_id,)
+        ).fetchone()[0]
+        assert rows == 3
+        params = project.connection.execute(
+            "SELECT P_N1, P_N2 FROM ParValueImp WHERE ID = ?", (phrase.phrase_id,)
+        ).fetchone()
+        assert tuple(params) == (100, 500)
+
+        # Importing again reuses phrases and does not duplicate SERP rows.
+        again = import_kc4(project, source)
+        assert again["phrases"] == 2
+        assert again["serp_rows"] == 0
+        assert project.connection.execute(
+            "SELECT count(*) FROM SprUrls WHERE id_phrase = ?", (phrase.phrase_id,)
+        ).fetchone()[0] == 3
 
 
 def test_read_kc4_sqlite_text_group_path(tmp_path):

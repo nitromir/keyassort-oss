@@ -13,6 +13,7 @@
     <a href="/" class="{% if active == 'overview' %}active{% endif %}">Обзор</a>
     <a href="/tree?tab=results" class="{% if active == 'tree' %}active{% endif %}">Дерево</a>
     <a href="/search" class="{% if active == 'search' %}active{% endif %}">Поиск</a>
+    <a href="/niche" class="{% if active == 'niche' %}active{% endif %}">Топ тематики</a>
   </nav>
   <form class="nav-search" action="/search" method="get" role="search">
     <input type="search" name="q" placeholder="Фраза, группа…" aria-label="Глобальный поиск"

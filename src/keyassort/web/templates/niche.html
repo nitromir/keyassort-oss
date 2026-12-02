@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}Топ тематики{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Топ тематики</h1>
+  <p class="muted">Хосты в собранной выдаче, минимум {{ min_occurrences|num }} упоминаний.</p>
+</div>
+
+<section class="panel">
+  <form class="form-inline" method="get" action="/niche">
+    <label>Поисковая система
+      <select name="engine">
+        <option value="google" {% if engine == 'google' %}selected{% endif %}>Google</option>
+        <option value="yandex" {% if engine == 'yandex' %}selected{% endif %}>Yandex</option>
+      </select>
+    </label>
+    <label>Мин. упоминаний
+      <input type="number" name="min_occurrences" min="1" value="{{ min_occurrences }}">
+    </label>
+    <label>Лимит
+      <input type="number" name="limit" min="1" max="10000" value="{{ limit }}">
+    </label>
+    <button class="btn btn-primary" type="submit">Показать</button>
+  </form>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>{{ 'Google' if engine == 'google' else 'Yandex' }}</h2>
+  </div>
+  {% if rows %}
+  <table class="table">
+    <thead>
+      <tr>
+        <th>№</th>
+        <th>Хост</th>
+        <th>Упоминаний в ТОП</th>
+        <th>Запросов в ТОП</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for host, mentions, phrases in rows %}
+      <tr>
+        <td class="mono">{{ loop.index }}</td>
+        <td><a href="https://{{ host }}" target="_blank" rel="noopener">{{ host }}</a></td>
+        <td class="mono">{{ mentions|num }}</td>
+        <td class="mono">{{ phrases|num }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">Нет хостов с таким порогом.</p>
+  {% endif %}
+</section>
+{% endblock %}

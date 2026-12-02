@@ -53,6 +53,13 @@ def test_parser_has_all_commands() -> None:
         "niche-top",
         "niche-urls",
         "niche-phrase",
+        "kc4-read",
+        "kc4-import",
+        "export-kc-xml",
+        "export-vendor",
+        "import-structure",
+        "merge",
+        "export-serp-vendor",
     } <= commands
 
 

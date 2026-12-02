@@ -80,6 +80,7 @@ __all__ = [
     "ImportedProject",
     "export_serp_csv",
     "export_three_sheet",
+    "import_kc4",
     "import_positions",
     "import_structure_txt",
     "merge_projects",
@@ -1979,3 +1980,113 @@ def export_serp_csv(project: Any, path: str | Path, group_id: int | None = None)
     except OSError as exc:
         raise FormatError(f"cannot write {target}: {exc}") from exc
     return written
+
+
+def import_kc4(
+    project: Any,
+    path: str | Path,
+    parent_id: int = 0,
+) -> dict[str, Any]:
+    """Import a Key Collector 4 project into a ``.kap`` project.
+
+    The parser is :func:`read_kc4`; this function writes the parsed groups,
+    phrases, parameters and SERP rows.  Existing phrases are reused by text
+    (the normal ``KapProject`` insert path), so importing twice does not
+    duplicate phrase rows.  SERP rows are only written when the phrase has no
+    rows for that engine yet.
+
+    Args:
+        project: Open read/write :class:`keyassort.kap.KapProject`.
+        path: ``.kc4`` file (SQLite, ZIP or XML container).
+        parent_id: Results-tree group that receives top-level imported groups.
+
+    Returns:
+        Summary with ``groups``, ``phrases``, ``serp_rows``, ``params`` and
+        ``warnings``.
+    """
+    imported = read_kc4(path)
+    conn = project._require_write()
+    summary: dict[str, Any] = {
+        "groups": 0,
+        "phrases": 0,
+        "serp_rows": 0,
+        "params": 0,
+        "warnings": list(imported.warnings),
+    }
+    group_map: dict[int, int] = {0: int(parent_id)}
+    columns = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(ParValueImp)")
+    }
+    engine_codes = {"yandex": 1, "google": 2}
+    with transaction(conn):
+        for group in imported.groups:
+            parent = group_map.get(int(group.parent_id), int(parent_id))
+            new_id = project._insert_group(group.name, parent, RESULT_TAB)
+            group_map[int(group.id)] = new_id
+            summary["groups"] += 1
+
+        for item in imported.phrases:
+            text = (item.text or "").strip()
+            if not text:
+                continue
+            group_id = group_map.get(int(item.group_id), int(parent_id))
+            row_id = project._insert_phrase(group_id, text)
+            phrase_id_row = conn.execute(
+                "SELECT PhraseID FROM ResTable WHERE id = ?", (row_id,)
+            ).fetchone()
+            if phrase_id_row is None:
+                continue
+            phrase_id = int(phrase_id_row[0])
+            summary["phrases"] += 1
+
+            for key, value in item.params.items():
+                column = str(key)
+                if column in columns and column not in ("ID", "Phrase"):
+                    conn.execute(
+                        f"UPDATE ParValueImp SET {column} = ? WHERE ID = ?",
+                        (value, phrase_id),
+                    )
+                    summary["params"] += 1
+
+            for engine, urls in item.serp.items():
+                code = engine_codes.get(str(engine).strip().lower())
+                if code is None:
+                    summary["warnings"].append(
+                        f"phrase {text!r}: unknown search engine {engine!r}"
+                    )
+                    continue
+                exists = conn.execute(
+                    "SELECT 1 FROM SprUrls WHERE id_phrase = ? AND SearchSystem = ? LIMIT 1",
+                    (phrase_id, code),
+                ).fetchone()
+                if exists is not None:
+                    continue
+                for npp, url in enumerate(urls, start=1):
+                    clean_url = (url or "").strip()
+                    if not clean_url:
+                        continue
+                    row = conn.execute(
+                        "SELECT id FROM UrlsAll WHERE url = ?", (clean_url,)
+                    ).fetchone()
+                    if row is None:
+                        parts = urlsplit(clean_url)
+                        cursor = conn.execute(
+                            "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) "
+                            "VALUES (?, ?, ?, ?)",
+                            (
+                                clean_url,
+                                parts.hostname or "",
+                                parts.path,
+                                parts.scheme,
+                            ),
+                        )
+                        url_id = int(cursor.lastrowid or 0)
+                    else:
+                        url_id = int(row[0])
+                    conn.execute(
+                        "INSERT INTO SprUrls (id_phrase, npp, id_url, SearchSystem) "
+                        "VALUES (?, ?, ?, ?)",
+                        (phrase_id, npp, url_id, code),
+                    )
+                    summary["serp_rows"] += 1
+    return summary

@@ -37,6 +37,7 @@ from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from keyassort.kap import KapProject
+from keyassort.niche import NicheAnalysis
 
 __all__ = ["create_app", "main"]
 
@@ -994,6 +995,34 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 "phrases": phrases,
                 "truncated": truncated,
                 "limit": SEARCH_LIMIT,
+            },
+        )
+
+    # -- niche leaders -------------------------------------------------------
+
+    @app.get("/niche", response_class=HTMLResponse)
+    def niche_view(
+        request: Request,
+        engine: str = "google",
+        min_occurrences: int = 10,
+        limit: int = 100,
+    ):
+        selected = engine if engine in ("yandex", "google") else "google"
+        minimum = max(1, min(int(min_occurrences or 10), 100_000))
+        maximum = max(1, min(int(limit or 100), 10_000))
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            rows = NicheAnalysis(project).top_thematic(
+                minimum, maximum, engine=selected
+            )
+        return render(
+            request,
+            "niche.html",
+            {
+                "active": "niche",
+                "engine": selected,
+                "min_occurrences": minimum,
+                "limit": maximum,
+                "rows": rows,
             },
         )
 

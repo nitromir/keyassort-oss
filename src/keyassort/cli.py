@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from . import __version__, crypto, languages
+from . import __version__, crypto, formats, languages
 from .cleaning import CleaningTools
 from .clustering import ClusterEngine, apply_clusters
 from .db import CLUSTER_TAB, RESULT_TAB, KapError
@@ -594,7 +594,12 @@ def cmd_positions(args: argparse.Namespace) -> int:
 
 def cmd_positions_import(args: argparse.Namespace) -> int:
     with _open(args) as project:
-        count = PositionStore(project).import_history(args.file)
+        count = formats.import_positions(
+            project,
+            args.file,
+            column_name=args.column_name,
+            search_system=args.search_system,
+        )
     print(f"imported {count} position row(s) from {args.file}")
     return 0
 
@@ -658,6 +663,88 @@ def cmd_niche_phrase(args: argparse.Namespace) -> int:
         return 0
     for url, position in rows:
         print(f"{position:>4}  {url}")
+    return 0
+
+
+def cmd_kc4_read(args: argparse.Namespace) -> int:
+    imported = formats.read_kc4(args.file)
+    if args.json:
+        _print_json(
+            {
+                "path": imported.path,
+                "container": imported.container,
+                "groups": len(imported.groups),
+                "phrases": len(imported.phrases),
+                "engines": imported.engines,
+                "warnings": imported.warnings,
+                "meta": imported.meta,
+            }
+        )
+        return 0
+    print(f"container: {imported.container}")
+    print(f"groups:    {len(imported.groups)}")
+    print(f"phrases:   {len(imported.phrases)}")
+    print(f"engines:   {', '.join(imported.engines) or '-'}")
+    for warning in imported.warnings:
+        print(f"warning:   {warning}")
+    return 0
+
+
+def cmd_kc4_import(args: argparse.Namespace) -> int:
+    with _open(args) as project:
+        summary = formats.import_kc4(project, args.file, args.parent)
+    print(
+        f"imported {summary['phrases']} phrases, {summary['groups']} groups, "
+        f"{summary['serp_rows']} SERP rows, {summary['params']} parameters"
+    )
+    for warning in summary["warnings"]:
+        print(f"warning: {warning}")
+    return 0
+
+
+def cmd_export_kc_xml(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        count = formats.write_kc_xml(project, args.output, args.group)
+    print(f"exported {count} phrases to {args.output}")
+    return 0
+
+
+def cmd_export_vendor(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        count = formats.export_three_sheet(project, args.output)
+    print(f"exported {count} phrases to {args.output}")
+    return 0
+
+
+def cmd_import_structure(args: argparse.Namespace) -> int:
+    with _open(args) as project:
+        count = formats.import_structure_txt(project, args.file, args.parent)
+    print(f"imported {count} groups from {args.file}")
+    return 0
+
+
+def cmd_merge(args: argparse.Namespace) -> int:
+    mapping: dict[str, str] = {}
+    for item in args.mapping:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise KapError(f"invalid mapping {item!r}; expected SOURCE=TARGET")
+        mapping[key] = value
+    with _open(args) as target:
+        with KapProject(args.source, readonly=True) as source:
+            summary = formats.merge_projects(target, source, mapping)
+    print(
+        f"merged: {summary['phrases_added']} phrases added, "
+        f"{summary['phrases_reused']} reused, {summary['groups_added']} groups, "
+        f"{summary['clusters_added']} clusters, {summary['serp_rows_added']} SERP rows"
+    )
+    return 0
+
+
+def cmd_export_serp_vendor(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        count = formats.export_serp_csv(project, args.output, args.group)
+    print(f"exported {count} SERP rows to {args.output}")
     return 0
 
 
@@ -955,6 +1042,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     positions_import.add_argument("project")
     positions_import.add_argument("file")
+    positions_import.add_argument("--column-name", default="Импорт позиций")
+    positions_import.add_argument(
+        "--search-system", type=int, choices=(1, 2), default=1
+    )
     positions_import.set_defaults(func=cmd_positions_import)
 
     positions_report = subparsers.add_parser(
@@ -994,6 +1085,54 @@ def build_parser() -> argparse.ArgumentParser:
     niche_phrase.add_argument("--top-n", type=int, default=10)
     niche_phrase.add_argument("--json", action="store_true")
     niche_phrase.set_defaults(func=cmd_niche_phrase)
+
+    kc4_read = subparsers.add_parser("kc4-read", help="inspect a Key Collector 4 file")
+    kc4_read.add_argument("file")
+    kc4_read.add_argument("--json", action="store_true")
+    kc4_read.set_defaults(func=cmd_kc4_read)
+
+    kc4_import = subparsers.add_parser("kc4-import", help="import a Key Collector 4 file")
+    kc4_import.add_argument("project")
+    kc4_import.add_argument("file")
+    kc4_import.add_argument("--parent", type=int, default=0)
+    kc4_import.set_defaults(func=cmd_kc4_import)
+
+    export_kc_xml = subparsers.add_parser(
+        "export-kc-xml", help="export Key Collector XML"
+    )
+    export_kc_xml.add_argument("project")
+    export_kc_xml.add_argument("-o", "--output", required=True)
+    export_kc_xml.add_argument("--group", type=int, default=None)
+    export_kc_xml.set_defaults(func=cmd_export_kc_xml)
+
+    export_vendor = subparsers.add_parser(
+        "export-vendor", help="export the vendor three-sheet XLSX"
+    )
+    export_vendor.add_argument("project")
+    export_vendor.add_argument("-o", "--output", required=True)
+    export_vendor.set_defaults(func=cmd_export_vendor)
+
+    import_structure = subparsers.add_parser(
+        "import-structure", help="import a tab-indented structure TXT"
+    )
+    import_structure.add_argument("project")
+    import_structure.add_argument("file")
+    import_structure.add_argument("--parent", type=int, default=0)
+    import_structure.set_defaults(func=cmd_import_structure)
+
+    merge = subparsers.add_parser("merge", help="merge another .kap project")
+    merge.add_argument("project")
+    merge.add_argument("source")
+    merge.add_argument("--mapping", action="append", default=[])
+    merge.set_defaults(func=cmd_merge)
+
+    export_serp_vendor = subparsers.add_parser(
+        "export-serp-vendor", help="export vendor-layout SERP CSV"
+    )
+    export_serp_vendor.add_argument("project")
+    export_serp_vendor.add_argument("-o", "--output", required=True)
+    export_serp_vendor.add_argument("--group", type=int, default=None)
+    export_serp_vendor.set_defaults(func=cmd_export_serp_vendor)
 
     return parser
 

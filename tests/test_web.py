@@ -162,6 +162,13 @@ def test_tree_clusters(client: TestClient, project_path: Path) -> None:
     assert "Кластеры" in response.text
 
 
+def test_niche_page(client: TestClient) -> None:
+    response = client.get("/niche?engine=google")
+    assert response.status_code == 200
+    assert "Топ тематики" in response.text
+    assert "Google" in response.text
+
+
 def test_tree_unknown_tab(client: TestClient) -> None:
     response = client.get("/tree?tab=nope")
     assert response.status_code == 400

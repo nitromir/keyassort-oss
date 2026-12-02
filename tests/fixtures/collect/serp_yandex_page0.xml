@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<yandexsearch version="1.0">
+  <response date="20261202T120002">
+    <results>
+      <grouping>
+        <page first="1" last="10">0</page>
+        <group><doccount>1</doccount><doc><url>https://y0.example/one</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://y0.example/two</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://y0.example/three</url></doc></group>
+      </grouping>
+    </results>
+  </response>
+</yandexsearch>

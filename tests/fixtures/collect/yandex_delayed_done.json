@@ -1,0 +1,9 @@
+{
+  "done": true,
+  "response": {
+    "@type": "type.googleapis.com/yandex.cloud.searchapi.v2.WebSearchResponse",
+    "rawData": "PHlhbmRleHNlYXJjaCB2ZXJzaW9uPSIxLjAiPjxyZXNwb25zZT48cmVzdWx0cz48Z3JvdXBpbmc+PGdyb3VwPjxkb2M+PHVybD5odHRwczovL2RlbGF5ZWQuZXhhbXBsZS9vbmU8L3VybD48L2RvYz48L2dyb3VwPjwvZ3JvdXBpbmc+PC9yZXN1bHRzPjwvcmVzcG9uc2U+PC95YW5kZXhzZWFyY2g+"
+  },
+  "id": "sprg87pflgn913efphg9",
+  "description": "WEB search async"
+}

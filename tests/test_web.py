@@ -800,3 +800,344 @@ def test_source_project_is_not_modified(client: TestClient, kap_source: Path) ->
     )
     after = kap_source.stat()
     assert (before.st_size, before.st_mtime) == (after.st_size, after.st_mtime)
+
+
+# ---------------------------------------------------------------------------
+# workspace visible scope (Phrases.Visible / Clusters.Visible)
+# ---------------------------------------------------------------------------
+
+
+def _scalar(project_path: Path, sql: str, params: tuple = ()) -> int:
+    with KapProject(str(project_path), readonly=True) as project:
+        return int(project.connection.execute(sql, params).fetchone()[0])
+
+
+def _property(project_path: Path, name: str) -> str:
+    with KapProject(str(project_path), readonly=True) as project:
+        row = project.connection.execute(
+            "SELECT PropertyValue FROM Properties WHERE PropertyName = ?", (name,)
+        ).fetchone()
+    return "" if row is None else str(row[0])
+
+
+def _cluster_nodes(client: TestClient, hidden: int = 0) -> list[dict]:
+    response = client.get("/api/workspace/tree", params={"tab": "clusters", "hidden": hidden})
+    assert response.status_code == 200, response.text
+    return response.json()["nodes"]
+
+
+def _flat(nodes: list[dict]) -> list[dict]:
+    found: list[dict] = []
+    for node in nodes:
+        found.append(node)
+        found.extend(_flat(node.get("children") or []))
+    return found
+
+
+def test_workspace_visible_scope_counts(client: TestClient, project_path: Path) -> None:
+    visible = _scalar(project_path, "SELECT count(*) FROM Phrases WHERE Visible = 1")
+    collected = _scalar(
+        project_path,
+        "SELECT count(DISTINCT s.id_phrase) FROM SprUrls s "
+        "JOIN Phrases p ON p.Id = s.id_phrase WHERE p.Visible = 1",
+    )
+    payload = client.get("/api/workspace/tree", params={"tab": "clusters"}).json()
+    stats = payload["stats"]
+    assert stats["phrases"] == visible
+    assert stats["collected"] == collected
+    assert stats["groups"] == len(_flat(payload["nodes"]))
+    assert sum(node["total"] for node in payload["nodes"]) == visible
+
+    results = client.get("/api/workspace/tree", params={"tab": "results"}).json()
+    assert results["stats"]["phrases"] == _scalar(
+        project_path, "SELECT count(*) FROM ResTable WHERE isGroup = 0"
+    )
+    assert results["stats"]["total"] == _scalar(project_path, "SELECT count(*) FROM Phrases")
+
+
+def test_workspace_cluster_tree_excludes_hidden_clusters(client: TestClient, project_path: Path) -> None:
+    hidden = _scalar(project_path, "SELECT count(*) FROM Clusters WHERE Visible = 0")
+    if not hidden:
+        pytest.skip("sample project has no hidden clusters")
+    visible_nodes = _flat(_cluster_nodes(client))
+    all_nodes = _flat(_cluster_nodes(client, hidden=1))
+    assert len(all_nodes) > len(visible_nodes)
+    assert all(node["visible"] for node in visible_nodes)
+    assert any(not node["visible"] for node in all_nodes)
+
+
+def test_workspace_phrases_only_visible(client: TestClient, project_path: Path) -> None:
+    hidden = _scalar(project_path, "SELECT count(*) FROM Phrases WHERE Visible = 0")
+    if not hidden:
+        pytest.skip("sample project has no hidden phrases")
+    payload = client.get(
+        "/api/workspace/phrases", params={"tab": "clusters", "group_id": -1, "limit": 1000}
+    ).json()
+    assert payload["phrases"]
+    assert all(phrase["visible"] for phrase in payload["phrases"])
+    assert payload["total"] == _scalar(
+        project_path, "SELECT count(*) FROM Phrases WHERE Visible = 1 AND Cluster = -1"
+    )
+
+
+def test_workspace_visibility_toggle(client: TestClient, project_path: Path) -> None:
+    node = next(node for node in _cluster_nodes(client) if node["id"] != -1)
+    hidden = client.post(
+        "/api/workspace/visibility", data={"kind": "cluster", "id": str(node["id"])}
+    )
+    assert hidden.status_code == 200, hidden.text
+    assert hidden.json()["visible"] is False
+    assert _scalar(
+        project_path, "SELECT Visible FROM Clusters WHERE Id = ?", (int(node["id"]),)
+    ) == 0
+    assert node["id"] not in [item["id"] for item in _cluster_nodes(client)]
+
+    shown = client.post(
+        "/api/workspace/visibility", data={"kind": "cluster", "id": str(node["id"])}
+    )
+    assert shown.json()["visible"] is True
+    assert node["id"] in [item["id"] for item in _cluster_nodes(client)]
+
+    phrase = client.get(
+        "/api/workspace/phrases", params={"tab": "clusters", "group_id": -1, "limit": 1}
+    ).json()["phrases"][0]
+    response = client.post(
+        "/api/workspace/visibility", data={"kind": "phrase", "id": str(phrase["phrase_id"])}
+    )
+    assert response.json()["visible"] is False
+    assert _scalar(
+        project_path, "SELECT Visible FROM Phrases WHERE Id = ?", (int(phrase["phrase_id"]),)
+    ) == 0
+
+
+def test_workspace_sentinel_stays_visible(client: TestClient) -> None:
+    response = client.post("/api/workspace/visibility", data={"kind": "cluster", "id": "-1"})
+    assert response.status_code == 200
+    assert response.json()["visible"] is True
+
+
+# ---------------------------------------------------------------------------
+# workspace tabs, columns, colour
+# ---------------------------------------------------------------------------
+
+
+def test_workspace_tabs_crud(client: TestClient, project_path: Path) -> None:
+    created = client.post("/api/workspace/tabs", data={"pane": "clusters"})
+    assert created.status_code == 200, created.text
+    tab = created.json()
+    assert tab["id"] > 0
+    assert tab["name"].startswith("Вкладка")
+
+    tabs = client.get("/api/workspace/tabs").json()["tabs"]["clusters"]
+    assert tab["id"] in [item["id"] for item in tabs]
+
+    empty = client.get(
+        "/api/workspace/tree", params={"tab": "clusters", "tab_id": tab["id"]}
+    ).json()
+    assert empty["tab_id"] == tab["id"]
+    assert empty["nodes"] == []
+    assert empty["stats"]["phrases"] == 0
+
+    renamed = client.post(
+        f"/api/workspace/tabs/{tab['id']}/rename", data={"name": "OSS tab"}
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "OSS tab"
+
+    deleted = client.post(f"/api/workspace/tabs/{tab['id']}/delete")
+    assert deleted.status_code == 200
+    remaining = client.get("/api/workspace/tabs").json()["tabs"]["clusters"]
+    assert tab["id"] not in [item["id"] for item in remaining]
+    assert _scalar(
+        project_path, "SELECT Disabled FROM Tabs WHERE id = ?", (int(tab["id"]),)
+    ) == 1
+
+
+def test_workspace_last_tab_cannot_be_deleted(client: TestClient) -> None:
+    tabs = client.get("/api/workspace/tabs").json()["tabs"]["clusters"]
+    assert len(tabs) == 1
+    response = client.post(f"/api/workspace/tabs/{tabs[0]['id']}/delete")
+    assert response.status_code == 400
+    assert "последнюю" in response.json()["error"]
+
+
+def test_workspace_columns_roundtrip(client: TestClient, project_path: Path) -> None:
+    payload = client.get("/api/workspace/columns", params={"tab": "results"}).json()
+    keys = [column["key"] for column in payload["columns"]]
+    assert "CountItems" in keys and "P_N1" in keys
+
+    saved = client.post(
+        "/api/workspace/columns",
+        data={"tab": "results", "tab_id": str(payload["tab_id"]), "visible": "P_N1,P_S3"},
+    )
+    assert saved.status_code == 200, saved.text
+    updated = client.get(
+        "/api/workspace/columns",
+        params={"tab": "results", "tab_id": payload["tab_id"]},
+    ).json()
+    visible = [column["key"] for column in updated["columns"] if column["visible"]]
+    assert visible == ["P_N1", "P_S3"]
+    assert _scalar(
+        project_path,
+        "SELECT Visible FROM ColumnsSettingsByTabs WHERE IdTab = ? AND NameIn = 'CountItems'",
+        (int(payload["tab_id"]),),
+    ) == 0
+
+    bad = client.post(
+        "/api/workspace/columns",
+        data={"tab": "results", "tab_id": str(payload["tab_id"]), "visible": "Bogus"},
+    )
+    assert bad.status_code == 400
+
+
+def test_workspace_color(client: TestClient, project_path: Path) -> None:
+    node = next(node for node in _cluster_nodes(client) if node["id"] != -1)
+    response = client.post(
+        "/api/workspace/color",
+        data={"kind": "cluster", "id": str(node["id"]), "color": "3"},
+    )
+    assert response.status_code == 200, response.text
+    assert _scalar(
+        project_path, "SELECT BackColor FROM Clusters WHERE Id = ?", (int(node["id"]),)
+    ) == 3
+    refreshed = next(
+        item for item in _cluster_nodes(client) if item["id"] == node["id"]
+    )
+    assert refreshed["back_color"] == 3
+
+    invalid = client.post(
+        "/api/workspace/color",
+        data={"kind": "cluster", "id": str(node["id"]), "color": "99"},
+    )
+    assert invalid.status_code == 400
+
+
+def test_workspace_compare_requires_two_phrases(client: TestClient) -> None:
+    payload = client.get(
+        "/api/workspace/phrases", params={"tab": "clusters", "group_id": -1, "limit": 3}
+    ).json()
+    ids = [phrase["phrase_id"] for phrase in payload["phrases"]]
+    assert len(ids) >= 2
+    one = client.post("/api/workspace/compare", data={"ids": str(ids[0])})
+    assert one.status_code == 400
+    assert "минимум 2" in one.json()["error"]
+    two = client.post("/api/workspace/compare", data={"ids": f"{ids[0]},{ids[1]}"})
+    assert two.status_code == 200, two.text
+    assert "phrases" in two.json()
+
+
+# ---------------------------------------------------------------------------
+# workspace tool endpoints
+# ---------------------------------------------------------------------------
+
+
+def test_workspace_settings_json(client: TestClient, project_path: Path) -> None:
+    response = client.post(
+        "/api/workspace/settings",
+        data={
+            "mode": "hard",
+            "strength": "5",
+            "top_n": "25",
+            "migration": "1",
+            "relevant_page": "example.com",
+            "auto_collect": "1",
+            "auto_time": "09:30",
+            "weekdays": "Monday,Friday",
+        },
+    )
+    assert response.status_code == 200, response.text
+    props = _properties(project_path)
+    assert props["OSS.ClusteringMode"] == "hard"
+    assert props["OSS.ClusteringStrength"] == "5"
+    assert _property(project_path, "URLRelevantPage") == "example.com"
+    assert _property(project_path, "AutoCollectEnabled") == "1"
+    assert _property(project_path, "AutoCollectTimeStart") == "01.01.2000 09:30:00"
+    assert _property(project_path, "AutoCollectMonday") == "1"
+    assert _property(project_path, "AutoCollectFriday") == "1"
+    assert _property(project_path, "AutoCollectTuesday") == "0"
+
+    read = client.get("/api/workspace/settings").json()
+    assert read["clustering"]["mode"] == "hard"
+    assert read["properties"]["URLRelevantPage"] == "example.com"
+
+
+def test_workspace_find_and_replace(client: TestClient, project_path: Path) -> None:
+    group_id = _create_group(client, "OSS replace group")
+    client.post(
+        "/api/workspace/phrases",
+        data={"group_id": str(group_id), "text": "oss unique token phrase"},
+    )
+    found = client.post(
+        "/api/workspace/find", data={"query": "unique token", "scope": "results"}
+    )
+    assert found.status_code == 200, found.text
+    assert found.json()["count"] >= 1
+
+    replaced = client.post(
+        "/api/workspace/replace",
+        data={"query": "unique token", "replacement": "replaced token", "scope": "results"},
+    )
+    assert replaced.status_code == 200, replaced.text
+    assert replaced.json()["replaced"] >= 1
+    texts = [phrase.text for phrase in _phrases(project_path, group_id)]
+    assert "oss replaced token phrase" in texts
+
+
+def test_workspace_duplicates_and_stopwords(client: TestClient) -> None:
+    duplicates = client.post(
+        "/api/workspace/duplicates", data={"scope": "clusters", "exact": "1"}
+    )
+    assert duplicates.status_code == 200, duplicates.text
+    assert "groups" in duplicates.json()
+    stopwords = client.get("/api/workspace/stopwords")
+    assert stopwords.status_code == 200
+    assert "lists" in stopwords.json()
+
+
+def test_workspace_log_and_positions(client: TestClient) -> None:
+    log = client.get("/api/workspace/log", params={"limit": 5})
+    assert log.status_code == 200
+    assert len(log.json()["rows"]) <= 5
+    positions = client.get("/api/workspace/positions")
+    assert positions.status_code == 200
+    assert isinstance(positions.json()["total"], int)
+
+
+def test_workspace_cluster_phrase_move_and_delete(client: TestClient, project_path: Path) -> None:
+    nodes = _cluster_nodes(client)
+    targets = [node["id"] for node in nodes if node["id"] != -1]
+    if len(targets) < 2:
+        pytest.skip("sample project needs two visible clusters")
+    phrase = client.get(
+        "/api/workspace/phrases", params={"tab": "clusters", "group_id": -1, "limit": 1}
+    ).json()["phrases"][0]
+    moved = client.post(
+        f"/api/workspace/phrases/{phrase['phrase_id']}/move",
+        data={"group_id": str(targets[0]), "tab": "clusters"},
+    )
+    assert moved.status_code == 200, moved.text
+    assert _scalar(
+        project_path, "SELECT Cluster FROM Phrases WHERE Id = ?", (int(phrase["phrase_id"]),)
+    ) == targets[0]
+
+    deleted = client.post(
+        f"/api/workspace/phrases/{phrase['phrase_id']}/delete", data={"tab": "clusters"}
+    )
+    assert deleted.status_code == 200, deleted.text
+    assert _scalar(
+        project_path, "SELECT count(*) FROM Phrases WHERE Id = ?", (int(phrase["phrase_id"]),)
+    ) == 0
+
+
+def test_workspace_new_endpoints_readonly(readonly_client: TestClient) -> None:
+    tabs = readonly_client.get("/api/workspace/tabs").json()["tabs"]["clusters"]
+    assert tabs
+    assert readonly_client.post(
+        "/api/workspace/visibility", data={"kind": "cluster", "id": "-1"}
+    ).status_code == 403
+    assert readonly_client.post(
+        "/api/workspace/color", data={"kind": "cluster", "id": "-1", "color": "1"}
+    ).status_code == 403
+    assert readonly_client.post(
+        "/api/workspace/tabs", data={"pane": "clusters"}
+    ).status_code == 403

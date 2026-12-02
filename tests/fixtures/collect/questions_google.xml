@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<yandexsearch version="1.0">
+  <response date="20261202T120005">
+    <addresults>
+      <relatedQuestions>
+        <item>
+          <question>How do I find related search queries?</question>
+          <title>Find related searches - Trends Help</title>
+          <url>https://support.google.com/trends/answer/4355000</url>
+        </item>
+        <item>
+          <question>What is a related query?</question>
+          <title>Related query definition</title>
+          <url>https://example.com/related</url>
+        </item>
+      </relatedQuestions>
+    </addresults>
+  </response>
+</yandexsearch>

@@ -1,0 +1,865 @@
+/* Workspace tools: tabs, column manager, palette, flyouts, tool dialogs.
+ * Loaded after workspace.js and extends the `window.KA` namespace.
+ */
+(function () {
+  "use strict";
+
+  var KA = window.KA;
+  if (!KA) return;
+
+  var state = KA.state;
+  var qs = KA.qs;
+  var qsa = KA.qsa;
+  var el = KA.el;
+  var fmt = KA.fmt;
+  var api = KA.api;
+  var formData = KA.formData;
+  var setStatus = KA.setStatus;
+
+  /* --- tab strip ------------------------------------------------------- */
+
+  function activeTabIndex(tab) {
+    var data = state.tabs[tab];
+    return (data.tabs || []).findIndex(function (item) {
+      return Number(item.id) === Number(data.tabId);
+    });
+  }
+
+  function switchTab(tab, tabId) {
+    var data = state.tabs[tab];
+    data.tabId = Number(tabId);
+    data.index = Math.max(0, activeTabIndex(tab));
+    KA.renderTabStrip(tab);
+    KA.loadTree(tab);
+  }
+
+  async function createTab(pane) {
+    try {
+      var created = await api("/api/workspace/tabs", {
+        method: "POST", body: formData({ pane: pane })
+      });
+      var data = state.tabs[pane];
+      data.tabId = created.id;
+      setStatus("Создана вкладка «" + created.name + "»");
+      await KA.loadTree(pane);
+    } catch (err) {
+      setStatus("Ошибка: " + err.message, true);
+    }
+  }
+
+  function openTabMenu(x, y, pane, tabId, tabName) {
+    KA.showMenu(x, y, [
+      {
+        label: "Переименовать…",
+        disabled: KA.readonly,
+        run: function () {
+          KA.openPrompt({
+            title: "Переименование вкладки",
+            label: "Название вкладки",
+            value: tabName,
+            onConfirm: async function (value) {
+              await api("/api/workspace/tabs/" + tabId + "/rename", {
+                method: "POST", body: formData({ name: value })
+              });
+              setStatus("Вкладка переименована в «" + value + "»");
+              await KA.loadTree(pane);
+              return value;
+            }
+          });
+        }
+      },
+      {
+        label: "Удалить",
+        disabled: KA.readonly,
+        run: async function () {
+          try {
+            await api("/api/workspace/tabs/" + tabId + "/delete", { method: "POST" });
+            setStatus("Вкладка удалена");
+            var data = state.tabs[pane];
+            if (Number(data.tabId) === Number(tabId)) data.tabId = null;
+            await KA.loadTree(pane);
+          } catch (err) {
+            setStatus("Ошибка: " + err.message, true);
+          }
+        }
+      }
+    ]);
+  }
+
+  function bindTabs() {
+    qsa("[data-tabstrip]").forEach(function (strip) {
+      var pane = strip.dataset.tabstrip;
+      strip.addEventListener("click", function (event) {
+        var tabButton = event.target.closest(".ka-tab");
+        if (tabButton) {
+          switchTab(pane, tabButton.dataset.tabId);
+          return;
+        }
+        var action = event.target.closest("[data-tab-action]");
+        if (!action) return;
+        if (action.dataset.tabAction === "new") {
+          createTab(pane);
+          return;
+        }
+        var data = state.tabs[pane];
+        var tabs = data.tabs || [];
+        var index = activeTabIndex(pane);
+        if (action.dataset.tabAction === "prev") index = Math.max(0, index - 1);
+        if (action.dataset.tabAction === "next") index = Math.min(tabs.length - 1, index + 1);
+        if (tabs[index] && Number(tabs[index].id) !== Number(data.tabId)) {
+          switchTab(pane, tabs[index].id);
+        }
+      });
+      strip.addEventListener("contextmenu", function (event) {
+        var tabButton = event.target.closest(".ka-tab");
+        if (!tabButton) return;
+        event.preventDefault();
+        openTabMenu(event.clientX, event.clientY, pane, tabButton.dataset.tabId, tabButton.textContent);
+      });
+    });
+  }
+
+  /* --- column quick dropdown ------------------------------------------ */
+
+  function buildColumnDropdown(tab) {
+    var list = qs('[data-dropdown-list="columns-' + tab + '"]');
+    if (!list) return;
+    var data = state.tabs[tab];
+    list.textContent = "";
+    (data.columns || []).forEach(function (column) {
+      var label = el("label", "");
+      var input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = !!column.visible;
+      input.dataset.columnKey = column.key;
+      input.addEventListener("change", function () { saveQuickColumns(tab); });
+      label.appendChild(input);
+      label.appendChild(document.createTextNode(column.label));
+      list.appendChild(label);
+    });
+  }
+
+  async function saveQuickColumns(tab) {
+    var data = state.tabs[tab];
+    var visible = qsa('[data-dropdown-list="columns-' + tab + '"] input:checked')
+      .map(function (input) { return input.dataset.columnKey; });
+    try {
+      await api("/api/workspace/columns", {
+        method: "POST",
+        body: formData({ tab: tab, tab_id: data.tabId || "", visible: visible.join(",") })
+      });
+      await KA.loadColumns(tab);
+      KA.renderTab(tab);
+      setStatus("Столбцы обновлены");
+    } catch (err) {
+      setStatus("Ошибка: " + err.message, true);
+    }
+  }
+
+  function bindDropdowns() {
+    qsa("[data-dropdown]").forEach(function (button) {
+      button.addEventListener("click", function (event) {
+        event.stopPropagation();
+        var host = button.closest(".ka-dropdown");
+        var open = host.classList.contains("open");
+        qsa(".ka-dropdown").forEach(function (item) { item.classList.remove("open"); });
+        if (!open) host.classList.add("open");
+        var name = button.dataset.dropdown;
+        if (name.indexOf("columns-") === 0) buildColumnDropdown(name.replace("columns-", ""));
+        if (name.indexOf("palette-") === 0) buildPalette(name.replace("palette-", ""));
+      });
+    });
+  }
+
+  /* --- palette --------------------------------------------------------- */
+
+  function buildPalette(tab) {
+    var list = qs('[data-dropdown-list="palette-' + tab + '"]');
+    if (!list) return;
+    list.textContent = "";
+    var none = el("button", "ka-swatch none");
+    none.type = "button";
+    none.title = "Без заливки";
+    none.addEventListener("click", function () { applyPaletteColor(-1); });
+    list.appendChild(none);
+    state.palette.forEach(function (color, index) {
+      var swatch = el("button", "ka-swatch");
+      swatch.type = "button";
+      swatch.style.background = color;
+      swatch.title = "Цвет " + (index + 1);
+      swatch.addEventListener("click", function () { applyPaletteColor(index + 1); });
+      list.appendChild(swatch);
+    });
+  }
+
+  function applyPaletteColor(color) {
+    if (!state.multi.length) {
+      setStatus("Сначала выберите строки", true);
+      return;
+    }
+    var entries = state.multi.slice();
+    (async function () {
+      try {
+        for (var i = 0; i < entries.length; i += 1) {
+          var entry = entries[i];
+          var kind = entry.kind === "group"
+            ? (entry.tab === "clusters" ? "cluster" : "result")
+            : (entry.tab === "clusters" ? "phrase" : "result");
+          var id = entry.kind === "group" ? entry.id
+            : (entry.tab === "results" ? entry.id : (entry.payload.phrase_id || entry.id));
+          await api("/api/workspace/color", {
+            method: "POST", body: formData({ kind: kind, id: id, color: color })
+          });
+        }
+        setStatus(color < 0 ? "Заливка снята" : "Цвет заливки применён");
+        await KA.reloadBothTabs();
+      } catch (err) {
+        setStatus("Ошибка: " + err.message, true);
+      }
+    })();
+  }
+
+  /* --- column manager dialog ------------------------------------------ */
+
+  var columnsPane = "clusters";
+
+  function fillColumnTabs() {
+    var select = qs("[data-columns-tab]");
+    if (!select) return;
+    select.textContent = "";
+    (state.tabs[columnsPane].tabs || []).forEach(function (tab) {
+      var option = el("option", "", tab.name || "Вкладка");
+      option.value = String(tab.id);
+      select.appendChild(option);
+    });
+  }
+
+  async function loadColumnChecklist() {
+    var list = qs("[data-columns-list]");
+    var select = qs("[data-columns-tab]");
+    if (!list) return;
+    list.textContent = "";
+    var tabId = select && select.value ? Number(select.value) : state.tabs[columnsPane].tabId;
+    try {
+      var payload = await api(
+        "/api/workspace/columns?tab=" + encodeURIComponent(columnsPane) +
+        (tabId ? "&tab_id=" + encodeURIComponent(tabId) : "")
+      );
+      (payload.columns || []).forEach(function (column) {
+        var label = el("label", "");
+        var input = document.createElement("input");
+        input.type = "checkbox";
+        input.checked = !!column.visible;
+        input.value = column.key;
+        label.appendChild(input);
+        label.appendChild(document.createTextNode(column.label));
+        list.appendChild(label);
+      });
+    } catch (err) {
+      list.appendChild(el("div", "ka-empty", "Не удалось загрузить столбцы: " + err.message));
+    }
+  }
+
+  function openColumnsDialog() {
+    columnsPane = KA.currentTab();
+    qsa('input[name="columns-pane"]').forEach(function (input) {
+      input.checked = input.value === columnsPane;
+    });
+    fillColumnTabs();
+    loadColumnChecklist();
+    KA.openModal("columns");
+  }
+
+  async function saveColumnsDialog() {
+    var select = qs("[data-columns-tab]");
+    var tabId = select && select.value ? Number(select.value) : state.tabs[columnsPane].tabId;
+    var keys = qsa("[data-columns-list] input:checked").map(function (input) { return input.value; });
+    try {
+      await api("/api/workspace/columns", {
+        method: "POST",
+        body: formData({ tab: columnsPane, tab_id: tabId || "", visible: keys.join(",") })
+      });
+      qs('[data-modal="columns"]').hidden = true;
+      setStatus("Столбцы применены");
+      await KA.loadTree(columnsPane, { keepSelection: true });
+    } catch (err) {
+      setStatus("Ошибка: " + err.message, true);
+    }
+  }
+
+  /* --- settings dialog ------------------------------------------------- */
+
+  function fillSettings() {
+    var settings = state.settings;
+    qsa("[data-setting]").forEach(function (input) {
+      var key = input.dataset.setting;
+      if (!(key in settings)) return;
+      if (input.type === "checkbox") input.checked = !!settings[key];
+      else input.value = settings[key];
+    });
+    var editor = qs("[data-palette-editor]");
+    if (editor) {
+      editor.textContent = "";
+      state.palette.forEach(function (color, index) {
+        var input = document.createElement("input");
+        input.type = "color";
+        input.value = color;
+        input.dataset.paletteIndex = String(index);
+        input.addEventListener("input", function () {
+          state.palette[index] = input.value;
+          localStorage.setItem("ka.palette", JSON.stringify(state.palette));
+        });
+        editor.appendChild(input);
+      });
+    }
+    var weekdays = qs("[data-weekdays]");
+    if (weekdays) {
+      weekdays.textContent = "";
+      ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        .forEach(function (day, index) {
+          var label = el("label", "ka-check");
+          var input = document.createElement("input");
+          input.type = "checkbox";
+          input.dataset.weekday = day;
+          input.checked = (settings.weekdays || []).indexOf(day) !== -1;
+          label.appendChild(input);
+          label.appendChild(document.createTextNode(["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"][index]));
+          weekdays.appendChild(label);
+        });
+    }
+  }
+
+  async function loadServerSettings() {
+    try {
+      var payload = await api("/api/workspace/settings");
+      var clustering = payload.clustering || {};
+      state.settings.clusterMode = clustering.mode || state.settings.clusterMode;
+      state.settings.clusterStrength = clustering.strength || state.settings.clusterStrength;
+      state.settings.clusterTop = clustering.top_n || state.settings.clusterTop;
+      state.settings.clusterMigration = clustering.migration !== false;
+      var props = payload.properties || {};
+      state.settings.relevantPage = props.URLRelevantPage || state.settings.relevantPage;
+      state.settings.xmlriverUrl = props["OSS.XmlRiverUrl"] || state.settings.xmlriverUrl;
+      state.settings.autoCollect = props.AutoCollectEnabled === "1";
+      if (props.AutoCollectTimeStart) {
+        var match = String(props.AutoCollectTimeStart).match(/(\d{2}:\d{2})/);
+        if (match) state.settings.autoCollectTime = match[1];
+      }
+      state.settings.weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        .filter(function (day) { return props["AutoCollect" + day] === "1"; });
+    } catch (err) {
+      /* keep local settings */
+    }
+  }
+
+  async function openSettingsDialog() {
+    await loadServerSettings();
+    fillSettings();
+    KA.openModal("settings");
+  }
+
+  async function saveSettingsDialog() {
+    var values = {};
+    qsa("[data-setting]").forEach(function (input) {
+      var key = input.dataset.setting;
+      if (input.type === "checkbox") values[key] = input.checked;
+      else if (input.type === "number") values[key] = Number(input.value) || 0;
+      else values[key] = input.value;
+    });
+    var weekdays = qsa("[data-weekday]:checked").map(function (input) { return input.dataset.weekday; });
+    values.weekdays = weekdays;
+    Object.assign(state.settings, values);
+    KA.saveSettings();
+    KA.applyTooltips();
+    try {
+      await api("/api/workspace/settings", {
+        method: "POST",
+        body: formData({
+          mode: state.settings.clusterMode,
+          strength: state.settings.clusterStrength,
+          top_n: state.settings.clusterTop,
+          migration: state.settings.clusterMigration ? "1" : "0",
+          relevant_page: state.settings.relevantPage || "",
+          xmlriver_url: state.settings.xmlriverUrl || "",
+          auto_collect: state.settings.autoCollect ? "1" : "0",
+          auto_time: state.settings.autoCollectTime || "00:00",
+          weekdays: weekdays.join(",")
+        })
+      });
+      qs('[data-modal="settings"]').hidden = true;
+      setStatus("Настройки сохранены");
+    } catch (err) {
+      setStatus("Ошибка: " + err.message, true);
+    }
+  }
+
+  /* --- collect / geo / compare / log / positions ---------------------- */
+
+  var collectContext = { kind: "suggestions", engine: "google" };
+
+  function selectedPhraseIds() {
+    return KA.selectedEntries("phrase").map(function (entry) {
+      return entry.tab === "clusters" ? entry.phraseId : (entry.payload.phrase_id || 0);
+    }).filter(Boolean);
+  }
+
+  function openCollect(kind, engine) {
+    collectContext = { kind: kind, engine: engine || state.engine };
+    var titles = {
+      suggestions: "Сбор подсказок",
+      questions: "Сбор похожих вопросов",
+      wordstat: "Частотность WS",
+      serp: "Поисковая выдача"
+    };
+    qs("[data-collect-title]").textContent = titles[kind] || "Сбор данных";
+    var ids = selectedPhraseIds();
+    var seedRow = qs("[data-collect-seed-row]");
+    seedRow.hidden = ids.length > 0;
+    qs("[data-collect-seed]").value = "";
+    qs("[data-collect-hint]").textContent = ids.length
+      ? "Выбрано фраз: " + ids.length + ". Источник: XMLRiver."
+      : "Выберите фразы в панели или введите запрос. Источник: XMLRiver.";
+    qs("[data-collect-result]").textContent = "";
+    KA.openModal("collect");
+  }
+
+  async function runCollect() {
+    var ids = selectedPhraseIds();
+    var seed = qs("[data-collect-seed]").value.trim();
+    var button = qs('[data-confirm="collect"]');
+    button.disabled = true;
+    button.textContent = "Сбор…";
+    try {
+      var payload = await api("/api/workspace/collect", {
+        method: "POST",
+        body: formData({
+          kind: collectContext.kind,
+          ids: ids.join(","),
+          text: seed,
+          engine: collectContext.engine,
+          top_n: state.settings.collectTop || 20,
+          region: state.settings.collectRegion || "",
+          domain: state.settings.collectDomain || "",
+          device: state.settings.collectDevice || ""
+        })
+      });
+      var result = qs("[data-collect-result]");
+      result.textContent = "";
+      if (payload.suggestions) {
+        var list = el("ul", "");
+        payload.suggestions.forEach(function (item) { list.appendChild(el("li", "", item)); });
+        result.appendChild(list);
+        setStatus("Подсказок получено: " + payload.suggestions.length);
+      } else if (payload.frequencies) {
+        var table = el("table", "");
+        var head = el("tr", "");
+        ["Фраза", "Частотность"].forEach(function (label) { head.appendChild(el("th", "", label)); });
+        table.appendChild(head);
+        Object.keys(payload.frequencies).forEach(function (phrase) {
+          var row = el("tr", "");
+          row.appendChild(el("td", "", phrase));
+          row.appendChild(el("td", "", fmt(payload.frequencies[phrase])));
+          table.appendChild(row);
+        });
+        result.appendChild(table);
+        setStatus("Частотность обновлена: " + (payload.updated || 0));
+        await KA.reloadBothTabs();
+      } else {
+        result.textContent = "Записано URL: " + (payload.urls || 0);
+        setStatus("Поисковая выдача собрана: " + (payload.urls || 0) + " URL");
+        await KA.reloadBothTabs();
+      }
+    } catch (err) {
+      setStatus("Ошибка сбора: " + err.message, true);
+      qs("[data-collect-result]").textContent = err.message;
+    } finally {
+      button.disabled = false;
+      button.textContent = "Собрать";
+    }
+  }
+
+  function openGeo() {
+    var entries = KA.selectedEntries("phrase");
+    var table = qs("[data-geo-table]");
+    table.textContent = "";
+    if (!entries.length) {
+      table.appendChild(el("p", "ka-hint", "Выберите фразы в панели."));
+    } else {
+      var grid = el("table", "");
+      var head = el("tr", "");
+      ["Фраза", "Я - Geo", "G - Geo"].forEach(function (label) { head.appendChild(el("th", "", label)); });
+      grid.appendChild(head);
+      entries.forEach(function (entry) {
+        var row = el("tr", "");
+        row.appendChild(el("td", "", entry.text));
+        row.appendChild(el("td", "", KA.fmtNumber(entry.payload.geo_y === 255 ? "" : entry.payload.geo_y)));
+        row.appendChild(el("td", "", KA.fmtNumber(entry.payload.geo_g === 255 ? "" : entry.payload.geo_g)));
+        grid.appendChild(row);
+      });
+      table.appendChild(grid);
+    }
+    KA.openModal("geo");
+  }
+
+  async function openCompare() {
+    var ids = selectedPhraseIds();
+    if (ids.length < 2 || ids.length > 10) {
+      setStatus("Фраз для сравнения должно быть минимум 2 и максимум 10.", true);
+      return;
+    }
+    var hint = qs("[data-compare-hint]");
+    var grid = qs("[data-compare-grid]");
+    hint.textContent = "Сравнение TOP " + (state.settings.collectTop || 10) + " для " + ids.length + " фраз.";
+    grid.textContent = "Загрузка…";
+    KA.openModal("compare");
+    try {
+      var payload = await api("/api/workspace/compare", {
+        method: "POST",
+        body: formData({
+          ids: ids.join(","),
+          top_n: state.settings.collectTop || 10,
+          engine: state.engine
+        })
+      });
+      grid.textContent = "";
+      (payload.phrases || []).forEach(function (phrase) {
+        var card = el("div", "ka-compare-card");
+        card.appendChild(el("h4", "", phrase.text || ("#" + phrase.phrase_id)));
+        var list = el("ol", "");
+        (phrase.urls || []).forEach(function (url) {
+          var item = el("li", "", url.url);
+          item.title = url.url;
+          list.appendChild(item);
+        });
+        card.appendChild(list);
+        grid.appendChild(card);
+      });
+      if (payload.overlaps && payload.overlaps.length) {
+        var overlapCard = el("div", "ka-compare-card");
+        overlapCard.appendChild(el("h4", "", "Пересечения"));
+        var lines = el("ul", "");
+        payload.overlaps.forEach(function (item) {
+          lines.appendChild(el("li", "", "#" + item.left + " ↔ #" + item.right + ": " + item.count));
+        });
+        overlapCard.appendChild(lines);
+        grid.appendChild(overlapCard);
+      }
+      if (payload.missing && payload.missing.length) {
+        grid.appendChild(el("p", "ka-hint", "Без выдачи: " + payload.missing.length));
+      }
+    } catch (err) {
+      grid.textContent = "Ошибка: " + err.message;
+      setStatus("Ошибка: " + err.message, true);
+    }
+  }
+
+  async function openLog() {
+    var title = qs("#ka-log-title");
+    var table = qs("[data-log-table]");
+    if (title) title.textContent = "Лог";
+    table.textContent = "Загрузка…";
+    KA.openModal("log");
+    try {
+      var payload = await api("/api/workspace/log?limit=200");
+      table.textContent = "";
+      var grid = el("table", "");
+      var head = el("tr", "");
+      ["Время", "Сообщение", "Версия"].forEach(function (label) { head.appendChild(el("th", "", label)); });
+      grid.appendChild(head);
+      (payload.rows || []).forEach(function (row) {
+        var tr = el("tr", "");
+        tr.appendChild(el("td", "", row.time));
+        tr.appendChild(el("td", "", row.message));
+        tr.appendChild(el("td", "", row.version));
+        grid.appendChild(tr);
+      });
+      table.appendChild(grid);
+    } catch (err) {
+      table.textContent = "Ошибка: " + err.message;
+    }
+  }
+
+  async function openPositions() {
+    var title = qs("#ka-log-title");
+    var table = qs("[data-log-table]");
+    if (title) title.textContent = "Проверка позиций";
+    table.textContent = "Загрузка…";
+    KA.openModal("log");
+    try {
+      var payload = await api("/api/workspace/positions");
+      table.textContent = "";
+      table.appendChild(el("p", "ka-hint",
+        "Столбцов позиций: " + (payload.columns || []).length + ", значений: " + fmt(payload.total || 0)));
+      if ((payload.columns || []).length) {
+        var grid = el("table", "");
+        var head = el("tr", "");
+        ["Столбец", "Поисковая система", "Создан"].forEach(function (label) { head.appendChild(el("th", "", label)); });
+        grid.appendChild(head);
+        payload.columns.forEach(function (column) {
+          var tr = el("tr", "");
+          tr.appendChild(el("td", "", column.name));
+          tr.appendChild(el("td", "", column.engine));
+          tr.appendChild(el("td", "", column.created));
+          grid.appendChild(tr);
+        });
+        table.appendChild(grid);
+      }
+    } catch (err) {
+      table.textContent = "Ошибка: " + err.message;
+    }
+  }
+
+  /* --- find / replace, duplicates, stop words ------------------------- */
+
+  function renderRows(host, rows, empty) {
+    host.textContent = "";
+    if (!rows || !rows.length) {
+      host.appendChild(el("p", "ka-hint", empty || "Ничего не найдено."));
+      return;
+    }
+    var list = el("ul", "");
+    rows.forEach(function (row) {
+      list.appendChild(el("li", "", row.text || ("#" + row.id)));
+    });
+    host.appendChild(list);
+  }
+
+  function openFind() {
+    var query = KA.selectedEntries("phrase")[0];
+    qs("[data-find-query]").value = query ? query.text : "";
+    qs("[data-find-replace]").value = "";
+    qs("[data-find-result]").textContent = "";
+    KA.openModal("find");
+  }
+
+  async function runFind() {
+    var query = qs("[data-find-query]").value.trim();
+    try {
+      var payload = await api("/api/workspace/find", {
+        method: "POST",
+        body: formData({
+          query: query,
+          scope: qs("[data-find-scope]").value,
+          case_sensitive: qs("[data-find-case]").checked ? 1 : 0
+        })
+      });
+      renderRows(qs("[data-find-result]"), payload.rows, "Совпадений нет.");
+      setStatus("Найдено: " + payload.count);
+    } catch (err) {
+      setStatus("Ошибка: " + err.message, true);
+    }
+  }
+
+  async function runReplace() {
+    var query = qs("[data-find-query]").value.trim();
+    var replacement = qs("[data-find-replace]").value;
+    try {
+      var payload = await api("/api/workspace/replace", {
+        method: "POST",
+        body: formData({
+          query: query,
+          replacement: replacement,
+          scope: qs("[data-find-scope]").value,
+          case_sensitive: qs("[data-find-case]").checked ? 1 : 0
+        })
+      });
+      setStatus("Заменено: " + payload.replaced);
+      await KA.reloadBothTabs();
+    } catch (err) {
+      setStatus("Ошибка: " + err.message, true);
+    }
+  }
+
+  async function runDuplicates() {
+    var host = qs("[data-duplicates-result]");
+    host.textContent = "Поиск…";
+    try {
+      var payload = await api("/api/workspace/duplicates", {
+        method: "POST",
+        body: formData({
+          scope: qs("[data-duplicates-scope]").value,
+          exact: qs("[data-duplicates-exact]").checked ? 1 : 0,
+          exclude: qs("[data-duplicates-exclude]").value
+        })
+      });
+      host.textContent = "";
+      if (!payload.groups || !payload.groups.length) {
+        host.appendChild(el("p", "ka-hint", "Дублей не найдено."));
+      } else {
+        payload.groups.forEach(function (group, index) {
+          var card = el("div", "ka-compare-card");
+          card.appendChild(el("h4", "", "Группа " + (index + 1)));
+          var list = el("ul", "");
+          group.forEach(function (item) { list.appendChild(el("li", "", item.text)); });
+          card.appendChild(list);
+          host.appendChild(card);
+        });
+      }
+      setStatus("Групп дублей: " + payload.count);
+    } catch (err) {
+      host.textContent = "Ошибка: " + err.message;
+    }
+  }
+
+  async function openStopwords() {
+    var select = qs("[data-stopwords-list]");
+    select.textContent = "";
+    qs("[data-stopwords-result]").textContent = "";
+    KA.openModal("stopwords");
+    try {
+      var payload = await api("/api/workspace/stopwords");
+      if (!payload.lists || !payload.lists.length) {
+        select.appendChild(el("option", "", "Нет списков стоп-слов"));
+        select.disabled = true;
+        return;
+      }
+      select.disabled = false;
+      payload.lists.forEach(function (list) {
+        var option = el("option", "", (list.name || ("Список " + list.id)) + " (" + (list.count || 0) + ")");
+        option.value = String(list.id);
+        select.appendChild(option);
+      });
+    } catch (err) {
+      select.appendChild(el("option", "", "Ошибка: " + err.message));
+    }
+  }
+
+  async function runStopwords() {
+    var select = qs("[data-stopwords-list]");
+    var host = qs("[data-stopwords-result]");
+    if (!select.value) return;
+    host.textContent = "Поиск…";
+    try {
+      var payload = await api("/api/workspace/stopwords/apply", {
+        method: "POST",
+        body: formData({
+          list_id: select.value,
+          scope: qs("[data-stopwords-scope]").value,
+          wordform: qs("[data-stopwords-wordform]").value
+        })
+      });
+      renderRows(host, payload.rows, "Совпадений нет.");
+      setStatus("Стоп-слов найдено: " + payload.count);
+    } catch (err) {
+      host.textContent = "Ошибка: " + err.message;
+    }
+  }
+
+  /* --- flyouts and menu actions --------------------------------------- */
+
+  function bindFlyouts() {
+    qsa("[data-flyout]").forEach(function (button) {
+      button.addEventListener("click", function (event) {
+        event.stopPropagation();
+        var host = button.closest(".ka-flyout-host");
+        var open = host.classList.contains("open");
+        qsa(".ka-flyout-host").forEach(function (item) { item.classList.remove("open"); });
+        if (!open) host.classList.add("open");
+        button.setAttribute("aria-expanded", String(!open));
+      });
+    });
+    qsa(".ka-flyout [data-action]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        qsa(".ka-flyout-host").forEach(function (item) { item.classList.remove("open"); });
+      });
+    });
+  }
+
+  function registerToolActions() {
+    KA.registerAction("columns", openColumnsDialog);
+    KA.registerAction("compare", openCompare);
+    KA.registerAction("collect", function (source) {
+      openCollect(source.dataset.kind || "suggestions", source.dataset.engine || state.engine);
+    });
+    KA.registerAction("geo", openGeo);
+    KA.registerAction("positions", openPositions);
+    KA.registerAction("settings", openSettingsDialog);
+    KA.registerAction("log", openLog);
+    KA.registerAction("find-replace", openFind);
+    KA.registerAction("duplicates", function () {
+      qs("[data-duplicates-result]").textContent = "";
+      KA.openModal("duplicates");
+    });
+    KA.registerAction("stopwords", openStopwords);
+    KA.registerAction("topics", function () { window.open("/niche", "_blank", "noopener"); });
+    KA.registerAction("toolbar-more", function (source) {
+      var pane = source.dataset.pane;
+      var host = source.closest(".ka-pane").querySelector(".ka-dropdown");
+      var button = host ? host.querySelector("[data-dropdown]") : null;
+      if (button) button.click();
+    });
+    KA.registerAction("clear-urls", async function () {
+      if (!window.confirm("Очистить загруженные URL поисковой выдачи?")) return;
+      try {
+        var payload = await api("/api/workspace/clear-urls", { method: "POST" });
+        setStatus("Удалено URL-связей: " + (payload.removed || 0));
+        await KA.reloadBothTabs();
+      } catch (err) {
+        setStatus("Ошибка: " + err.message, true);
+      }
+    });
+  }
+
+  /* --- init ------------------------------------------------------------ */
+
+  function bindDialogs() {
+    qsa('input[name="columns-pane"]').forEach(function (input) {
+      input.addEventListener("change", function () {
+        if (!input.checked) return;
+        columnsPane = input.value;
+        fillColumnTabs();
+        loadColumnChecklist();
+      });
+    });
+    var columnsTab = qs("[data-columns-tab]");
+    if (columnsTab) columnsTab.addEventListener("change", loadColumnChecklist);
+    qsa('[data-confirm="columns"]').forEach(function (button) {
+      button.addEventListener("click", saveColumnsDialog);
+    });
+    qsa('[data-confirm="settings"]').forEach(function (button) {
+      button.addEventListener("click", saveSettingsDialog);
+    });
+    qsa("[data-settings-nav] button").forEach(function (button) {
+      button.addEventListener("click", function () {
+        qsa("[data-settings-nav] button").forEach(function (item) { item.classList.remove("active"); });
+        button.classList.add("active");
+        qsa("[data-settings-panel]").forEach(function (panel) {
+          panel.hidden = panel.dataset.settingsPanel !== button.dataset.settingsSection;
+        });
+      });
+    });
+    qsa('[data-confirm="collect"]').forEach(function (button) {
+      button.addEventListener("click", runCollect);
+    });
+    qsa('[data-confirm="find"]').forEach(function (button) {
+      button.addEventListener("click", runFind);
+    });
+    qsa('[data-confirm="replace"]').forEach(function (button) {
+      button.addEventListener("click", runReplace);
+    });
+    qsa('[data-confirm="duplicates"]').forEach(function (button) {
+      button.addEventListener("click", runDuplicates);
+    });
+    qsa('[data-confirm="stopwords"]').forEach(function (button) {
+      button.addEventListener("click", runStopwords);
+    });
+  }
+
+  function init() {
+    bindTabs();
+    bindDropdowns();
+    bindFlyouts();
+    bindDialogs();
+    registerToolActions();
+    // Column dropdowns are filled after the first tree load.
+    var timer = setInterval(function () {
+      if (state.tabs.clusters.columns.length && state.tabs.results.columns.length) {
+        buildColumnDropdown("clusters");
+        buildColumnDropdown("results");
+        clearInterval(timer);
+      }
+    }, 300);
+  }
+
+  init();
+})();

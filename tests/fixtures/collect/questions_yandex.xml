@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<yandexsearch version="1.0">
+  <response date="20261202T120006">
+    <addresults>
+      <relatedQuestions>
+        <question><title>куда поехать зимой</title></question>
+        <question><title>куда поехать на выходные</title></question>
+      </relatedQuestions>
+      <relatedSearches>
+        <query><title>куда поехать летом</title></query>
+        <query><title>куда поехать с детьми</title></query>
+      </relatedSearches>
+    </addresults>
+  </response>
+</yandexsearch>

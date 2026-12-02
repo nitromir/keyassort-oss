@@ -1,0 +1,179 @@
+# UI control-surface protocol (SET, PRJ, STR visibility)
+
+Status: **implemented — full control surface wired; a few oracle-only options
+are read-only or disabled with an explicit reason**. Owner: UI agent.
+Oracle: KeyAssort 3.2.5 window; ours: `src/keyassort/web/**`.
+
+Evidence for this revision: browser scenarios on
+`http://127.0.0.1:8766/` against a copy of the reference project
+(`D:/Temp/ka-ui-test/bozzone.kap`) on 2026-12-02, plus `tests/test_web.py`
+(64 tests). The reference project itself gives 1,643 visible phrases / 203
+visible clusters and 12,246/462 on the right; the scratch copy used for the
+browser run had 1,615 visible clusters after the clustering agent re-ran, so
+the group number differs there while the phrase counters match the oracle.
+
+## Visible-scope rule (falsification closed)
+
+The original left pane is the *unassigned working set*, not the whole
+`Phrases` table:
+
+| Scope | SQL | Reference value |
+| --- | --- | --- |
+| Left pane rows | `Phrases.Visible = 1 AND Phrases.idTab = <left tab>` | 1,643 |
+| Left pane clusters | `Clusters.Visible = 1 AND Clusters.idTab = <left tab>` | 203 |
+| `НЕ СГРУППИРОВАНО` | `Phrases.Cluster = -1` within the visible set | 1,019 |
+| Left collected | distinct `SprUrls.id_phrase` joined to visible phrases | 1,642 |
+| Right pane | `ResTable` leaves/groups with `idTab = <right tab>` | 12,246 / 462 |
+| Bottom bar | `Phrases` total / distinct phrases with SERP rows | 13,888 из 13,889 |
+
+Implemented in `src/keyassort/web/app.py`:
+
+- `_workspace_cluster_tree` counts only `Phrases.Visible = 1`; hidden
+  clusters are omitted unless `hidden=1` is requested. The `-1` bucket is
+  always kept.
+- `_workspace_result_tree` builds the right tree from `ResTable` rows of the
+  active results tab.
+- `_workspace_stats` returns the pane counters and the global
+  `total`/`total_collected` for the bottom bar.
+- `_workspace_phrase_rows` returns only visible left-pane phrases and
+  `ResTable` leaves of the active tab.
+- `POST /api/workspace/visibility` flips `Phrases.Visible` / `Clusters.Visible`
+  (the eye button). The sentinel `-1` stays visible.
+- `POST /api/workspace/cluster` clusters only `Phrases.Visible = 1` phrases;
+  it still calls `apply_clusters(..., replace=True)` until the clustering
+  agent lands the visible-scope append semantics.
+
+Moving a phrase from the left pane into a right-pane group goes through
+`add_phrase`, which sets `Phrases.Visible = 0` (see `KapProject._ensure_phrase`);
+the phrase therefore disappears from the left pane, matching the oracle. The
+cross-pane drag is wired in `workspace.js`.
+
+## Tab mapping (evidence)
+
+`docs/dotnet-api.md` §349-356: `TypeTab` is `LeftTab = 0` (clusters),
+`RightTab = 1` (results). `Tabs.Id` is the tab id used by
+`Phrases.idTab`/`ResTable.idTab`; the reference project has tab 1 (left),
+tab 2 (right) and a disabled tab 3. The workspace implements:
+
+- `GET /api/workspace/tabs` — active tabs per pane;
+- `POST /api/workspace/tabs` — `+`, names the new tab `ВкладкаN`;
+- `POST /api/workspace/tabs/{id}/rename` and `/delete` — `Переименовать` /
+  `Удалить` from the tab context menu; delete keeps the row with
+  `Disabled = 1` like the oracle;
+- every tree/phrase request carries `tab_id`, so a new tab starts empty
+  (`Фраз/групп: 0/0`) exactly like the reference.
+
+## Column manager and palette
+
+`ColumnsSettingsByTabs` backs the checklist (`IdTab`, `NameIn`, `Visible`,
+`Position`); `ColumnsSettings` supplies the labels. The workspace manager
+shows the 14 catalogue columns (Phrase and the aggregate `Σ` are fixed), the
+pane `Σ▾` dropdown toggles the same rows, and `POST /api/workspace/columns`
+persists the selection. The colour palette writes `BackColor` 1..8 on
+`Clusters`, `Phrases` or `ResTable` (`POST /api/workspace/color`), matching
+`GlobalParams.backColor1..8`.
+
+## Control checklist
+
+### Main window
+
+- [x] Title bar with project path and window buttons.
+- [x] Ribbon groups `Сбор данных`, `Кластеризация`, `Поиск и анализ` with all
+      buttons; `Ключевые фразы`, `Статистика фраз`, `Поисковая выдача` are
+      flyouts with the exact reference items. Collection calls XMLRiver and
+      returns a readable error when no credentials are configured.
+- [x] `Кластеризовать` with the strength spinner and `Настройки кластеризации`
+      dialog (strength, Hard/Middle/Soft, TOP N, migration).
+- [x] `Сравнить топы` with the 2-10 phrase rule and the exact error text;
+      overlaps come from `ClusterEngine.compare_tops`.
+- [x] `Найти/Заменить`, `Неявные дубли`, `Стоп-слова` dialogs backed by
+      `CleaningTools`; `Топ тематики` opens `/niche`.
+- [x] Undo/redo buttons present and disabled (no undo stack in the web app;
+      the reference shows them disabled in the observed project).
+- [x] Toolbar collapse/expand chevron.
+- [x] Menu `Файл`: overview, save-as (autosave notice), import submenu,
+      export submenu, recent projects, exit. Items whose backend is CLI-only
+      are disabled with a tooltip naming the reason.
+- [x] Menu `Сервис`: clear URLs, notifications, positions, log, settings.
+- [x] Menu `Вид`: column manager, extended position columns (disabled: no
+      position columns in the project), show hidden, expand/collapse, refresh.
+- [x] Menu `Справка`: help, update check (disabled offline), about.
+- [x] Status bar: Google/Yandex, `Собрано всего: N из M`, XMLRiver balance
+      placeholder, ready message.
+
+### Pane controls
+
+- [x] Tab strip: active tab, `+`, `<`/`>` scroll, context menu
+      rename/delete, backed by `Tabs`.
+- [x] Eye icon: `Phrases.Visible` / `Clusters.Visible` toggle for the
+      selection; hidden clusters reappear with `Вид → Показывать скрытые`.
+- [x] Filter operator combo (`Содержит`, `Не содержит`, `Состоит из`),
+      filter text, `x`, word-count constraint (`слов и`), active-condition
+      chip and reset funnel. Filtering is client-side over loaded rows;
+      groups are filtered by name and loaded phrases by text.
+- [x] Column settings (`Σ▾`) and `Управление столбцами`, persisted in
+      `ColumnsSettingsByTabs`.
+- [x] Colour palette dropdown and row context-menu swatches (`BackColor`).
+- [x] Add-to-export button (selection list + `Файл → Экспорт выделенного
+      (*.csv)`) and trash/`−` delete.
+- [x] Pane status: `Фраз/групп`, `Собрано данных`, progress percentage,
+      refresh/stop round buttons and zoom.
+- [x] Column headers, sorting (stored order), horizontal scroll, resizing is
+      fixed-width per column (documented gap).
+- [x] Row context menus: add, rename, delete, copy, move, colour,
+      show/hide.
+- [x] Drag between panes and rows: group→group, phrase→group within the
+      right pane, left-pane phrase→right-pane group (hides it from the left),
+      phrase→cluster within the left pane.
+
+### Dialogs and tool windows
+
+- [x] `Настройки программы` with five sections; clustering and
+      autocheck values are written to `Properties`, UI options to
+      `localStorage`; options with no backend are disabled with a tooltip.
+- [x] `Настройки кластеризации`.
+- [x] `Управление столбцами` (left/right tabs, tab selector, checklist,
+      apply).
+- [x] `Найти и заменить` (find and replace tabs in one dialog, scope, case).
+- [x] `Неявные дубли` (scope, exact word form, exclusion list).
+- [x] `Стоп-слова` (list, scope, word-form dependency).
+- [x] `Топ тематики` (`/niche`).
+- [x] `Сравнить топы`.
+- [x] `О программе`.
+- [x] Notifications stack (session cards, dismissible; `Сервис →
+      Уведомления`).
+- [x] `Лог` reads the project `Log` table; `Проверка позиций` shows the
+      position columns and row count.
+
+## Remaining divergences
+
+1. **Filtering is client-side.** The reference filters the whole table; the
+   web UI filters the groups that are loaded and the phrase pages already
+   fetched (`Показать ещё` loads more). Reason: phrase texts are encrypted and
+   the public `KapProject.phrases` has no `idTab` filter; the workspace SQL
+   helper scans one group per request.
+2. **Column widths are fixed per column**, not persisted per tab. The
+   reference stores `WidthLeft_*`/`WidthRight_*` in `Properties`; our header
+   and rows share one grid template.
+3. **Undo/redo are disabled.** No command stack exists in the web layer.
+4. **Import is CLI-only.** The menu shows the reference items disabled with a
+   tooltip; `Ручное добавление фраз` is wired.
+5. **`Key Collector` and `Позиций (*.xlsx)` exports** are not separate
+   endpoints; Excel/CSV and the selection export are wired.
+6. **Collection requires XMLRiver credentials** (`XMLRIVER_URL` /
+   `XMLRIVER_USER` / `XMLRIVER_KEY` or `OSS.XmlRiverUrl`). Without them the
+   flyout dialogs show the exact error instead of doing nothing.
+7. **Cluster write policy** still uses `apply_clusters(..., replace=True)`;
+   the clustering agent owns the visible-scope append change.
+
+## Acceptance
+
+- Browser scenarios exercised: visible-scope counters, filter
+  contains/not-contains + chip + reset, eye toggle (cluster disappeared from
+  the tree), tab create/switch/rename/delete, column dropdown toggle,
+  column manager (14 checks), palette colour, row context menu, flyout items,
+  settings sections, compare of two phrases, export list, log, delete/move
+  dialogs, collect error path.
+- `PYTHONPATH=src python -m pytest tests/test_web.py -o addopts="" -q` →
+  64 passed.
+- `ruff check src/keyassort/web/app.py tests/test_web.py` → clean.

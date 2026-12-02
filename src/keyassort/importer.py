@@ -200,6 +200,21 @@ def iter_phrases_xlsx(
         workbook.close()
 
 
+def _decode_text_file(path: Path) -> str:
+    """Decode a plain-text phrase list (UTF-8/UTF-16 BOM, then CP1251)."""
+    raw = path.read_bytes()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16")
+    if raw[:3] == b"\xef\xbb\xbf":
+        return raw.decode("utf-8-sig")
+    for encoding in ("utf-8", "cp1251"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def read_phrases(
     path: str | Path,
     column: str | int = 0,
@@ -208,7 +223,11 @@ def read_phrases(
     delimiter: str | None = None,
     encoding: str = "utf-8-sig",
 ) -> list[str]:
-    """Read phrase candidates from a CSV or XLSX file.
+    """Read phrase candidates from a CSV, TXT or XLSX file.
+
+    ``*.txt`` is the vendor «Список фраз» format: one phrase per line, so the
+    file is never split on a sniffed delimiter (a phrase containing a comma
+    stays one phrase).  The column argument is ignored for TXT.
 
     Args:
         path: Input file.
@@ -221,6 +240,13 @@ def read_phrases(
     Returns:
         Phrase strings in file order.
     """
+    if fmt is None and Path(path).suffix.lower() in (".txt", ".text"):
+        values: list[str] = []
+        for line in _decode_text_file(Path(path)).splitlines():
+            value = _clean(line)
+            if value is not None:
+                values.append(value)
+        return values
     kind = detect_format(path, fmt)
     if kind == "xlsx":
         return list(iter_phrases_xlsx(path, column=column, sheet=sheet))

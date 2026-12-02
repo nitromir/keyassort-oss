@@ -518,11 +518,13 @@ def cmd_cluster(args: argparse.Namespace) -> int:
                 )
             ]
         else:
+            visible_filter = " AND p.Visible = 1" if args.scope == "visible" else ""
             phrase_ids = [
                 int(row[0])
                 for row in conn.execute(
                     "SELECT DISTINCT s.id_phrase FROM SprUrls s "
-                    "JOIN Phrases p ON p.Id = s.id_phrase WHERE s.Disabled = 0"
+                    "JOIN Phrases p ON p.Id = s.id_phrase "
+                    f"WHERE s.Disabled = 0{visible_filter}"
                 )
             ]
         if not phrase_ids:
@@ -559,11 +561,16 @@ def cmd_cluster(args: argparse.Namespace) -> int:
                 )
             return 0
         if not _confirm(
-            f"replace the left cluster tree with {len(results)} clusters?", args.yes
+            f"replace the visible cluster tree with {len(results)} clusters?", args.yes
         ):
             print("aborted")
             return 1
-        written = apply_clusters(project, results, replace=not args.append)
+        written = apply_clusters(
+            project,
+            results,
+            replace=not args.append,
+            visible_scope=(args.scope == "visible" and args.group is None),
+        )
         if args.json:
             payload["written"] = written
             _print_json(payload)
@@ -1324,15 +1331,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     cluster = subparsers.add_parser("cluster", help="cluster phrases by SERP overlap")
     cluster.add_argument("project")
-    cluster.add_argument("--mode", choices=("soft", "middle", "hard"), default="middle")
-    cluster.add_argument("--strength", type=int, default=3)
-    cluster.add_argument("--top-n", type=int, default=10)
+    cluster.add_argument("--mode", choices=("soft", "middle", "hard"), default="hard")
+    cluster.add_argument("--strength", type=int, default=2)
+    cluster.add_argument("--top-n", type=int, default=20)
     cluster.add_argument("--engine", choices=("yandex", "google"), default=None)
     cluster.add_argument("--group", type=int, default=None)
     cluster.add_argument("--marker", action="append", type=int, default=[])
     cluster.add_argument("--exclude", action="append", default=[])
     cluster.add_argument("--no-migration", action="store_true")
     cluster.add_argument("--append", action="store_true")
+    cluster.add_argument(
+        "--scope",
+        choices=("visible", "all"),
+        default="visible",
+        help="visible working set (original behavior) or every phrase",
+    )
     cluster.add_argument("--dry-run", action="store_true")
     cluster.add_argument("-y", "--yes", action="store_true")
     cluster.add_argument("--json", action="store_true")

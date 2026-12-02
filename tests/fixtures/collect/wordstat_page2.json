@@ -1,0 +1,19 @@
+{
+  "content": {
+    "hasNextPage": "no",
+    "currentPage": "2",
+    "regions": "213",
+    "includingPhrases": {
+      "items": [
+        {"number": "40", "phrase": "слон купить дёшево"},
+        {"number": "5", "phrase": "слоны"}
+      ]
+    },
+    "phrasesAssociations": {
+      "items": [
+        {"number": "1 000", "phrase": "слоны цена"}
+      ]
+    }
+  },
+  "block": "l-content"
+}

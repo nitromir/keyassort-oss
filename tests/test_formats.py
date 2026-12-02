@@ -20,12 +20,13 @@ from urllib.parse import urlsplit
 import openpyxl
 import pytest
 
-from keyassort.crypto import encrypt
+from keyassort.crypto import decrypt, encrypt
 from keyassort.db import transaction
 from keyassort.formats import (
     STRUCTURE_FOOTER,
     TOP_THEMATIC_MIN,
     FormatError,
+    export_positions,
     export_serp_csv,
     export_three_sheet,
     export_top_urls,
@@ -206,6 +207,26 @@ def test_export_top_urls_writes_phrase_positions(project, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# phrase list TXT (IO-03/IO-12)
+# ---------------------------------------------------------------------------
+
+
+def test_read_phrases_txt_is_line_based_and_detects_cp1251(tmp_path):
+    from keyassort.importer import read_phrases
+
+    source = tmp_path / "phrases.txt"
+    source.write_text("купить слона, дешево\nслон цена\n\n", encoding="utf-8")
+    assert read_phrases(source) == ["купить слона, дешево", "слон цена"]
+
+    legacy = tmp_path / "legacy.txt"
+    legacy.write_bytes("слон цена\nкупить слона\n".encode("cp1251"))
+    assert read_phrases(legacy) == ["слон цена", "купить слона"]
+
+    # An explicit csv format still uses the CSV reader, which splits the comma.
+    assert read_phrases(source, fmt="csv") == ["купить слона", "слон цена"]
+
+
+# ---------------------------------------------------------------------------
 # structure txt
 # ---------------------------------------------------------------------------
 
@@ -288,6 +309,55 @@ def test_positions_import_vendor_xlsx(tmp_path):
         count = import_positions(project, SAMPLES / "2.xlsx")
         assert count == 1556
         assert project.connection.execute("SELECT count(*) FROM Positions").fetchone()[0] == 1556
+
+
+def test_positions_export_round_trip(tmp_path):
+    source = tmp_path / "positions.csv"
+    source.write_text(
+        "Ключевое слово;Теги;Частотность;05.05.2023;04.05.2023;Целевой URL;Релевантный URL\n"
+        "купить слона;;100;5;7;https://a.example/;https://b.example/\n"
+        "слон цена;;50;3;;https://c.example/;\n",
+        encoding="utf-8",
+    )
+    kap = build_project(tmp_path / "positions.kap")
+    with KapProject(kap) as project:
+        assert import_positions(project, source) == 3
+        target = tmp_path / "positions.xlsx"
+        assert export_positions(project, target) == 2
+        worksheet = openpyxl.load_workbook(target).active
+        assert [cell.value for cell in worksheet[1]] == [
+            "Ключевое слово",
+            "Теги",
+            "Частотность",
+            "05.05.2023",
+            "04.05.2023",
+            "Целевой URL",
+            "Релевантный URL",
+        ]
+        rows = {
+            row[0]: row for row in worksheet.iter_rows(min_row=2, values_only=True)
+        }
+        assert rows["купить слона"][3] == 5 and rows["купить слона"][4] == 7
+        assert rows["купить слона"][5] == "https://a.example/"
+        assert rows["купить слона"][6] == "https://b.example/"
+        assert rows["слон цена"][3] == 3 and rows["слон цена"][4] is None
+
+    # The exported file re-imports into a fresh project with the same history.
+    kap2 = build_project(tmp_path / "roundtrip.kap")
+    with KapProject(kap2) as project:
+        assert import_positions(project, target) == 3
+        history = {
+            (decrypt(row[0]), str(row[1]), int(row[2]))
+            for row in project.connection.execute(
+                "SELECT p.Phrase AS phrase, pos.Date AS date, pos.Value AS value "
+                "FROM Positions pos JOIN Phrases p ON p.Id = pos.PhraseId"
+            )
+        }
+    assert history == {
+        ("купить слона", "2023-05-05", 5),
+        ("купить слона", "2023-05-04", 7),
+        ("слон цена", "2023-05-05", 3),
+    }
 
 
 def test_positions_vendor_samples_share_schema():
@@ -631,13 +701,19 @@ def test_export_serp_csv_delegates_or_falls_back(project, tmp_path, monkeypatch)
     monkeypatch.setitem(sys.modules, "keyassort.serp", None)
     local = tmp_path / "serp_local.csv"
     assert export_serp_csv(project, local) == 4
+    # The fallback reproduces the oracle layout and is byte-identical to the
+    # delegated writer.
+    assert local.read_bytes() == delegated.read_bytes()
     with local.open(encoding="utf-8-sig", newline="") as handle:
-        data = list(csv.reader(handle, delimiter=";"))
-    assert data[0] == ["Keyword", "URL"]
+        data = list(csv.reader(handle))
+    assert data[0] == ["phrase", "position", "url", "engine"]
     assert data[1][0] == phrases[0].text
-    assert data[1][1] == "https://serp.example/one"
-    assert data[2][0] == ""
-    assert data[2][1] == "https://serp.example/two"
+    assert data[1][1] == "1"
+    assert data[1][2] == "https://serp.example/one"
+    assert data[1][3] == "google"
+    assert data[2][0] == phrases[0].text
+    assert data[2][1] == "2"
+    assert data[2][2] == "https://serp.example/two"
 
 
 def test_export_serp_csv_top_n_limits_positions(project, tmp_path, monkeypatch):
@@ -658,9 +734,10 @@ def test_export_serp_csv_top_n_limits_positions(project, tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "keyassort.serp", None)
     local = tmp_path / "serp_local_top2.csv"
     assert export_serp_csv(project, local, top_n=2) == 4
+    assert local.read_bytes() == delegated.read_bytes()
     with local.open(encoding="utf-8-sig", newline="") as handle:
-        data = list(csv.reader(handle, delimiter=";"))
-    assert [row[1] for row in data[1:]] == [
+        data = list(csv.reader(handle))
+    assert [row[2] for row in data[1:]] == [
         "https://serp.example/one",
         "https://serp.example/two",
     ] * 2

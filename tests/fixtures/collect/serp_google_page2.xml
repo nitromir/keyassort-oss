@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<yandexsearch version="1.0">
+  <response date="20261202T120001">
+    <results>
+      <grouping>
+        <page first="11" last="20">2</page>
+        <group><doccount>1</doccount><doc><url>https://g2.example/eleven</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g2.example/twelve</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g2.example/thirteen</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g2.example/fourteen</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g2.example/fifteen</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g2.example/sixteen</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g2.example/seventeen</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g2.example/eighteen</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g2.example/nineteen</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g2.example/twenty</url></doc></group>
+      </grouping>
+    </results>
+  </response>
+</yandexsearch>

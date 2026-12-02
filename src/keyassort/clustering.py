@@ -11,7 +11,11 @@ Implements the three algorithms documented for KeyAssort 3.2.5
     overlap graph.
 ``middle``
     One central phrase per group.  A phrase joins when it shares at least
-    ``strength`` URLs with that central phrase.
+    ``strength`` URLs with that central phrase.  The original KeyAssort 3.2.5
+    seeds the central phrases in ascending phrase id and claims every
+    still-unassigned phrase at the threshold; see
+    ``docs/behavior/clustering.md`` §1.4 for the oracle evidence.  Groups with
+    fewer than two members are dropped.
 ``hard``
     Clique.  Every pair of phrases in a group must share at least ``strength``
     URLs, so no phrase is admitted without agreeing with all current members.
@@ -79,17 +83,23 @@ never from an all-pairs loop.  Two caps keep pathological SERPs bounded:
 Divergence from the reference (calibration pending)
 ---------------------------------------------------
 The original bodies are IL-protected (``docs/audit/approach.md`` §1.3), so
-this is a specification implementation, not a port.  Known risks:
+this is a specification implementation, not a port.  The write policy
+(visible scope, additive clusters, ``SortOrder=0``, sentinel, encrypted top
+phrase) is oracle-verified.  Middle now follows the original's id-order star
+partition: on a 300-phrase oracle fixture it reproduces 39 of 40 clusters and
+all 90 grouped phrases.  Known risks:
 
+* On the full 13,889-phrase fixture the id-order rule produces 1,937 clusters
+  against the oracle's 2,156.  The oracle prefers the strongest-overlap seed
+  in at least one controlled case; the exact seed-selection rule is still
+  open.  ``docs/behavior/clustering.md`` §1.4 records the counts.
 * ``hard`` is implemented as a pairwise clique.  The manual wording
   ("a URL set common to all queries") could also mean that the intersection
   of every member's URL set must reach ``strength``; the two differ when
   pairwise overlaps exist without a common core.
 * CLU-17 (synonyms, transliteration, close spellings) is not implemented.
   Clustering is pure URL overlap.
-* Group formation order and tie-breaking are ours (markers, then descending
-  degree, then phrase id).  The reference's iteration order is unknown, so
-  even identical thresholds can produce different but equally valid groups.
+* ``soft`` and ``hard`` were not run against the oracle in the current wave.
 * ``SearchSystem`` is not part of the reference method signature available to
   us.  By default all engines are combined; pass ``engine="google"`` or
   ``engine="yandex"`` to match the reference's per-engine setting.
@@ -884,12 +894,12 @@ class ClusterEngine:
         adjacency: dict[int, list[tuple[int, int]]],
         marker_ids: set[int],
     ) -> list[int]:
+        # Oracle evidence (docs/behavior/clustering.md): the cluster name is
+        # the lowest phrase id in 82% of sampled clusters, and an id-order
+        # star partition reproduces the oracle far better than degree order
+        # (avg Jaccard 0.856 vs 0.79 for SortOrder).  Markers still win.
         markers = sorted(phrase_id for phrase_id in ids if phrase_id in marker_ids)
-        ordinary = sorted(
-            (phrase_id for phrase_id in ids if phrase_id not in marker_ids),
-            key=lambda phrase_id: (-len(adjacency.get(phrase_id, ())), phrase_id),
-        )
-        return markers + ordinary
+        return markers + [phrase_id for phrase_id in sorted(ids) if phrase_id not in marker_ids]
 
     def _choose_top(
         self,
@@ -1092,6 +1102,7 @@ def apply_clusters(
     results: Iterable[ClusterResult],
     *,
     replace: bool = True,
+    visible_scope: bool = False,
 ) -> dict[str, int]:
     """Write clustering results into ``Clusters`` and ``Phrases.Cluster``.
 
@@ -1113,6 +1124,12 @@ def apply_clusters(
         results: Results from :meth:`ClusterEngine.cluster`.
         replace: Replace the existing left tree.  ``False`` appends new
             clusters and only reassigns the phrases in ``results``.
+        visible_scope: Match the original's partial-scope run.  Visible
+            phrases are reset to the sentinel and new clusters are appended;
+            old cluster rows are kept even when they become empty.  Oracle
+            evidence: ``cluster-test.kap`` went from 564 to 784 cluster rows
+            and 203 to 423 visible rows, which is exactly additive.  ``replace``
+            is ignored when this flag is set.
 
     Returns:
         ``{"clusters": inserted, "phrases": assigned, "deleted": old_clusters}``.
@@ -1136,7 +1153,13 @@ def apply_clusters(
                 "VALUES (-1, 0, ?, 1, -1, 0, 0, -1, 1, 0, 1)",
                 (crypto.encrypt("НЕ СГРУППИРОВАНО"),),
             )
-        if replace:
+        if visible_scope:
+            # Oracle evidence: a partial-scope run is additive.  The visible
+            # phrases are reset to the sentinel and new clusters are appended;
+            # the old cluster rows stay in place even when they become empty
+            # (cluster-test.kap: 564 -> 784 rows, 203 -> 423 visible).
+            conn.execute("UPDATE Phrases SET Cluster = -1 WHERE Visible = 1")
+        elif replace:
             deleted = int(
                 conn.execute("SELECT count(*) FROM Clusters WHERE Id <> -1").fetchone()[0]
             )
@@ -1146,7 +1169,7 @@ def apply_clusters(
         next_id = max(
             1, int(conn.execute("SELECT COALESCE(MAX(Id), 0) FROM Clusters").fetchone()[0]) + 1
         )
-        for order, result in enumerate(batch, start=2):
+        for result in batch:
             phrase_ids = sorted({int(phrase_id) for phrase_id in result.phrase_ids})
             if not phrase_ids:
                 continue
@@ -1164,7 +1187,9 @@ def apply_clusters(
                 "INSERT INTO Clusters (Id, ParentID, Name, Visible, BackColor, "
                 "PhraseID, Disabled, idUrlSite, idTab, StrongClustering, SortOrder) "
                 "VALUES (?, 0, ?, 1, -1, 0, 0, -1, 1, ?, ?)",
-                (cluster_id, name, int(result.strength), order),
+                # Oracle evidence: every cluster created by a run has
+                # SortOrder=0; only the sentinel row has SortOrder=1.
+                (cluster_id, name, int(result.strength), 0),
             )
             inserted += 1
             for chunk in _chunks(phrase_ids, _IN_CHUNK):

@@ -36,9 +36,14 @@ from fastapi.templating import Jinja2Templates
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from keyassort import crypto
+from keyassort.cleaning import CleaningTools
 from keyassort.clustering import ClusterEngine, apply_clusters
+from keyassort.collect import XmlRiverCollector
 from keyassort.kap import KapProject
 from keyassort.niche import NicheAnalysis
+from keyassort.positions import PositionStore
+from keyassort.serp import SerpRepository
 
 __all__ = ["create_app", "main"]
 
@@ -67,9 +72,9 @@ SETTINGS_KEYS = {
     "migration": "OSS.Migration",
 }
 SETTINGS_DEFAULTS: dict[str, Any] = {
-    "mode": "middle",
-    "strength": 3,
-    "top_n": 10,
+    "mode": "hard",
+    "strength": 2,
+    "top_n": 20,
     "migration": True,
 }
 
@@ -417,49 +422,198 @@ def _sort_phrases(phrases: list[dict[str, Any]], sort: str) -> list[dict[str, An
     return phrases
 
 
-def _volume_map(project: KapProject, tab: str) -> dict[int, tuple[float, float]]:
-    """Return ``{group_id: (volume_sum, volume_min)}`` for direct phrases."""
-    if tab == "clusters":
-        sql = (
-            "SELECT p.Cluster, COALESCE(SUM(v.P_N1), 0), COALESCE(MIN(v.P_N1), 0) "
-            "FROM Phrases p LEFT JOIN ParValueImp v ON v.ID = p.Id "
-            "GROUP BY p.Cluster"
-        )
-    else:
-        sql = (
-            "SELECT r.parentID, COALESCE(SUM(v.P_N1), 0), COALESCE(MIN(v.P_N1), 0) "
-            "FROM ResTable r LEFT JOIN ParValueImp v ON v.ID = r.PhraseID "
-            "WHERE r.isGroup = 0 GROUP BY r.parentID"
-        )
-    return {
-        int(row[0]): (float(row[1] or 0), float(row[2] or 0))
-        for row in project.connection.execute(sql)
-    }
+# ---------------------------------------------------------------------------
+# workspace scope: tabs, visible working set, columns
+#
+# The original left pane is the *unassigned working set*: only
+# ``Phrases.Visible = 1`` rows, grouped by ``Phrases.Cluster``.  The right pane
+# is the site structure in ``ResTable``.  Every workspace read is scoped to one
+# row of the ``Tabs`` table through ``Phrases.idTab`` / ``ResTable.idTab``, so
+# a tab created with ``+`` starts empty exactly like the oracle.
+# ---------------------------------------------------------------------------
+
+TAB_TYPES = {"clusters": 0, "results": 1}
+
+#: Columns the workspace can render, in the order of ``ColumnsSettings``.
+#: ``Phrase`` and the aggregate ``Sum`` are fixed and not offered by the
+#: column manager, matching the reference dialog.
+COLUMN_KEYS = (
+    "CountItems",
+    "GeoMatchesYandex",
+    "GeoMatchesGoogle",
+    "CntMainPage",
+    "RelevantPage",
+    "Comment",
+    "P_N1",
+    "P_N2",
+    "P_S1",
+    "P_N3",
+    "P_N4",
+    "P_S2",
+    "P_S3",
+    "P_S4",
+)
+COLUMN_LABELS = {
+    "CountItems": "кол-во",
+    "GeoMatchesYandex": "Я - Geo",
+    "GeoMatchesGoogle": "G - Geo",
+    "CntMainPage": "Гл-х Страниц Яндекс",
+    "RelevantPage": "Релевантная страница",
+    "Comment": "Комментарий",
+    "P_N1": "Min search volume",
+    "P_N2": "Max search volume",
+    "P_S1": "Competition",
+    "P_N3": "Competition index",
+    "P_N4": "CPC",
+    "P_S2": "Market",
+    "P_S3": "Language",
+    "P_S4": "Vertical",
+}
+DEFAULT_COLUMNS = ("CountItems", "P_N1", "P_S3", "P_S4")
+PALETTE_SIZE = 8
 
 
-def _workspace_cluster_tree(project: KapProject) -> list[dict[str, Any]]:
-    """Return the visible cluster tree with strength and phrase counts."""
-    volumes = _volume_map(project, "clusters")
+def _decrypt(value: Any) -> str:
+    try:
+        return crypto.decrypt_cached(str(value or ""))
+    except Exception:  # pragma: no cover - defensive, decrypt is total in practice
+        return str(value or "")
+
+
+def _tab_rows(conn: sqlite3.Connection, pane: str | None = None) -> list[dict[str, Any]]:
+    sql = "SELECT id, Name, TypeTab, Position, Disabled FROM Tabs"
+    params: list[Any] = []
+    if pane:
+        sql += " WHERE TypeTab = ?"
+        params.append(TAB_TYPES[pane])
+    sql += " ORDER BY Position, id"
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.Error:
+        return []
+    return [
+        {
+            "id": int(row[0]),
+            "name": str(row[1] or ""),
+            "type": int(row[2]),
+            "position": int(row[3] or 0),
+            "disabled": bool(row[4]),
+        }
+        for row in rows
+    ]
+
+
+def _resolve_tab_id(conn: sqlite3.Connection, pane: str, tab_id: int | None) -> int | None:
+    """Return the active tab id of ``pane``; ``None`` means "no tab filter"."""
+    rows = [row for row in _tab_rows(conn, pane) if not row["disabled"]]
+    if tab_id is not None:
+        for row in rows:
+            if row["id"] == int(tab_id):
+                return int(tab_id)
+    return int(rows[0]["id"]) if rows else None
+
+
+def _tab_sql(alias: str, tab_id: int | None) -> tuple[str, list[Any]]:
+    if tab_id is None:
+        return "", []
+    return f" AND {alias}.idTab = ?", [int(tab_id)]
+
+
+def _workspace_cluster_tree(
+    project: KapProject,
+    tab_id: int | None = None,
+    include_hidden: bool = False,
+) -> list[dict[str, Any]]:
+    """Return the cluster tree of the visible working set.
+
+    Only ``Phrases.Visible = 1`` phrases are counted.  Clusters with
+    ``Clusters.Visible = 0`` are omitted unless ``include_hidden`` is set; the
+    ``-1`` "НЕ СГРУППИРОВАНО" bucket is always kept.
+    """
+    conn = project.connection
+    phrase_scope, phrase_params = _tab_sql("ph", tab_id)
+    cluster_scope, cluster_params = _tab_sql("c", tab_id)
+    visible_sql = "" if include_hidden else " AND (c.Visible = 1 OR c.Id = -1)"
+    sql = (
+        "SELECT c.Id, c.ParentID, c.Name, c.Visible, c.StrongClustering, c.SortOrder, "
+        "c.BackColor, COALESCE(p.cnt, 0), COALESCE(p.vol, 0), COALESCE(p.mn, 0) "
+        "FROM Clusters c LEFT JOIN ("
+        "SELECT ph.Cluster AS cid, count(*) AS cnt, COALESCE(SUM(v.P_N1), 0) AS vol, "
+        "COALESCE(MIN(v.P_N1), 0) AS mn FROM Phrases ph "
+        "LEFT JOIN ParValueImp v ON v.ID = ph.Id "
+        "WHERE ph.Visible = 1" + phrase_scope + " GROUP BY ph.Cluster"
+        ") p ON p.cid = c.Id WHERE 1 = 1" + cluster_scope + visible_sql
+    )
+    rows = conn.execute(sql, list(phrase_params) + list(cluster_params)).fetchall()
     nodes: dict[int, dict[str, Any]] = {}
-    for cluster in project.clusters():
-        if not cluster.visible and cluster.id != -1:
-            continue
-        volume, min_volume = volumes.get(int(cluster.id), (0.0, 0.0))
-        nodes[int(cluster.id)] = {
-            "id": int(cluster.id),
-            "name": cluster.name,
-            "parent_id": int(cluster.parent_id),
-            "count": int(cluster.phrase_count),
-            "total": int(cluster.phrase_count),
-            "volume": volume,
-            "min_volume": min_volume,
-            "sort_order": int(cluster.sort_order),
-            "strength": int(cluster.strong_clustering),
-            "visible": bool(cluster.visible),
+    for row in rows:
+        nodes[int(row[0])] = {
+            "id": int(row[0]),
+            "name": _decrypt(row[2]),
+            "parent_id": int(row[1] or 0),
+            "count": int(row[7] or 0),
+            "total": int(row[7] or 0),
+            "volume": float(row[8] or 0),
+            "min_volume": float(row[9] or 0),
+            "sort_order": int(row[5] or 0),
+            "strength": int(row[4] or 0),
+            "visible": bool(row[3]),
+            "back_color": int(row[6] if row[6] is not None else -1),
             "language": "",
             "vertical": "",
             "children": [],
         }
+    return _assemble_workspace(nodes)
+
+
+def _workspace_result_tree(
+    project: KapProject,
+    tab_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return the right-pane group tree of one results tab."""
+    conn = project.connection
+    group_scope, group_params = _tab_sql("g", tab_id)
+    leaf_scope, leaf_params = _tab_sql("r", tab_id)
+    groups = conn.execute(
+        "SELECT g.id, g.parentID, g.NameGroup, g.Phrase, g.SortOrder, g.BackColor "
+        "FROM ResTable g WHERE g.isGroup = 1" + group_scope,
+        group_params,
+    ).fetchall()
+    counts = {
+        int(row[0]): (int(row[1] or 0), float(row[2] or 0), float(row[3] or 0))
+        for row in conn.execute(
+            "SELECT r.parentID, count(*), COALESCE(SUM(v.P_N1), 0), "
+            "COALESCE(MIN(v.P_N1), 0) FROM ResTable r "
+            "LEFT JOIN ParValueImp v ON v.ID = r.PhraseID "
+            "WHERE r.isGroup = 0" + leaf_scope + " GROUP BY r.parentID",
+            leaf_params,
+        )
+    }
+    nodes: dict[int, dict[str, Any]] = {}
+    for row in groups:
+        group_id = int(row[0])
+        count, volume, min_volume = counts.get(group_id, (0, 0.0, 0.0))
+        nodes[group_id] = {
+            "id": group_id,
+            "name": _decrypt(row[2]) or _decrypt(row[3]),
+            "parent_id": int(row[1] or 0),
+            "count": count,
+            "total": count,
+            "volume": volume,
+            "min_volume": min_volume,
+            "sort_order": int(row[4] or 0),
+            "strength": 0,
+            "visible": True,
+            "back_color": int(row[5] if row[5] is not None else -1),
+            "language": "",
+            "vertical": "",
+            "children": [],
+        }
+    return _assemble_workspace(nodes)
+
+
+def _assemble_workspace(nodes: Mapping[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Link workspace nodes by parent id and compute subtree totals."""
     roots: list[dict[str, Any]] = []
     for node in nodes.values():
         parent = nodes.get(int(node["parent_id"]))
@@ -477,92 +631,225 @@ def _workspace_cluster_tree(project: KapProject) -> list[dict[str, Any]]:
         )
         candidates = [own_min] if own_count else []
         candidates.extend(
-            float(child["min_volume"])
-            for child in node["children"]
-            if child["total"]
+            float(child["min_volume"]) for child in node["children"] if child["total"]
         )
         node["min_volume"] = min(candidates) if candidates else 0.0
         return int(node["total"])
 
     for root in roots:
         total(root)
+        _sort_workspace(root)
     roots.sort(key=lambda node: (int(node["sort_order"]), int(node["id"])))
     return roots
 
 
-def _workspace_result_tree(project: KapProject) -> list[dict[str, Any]]:
-    nodes = _tree(project, "results")
-    volumes = _volume_map(project, "results")
-
-    def decorate(items: list[dict[str, Any]]) -> tuple[int, float, float]:
-        total_count = 0
-        total_volume = 0.0
-        mins: list[float] = []
-        for node in items:
-            own_count = int(node.get("count") or 0)
-            own_volume, own_min = volumes.get(int(node["id"]), (0.0, 0.0))
-            child_count, child_volume, child_min = decorate(node.get("children") or [])
-            node["strength"] = 0
-            node["visible"] = True
-            node["vertical"] = node.get("vertical", "")
-            node["count"] = own_count
-            node["total"] = own_count + child_count
-            node["volume"] = float(own_volume) + float(child_volume)
-            candidates = [float(own_min)] if own_count else []
-            if child_count:
-                candidates.append(float(child_min))
-            node["min_volume"] = min(candidates) if candidates else 0.0
-            total_count += int(node["total"])
-            total_volume += float(node["volume"])
-            if node["min_volume"]:
-                mins.append(float(node["min_volume"]))
-        return total_count, total_volume, min(mins) if mins else 0.0
-
-    decorate(nodes)
-    return nodes
+def _sort_workspace(node: dict[str, Any]) -> None:
+    node["children"].sort(key=lambda child: (int(child["sort_order"]), int(child["id"])))
+    for child in node["children"]:
+        _sort_workspace(child)
 
 
-def _workspace_stats(project: KapProject, tab: str) -> dict[str, int]:
-    stats = project.stats()
+def _workspace_stats(
+    project: KapProject,
+    tab: str,
+    tab_id: int | None = None,
+) -> dict[str, int]:
+    """Return the pane and global counters shown in the status bars."""
     conn = project.connection
     if tab == "clusters":
-        phrases = int(stats.get("cluster_phrases", 0))
+        scope, params = _tab_sql("p", tab_id)
+        phrases = int(
+            conn.execute(
+                "SELECT count(*) FROM Phrases p WHERE p.Visible = 1" + scope, params
+            ).fetchone()[0]
+        )
         collected = int(
             conn.execute(
                 "SELECT count(DISTINCT s.id_phrase) FROM SprUrls s "
-                "JOIN Phrases p ON p.Id = s.id_phrase WHERE p.Cluster <> 0"
+                "JOIN Phrases p ON p.Id = s.id_phrase WHERE p.Visible = 1" + scope,
+                params,
             ).fetchone()[0]
         )
     else:
-        phrases = int(stats.get("phrases", 0))
+        scope, params = _tab_sql("r", tab_id)
+        phrases = int(
+            conn.execute(
+                "SELECT count(*) FROM ResTable r WHERE r.isGroup = 0" + scope, params
+            ).fetchone()[0]
+        )
         collected = int(
             conn.execute(
                 "SELECT count(DISTINCT s.id_phrase) FROM SprUrls s "
-                "JOIN ResTable r ON r.PhraseID = s.id_phrase AND r.isGroup = 0"
+                "JOIN ResTable r ON r.PhraseID = s.id_phrase "
+                "WHERE r.isGroup = 0" + scope,
+                params,
             ).fetchone()[0]
         )
-    return {"phrases": phrases, "collected": collected, "total": phrases}
-
-
-def _workspace_phrase_view(phrase: Any, metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    params = dict(getattr(phrase, "params", {}) or {})
-    if metadata:
-        params.update(metadata)
-    volume = getattr(phrase, "volume", None)
-    if volume is None:
-        volume = params.get("P_N1")
+    total = int(conn.execute("SELECT count(*) FROM Phrases").fetchone()[0])
+    total_collected = int(
+        conn.execute(
+            "SELECT count(DISTINCT s.id_phrase) FROM SprUrls s "
+            "JOIN Phrases p ON p.Id = s.id_phrase"
+        ).fetchone()[0]
+    )
     return {
-        "row_id": int(getattr(phrase, "row_id", 0) or 0),
-        "phrase_id": int(getattr(phrase, "phrase_id", 0) or 0),
-        "text": str(getattr(phrase, "text", "") or ""),
-        "group_id": int(getattr(phrase, "group_id", 0) or 0),
-        "sort_order": int(getattr(phrase, "sort_order", 0) or 0),
-        "volume": volume,
-        "language": getattr(phrase, "language", None) or params.get("P_S3", ""),
-        "vertical": params.get("P_S4", ""),
-        "competition": params.get("P_S1", ""),
-        "market": params.get("P_S2", ""),
+        "phrases": phrases,
+        "collected": collected,
+        "total": total,
+        "total_collected": total_collected,
     }
+
+
+_PHRASE_FIELDS = (
+    "P_N1",
+    "P_N2",
+    "P_S1",
+    "P_N3",
+    "P_N4",
+    "P_S2",
+    "P_S3",
+    "P_S4",
+)
+
+
+def _workspace_phrase_rows(
+    project: KapProject,
+    tab: str,
+    tab_id: int | None,
+    group_id: int,
+    search: str,
+    limit: int,
+    offset: int,
+) -> tuple[list[dict[str, Any]], int | None]:
+    """Return one page of phrase rows plus the unpaged total.
+
+    ``search`` is evaluated in Python because phrase texts are encrypted and
+    ``KapProject.phrases`` has no ``idTab`` filter.  The scan is capped at
+    :data:`WORKSPACE_SCAN_LIMIT` rows per request.
+    """
+    conn = project.connection
+    scope, params = _tab_sql("p", tab_id)
+    if tab == "clusters":
+        sql = (
+            "SELECT p.Id, p.Id, p.Phrase, p.Cluster, p.SortOrder, p.BackColor, p.Visible, "
+            "p.GeoMatchesYandex, p.GeoMatchesGoogle, p.CntMainPage_Y, NULL, NULL, "
+            + ", ".join(f"v.{name}" for name in _PHRASE_FIELDS)
+            + " FROM Phrases p LEFT JOIN ParValueImp v ON v.ID = p.Id "
+            "WHERE p.Visible = 1" + scope + " AND p.Cluster = ? "
+            "ORDER BY p.SortOrder, p.Id"
+        )
+        args = list(params) + [int(group_id)]
+    else:
+        sql = (
+            "SELECT r.id, r.PhraseID, COALESCE(NULLIF(r.Phrase, ''), p.Phrase), r.parentID, "
+            "r.SortOrder, r.BackColor, 0, p.GeoMatchesYandex, p.GeoMatchesGoogle, "
+            "p.CntMainPage_Y, NULL, r.Comment, "
+            + ", ".join(f"v.{name}" for name in _PHRASE_FIELDS)
+            + " FROM ResTable r LEFT JOIN Phrases p ON p.Id = r.PhraseID "
+            "LEFT JOIN ParValueImp v ON v.ID = r.PhraseID "
+            "WHERE r.isGroup = 0" + scope + " AND r.parentID = ? "
+            "ORDER BY r.SortOrder, r.id"
+        )
+        args = list(params) + [int(group_id)]
+    rows = conn.execute(sql, args).fetchall()
+    needle = search.strip().casefold()
+    if needle:
+        rows = [row for row in rows if needle in _decrypt(row[2]).casefold()]
+    total = None if needle else len(rows)
+    page = rows[max(0, offset) : max(0, offset) + max(1, limit)]
+    phrases = []
+    for row in page:
+        params_map = {
+            name: row[12 + index] for index, name in enumerate(_PHRASE_FIELDS)
+        }
+        phrases.append(
+            {
+                "row_id": int(row[0] or 0),
+                "phrase_id": int(row[1] or 0),
+                "text": _decrypt(row[2]),
+                "group_id": int(row[3] or 0),
+                "sort_order": int(row[4] or 0),
+                "back_color": int(row[5] if row[5] is not None else -1),
+                "visible": bool(row[6]),
+                "geo_y": row[7],
+                "geo_g": row[8],
+                "cnt_main_page": row[9],
+                "relevant_page": row[10] or "",
+                "comment": row[11] or "",
+                "volume": params_map.get("P_N1"),
+                "p_n2": params_map.get("P_N2"),
+                "competition": params_map.get("P_S1"),
+                "p_n3": params_map.get("P_N3"),
+                "p_n4": params_map.get("P_N4"),
+                "market": params_map.get("P_S2"),
+                "language": params_map.get("P_S3") or "",
+                "vertical": params_map.get("P_S4") or "",
+            }
+        )
+    return phrases, total
+
+
+#: Upper bound on rows decrypted for one phrase page request.
+WORKSPACE_SCAN_LIMIT = 20000
+
+
+def _workspace_columns(conn: sqlite3.Connection, tab_id: int | None) -> list[dict[str, Any]]:
+    """Return the column checklist of one tab, backed by ColumnsSettingsByTabs."""
+    stored: dict[str, tuple[bool, int]] = {}
+    if tab_id is not None:
+        try:
+            for row in conn.execute(
+                "SELECT NameIn, Visible, Position FROM ColumnsSettingsByTabs "
+                "WHERE IdTab = ? ORDER BY Position",
+                (int(tab_id),),
+            ):
+                stored[str(row[0])] = (bool(row[1]), int(row[2] or 0))
+        except sqlite3.Error:
+            stored = {}
+    columns = []
+    for index, key in enumerate(COLUMN_KEYS):
+        if key in stored:
+            visible, position = stored[key]
+        else:
+            visible, position = key in DEFAULT_COLUMNS, index
+        columns.append(
+            {
+                "key": key,
+                "label": COLUMN_LABELS[key],
+                "visible": bool(visible),
+                "position": int(position),
+            }
+        )
+    columns.sort(key=lambda item: (item["position"], COLUMN_KEYS.index(item["key"])))
+    return columns
+
+
+def _write_workspace_columns(
+    conn: sqlite3.Connection, tab_id: int, visible: Sequence[str]
+) -> None:
+    """Persist the visible column set of one tab (the column manager «Применить»)."""
+    wanted = {key for key in visible if key in COLUMN_KEYS}
+    existing = {
+        str(row[0]): int(row[1] or 0)
+        for row in conn.execute(
+            "SELECT NameIn, Position FROM ColumnsSettingsByTabs WHERE IdTab = ?",
+            (int(tab_id),),
+        )
+    }
+    for index, key in enumerate(COLUMN_KEYS):
+        flag = 1 if key in wanted else 0
+        if key in existing:
+            conn.execute(
+                "UPDATE ColumnsSettingsByTabs SET Visible = ? WHERE IdTab = ? AND NameIn = ?",
+                (flag, int(tab_id), key),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO ColumnsSettingsByTabs (IdTab, NameIn, Visible, Position, "
+                "AdvancedColumnMode) VALUES (?, ?, ?, ?, 0)",
+                (int(tab_id), key, flag, index),
+            )
+    conn.commit()
 
 
 def _walk(nodes: Iterable[dict[str, Any]], depth: int = 0) -> Iterator[tuple[dict[str, Any], int]]:
@@ -765,6 +1052,7 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             (STATIC_DIR / "app.js").stat().st_mtime,
             (STATIC_DIR / "workspace.css").stat().st_mtime,
             (STATIC_DIR / "workspace.js").stat().st_mtime,
+            (STATIC_DIR / "workspace-tools.js").stat().st_mtime,
         )
         app.state.asset_version = str(int(asset_mtime))
     except OSError:
@@ -990,19 +1278,33 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
 
     # -- workspace API -------------------------------------------------------
 
+    def _pane_tabs(project: KapProject) -> dict[str, list[dict[str, Any]]]:
+        rows = _tab_rows(project.connection)
+        return {
+            pane: [row for row in rows if row["type"] == TAB_TYPES[pane] and not row["disabled"]]
+            for pane in TABS
+        }
+
     @app.get("/api/workspace/tree")
-    def workspace_tree(request: Request, tab: str = "clusters"):
+    def workspace_tree(
+        request: Request,
+        tab: str = "clusters",
+        tab_id: int | None = None,
+        hidden: int = 0,
+    ):
         if tab not in TABS:
             raise WebError(f"Неизвестная вкладка: {tab}", 400)
         with _open(request.app.state.kap_path, readonly=True) as project:
+            resolved = _resolve_tab_id(project.connection, tab, tab_id)
             nodes = (
-                _workspace_cluster_tree(project)
+                _workspace_cluster_tree(project, resolved, bool(hidden))
                 if tab == "clusters"
-                else _workspace_result_tree(project)
+                else _workspace_result_tree(project, resolved)
             )
-            stats = _workspace_stats(project, tab)
+            stats = _workspace_stats(project, tab, resolved)
+            tabs = _pane_tabs(project)
         stats["groups"] = sum(1 for _node, _depth in _walk(nodes))
-        return {"tab": tab, "nodes": nodes, "stats": stats}
+        return {"tab": tab, "tab_id": resolved, "nodes": nodes, "stats": stats, "tabs": tabs}
 
     @app.get("/api/workspace/phrases")
     def workspace_phrases(
@@ -1012,63 +1314,465 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         limit: int = 500,
         offset: int = 0,
         search: str = "",
+        tab_id: int | None = None,
     ):
         if tab not in TABS:
             raise WebError(f"Неизвестная вкладка: {tab}", 400)
         limit = max(1, min(int(limit or 500), 1000))
         offset = max(0, int(offset or 0))
         with _open(request.app.state.kap_path, readonly=True) as project:
-            items = project.phrases(
-                int(group_id),
-                search.strip() or None,
-                limit,
-                offset,
-                tab=tab,
+            resolved = _resolve_tab_id(project.connection, tab, tab_id)
+            phrases, total = _workspace_phrase_rows(
+                project, tab, resolved, int(group_id), search.strip(), limit, offset
             )
-            metadata: dict[int, dict[str, Any]] = {}
-            if tab == "clusters" and items:
-                ids = [int(item.phrase_id) for item in items]
-                marks = ",".join("?" * len(ids))
-                for row in project.connection.execute(
-                    "SELECT ID, P_N1, P_S1, P_S2, P_S3, P_S4 FROM ParValueImp "
-                    f"WHERE ID IN ({marks})",
-                    ids,
-                ):
-                    metadata[int(row[0])] = {
-                        "P_N1": row[1],
-                        "P_S1": row[2],
-                        "P_S2": row[3],
-                        "P_S3": row[4],
-                        "P_S4": row[5],
-                    }
-            phrases = [
-                _workspace_phrase_view(item, metadata.get(int(item.phrase_id)))
-                for item in items
-            ]
-            if search.strip():
-                total: int | None = None
-            elif tab == "clusters":
-                total = int(
-                    project.connection.execute(
-                        "SELECT count(*) FROM Phrases WHERE Cluster = ?",
-                        (int(group_id),),
-                    ).fetchone()[0]
-                )
-            else:
-                total = int(
-                    project.connection.execute(
-                        "SELECT count(*) FROM ResTable WHERE isGroup = 0 AND parentID = ?",
-                        (int(group_id),),
-                    ).fetchone()[0]
-                )
         return {
             "tab": tab,
+            "tab_id": resolved,
             "group_id": int(group_id),
             "phrases": phrases,
             "total": total,
             "limit": limit,
             "offset": offset,
         }
+
+    @app.get("/api/workspace/tabs")
+    def workspace_tabs(request: Request):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            tabs = _pane_tabs(project)
+            active = {
+                pane: _resolve_tab_id(project.connection, pane, None) for pane in TABS
+            }
+        return {"tabs": tabs, "active": active}
+
+    @app.post("/api/workspace/tabs", dependencies=writable)
+    def workspace_create_tab(request: Request, pane: str = Form(...), name: str = Form("")):
+        if pane not in TABS:
+            raise WebError(f"Неизвестная панель: {pane}", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            rows = _tab_rows(conn, pane)
+            numbers = []
+            for row in rows:
+                suffix = row["name"].strip().removeprefix("Вкладка")
+                numbers.append(int(suffix) if suffix.isdigit() else 1)
+            label = name.strip() or f"Вкладка{max(numbers, default=0) + 1}"
+            position = max((row["position"] for row in rows), default=-1) + 1
+            cursor = conn.execute(
+                "INSERT INTO Tabs (Name, TypeTab, URLforClustering, Disabled, Position) "
+                "VALUES (?, ?, '', 0, ?)",
+                (label, TAB_TYPES[pane], position),
+            )
+            conn.commit()
+            tab_id = int(cursor.lastrowid or 0)
+        return {"ok": True, "id": tab_id, "name": label, "pane": pane, "position": position}
+
+    @app.post("/api/workspace/tabs/{tab_id}/rename", dependencies=writable)
+    def workspace_rename_tab(request: Request, tab_id: int, name: str = Form(...)):
+        clean = name.strip()
+        if not clean:
+            raise WebError("Название вкладки не может быть пустым", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            if conn.execute("SELECT 1 FROM Tabs WHERE id = ?", (int(tab_id),)).fetchone() is None:
+                raise WebError(f"Вкладка {tab_id} не найдена", 404)
+            conn.execute("UPDATE Tabs SET Name = ? WHERE id = ?", (clean, int(tab_id)))
+            conn.commit()
+        return {"ok": True, "id": int(tab_id), "name": clean}
+
+    @app.post("/api/workspace/tabs/{tab_id}/delete", dependencies=writable)
+    def workspace_delete_tab(request: Request, tab_id: int):
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            row = conn.execute(
+                "SELECT TypeTab FROM Tabs WHERE id = ?", (int(tab_id),)
+            ).fetchone()
+            if row is None:
+                raise WebError(f"Вкладка {tab_id} не найдена", 404)
+            active = [
+                item
+                for item in _tab_rows(conn)
+                if item["type"] == int(row[0]) and not item["disabled"]
+            ]
+            if len(active) <= 1:
+                raise WebError("Нельзя удалить последнюю вкладку", 400)
+            # The oracle keeps the row and marks it disabled (flags 1, 1).
+            conn.execute("UPDATE Tabs SET Disabled = 1 WHERE id = ?", (int(tab_id),))
+            conn.commit()
+        return {"ok": True, "id": int(tab_id)}
+
+    @app.get("/api/workspace/columns")
+    def workspace_columns(request: Request, tab: str = "clusters", tab_id: int | None = None):
+        if tab not in TABS:
+            raise WebError(f"Неизвестная вкладка: {tab}", 400)
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            resolved = _resolve_tab_id(project.connection, tab, tab_id)
+            columns = _workspace_columns(project.connection, resolved)
+        return {"tab": tab, "tab_id": resolved, "columns": columns}
+
+    @app.post("/api/workspace/columns", dependencies=writable)
+    def workspace_save_columns(
+        request: Request,
+        tab: str = Form("clusters"),
+        tab_id: int = Form(...),
+        visible: str = Form(""),
+    ):
+        if tab not in TABS:
+            raise WebError(f"Неизвестная вкладка: {tab}", 400)
+        keys = [item.strip() for item in visible.split(",") if item.strip()]
+        unknown = [key for key in keys if key not in COLUMN_KEYS]
+        if unknown:
+            raise WebError(f"Неизвестный столбец: {', '.join(unknown)}", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            if conn.execute("SELECT 1 FROM Tabs WHERE id = ?", (int(tab_id),)).fetchone() is None:
+                raise WebError(f"Вкладка {tab_id} не найдена", 404)
+            _call(_write_workspace_columns, conn, int(tab_id), keys)
+        return {"ok": True, "tab_id": int(tab_id), "visible": keys}
+
+    @app.post("/api/workspace/visibility", dependencies=writable)
+    def workspace_visibility(
+        request: Request,
+        kind: str = Form(...),
+        id: int = Form(...),
+        value: str = Form(""),
+    ):
+        """Flip or set ``Phrases.Visible`` / ``Clusters.Visible``.
+
+        An empty ``value`` flips the current flag (the eye button).  The
+        ``-1`` "НЕ СГРУППИРОВАНО" bucket always stays visible.
+        """
+        if kind not in ("phrase", "cluster"):
+            raise WebError(f"Неизвестный тип: {kind}", 400)
+        table = "Phrases" if kind == "phrase" else "Clusters"
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            row = conn.execute(
+                f"SELECT Visible FROM {table} WHERE Id = ?", (int(id),)
+            ).fetchone()
+            if row is None:
+                raise WebError(f"{'Фраза' if kind == 'phrase' else 'Кластер'} {id} не найден", 404)
+            current = bool(row[0])
+            if value.strip() == "":
+                new_value = not current
+            else:
+                new_value = value.strip().lower() in ("1", "true", "on", "yes")
+            if kind == "cluster" and int(id) == -1:
+                new_value = True
+            conn.execute(
+                f"UPDATE {table} SET Visible = ? WHERE Id = ?",
+                (1 if new_value else 0, int(id)),
+            )
+            conn.commit()
+        return {"ok": True, "kind": kind, "id": int(id), "visible": new_value}
+
+    @app.post("/api/workspace/color", dependencies=writable)
+    def workspace_color(
+        request: Request,
+        kind: str = Form(...),
+        id: int = Form(...),
+        color: int = Form(-1),
+    ):
+        """Set ``BackColor`` on a cluster, a left-pane phrase or a right-pane row."""
+        tables = {"cluster": ("Clusters", "Id"), "phrase": ("Phrases", "Id"), "result": ("ResTable", "id")}
+        if kind not in tables:
+            raise WebError(f"Неизвестный тип: {kind}", 400)
+        if not -1 <= int(color) <= PALETTE_SIZE:
+            raise WebError("Цвет вне палитры", 400)
+        table, key = tables[kind]
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            if conn.execute(
+                f"SELECT 1 FROM {table} WHERE {key} = ?", (int(id),)
+            ).fetchone() is None:
+                raise WebError(f"Строка {id} не найдена", 404)
+            conn.execute(
+                f"UPDATE {table} SET BackColor = ? WHERE {key} = ?", (int(color), int(id))
+            )
+            conn.commit()
+        return {"ok": True, "kind": kind, "id": int(id), "color": int(color)}
+
+    @app.post("/api/workspace/compare")
+    def workspace_compare(
+        request: Request,
+        ids: str = Form(...),
+        top_n: int = Form(10),
+        engine: str = Form("google"),
+    ):
+        """Compare the SERP tops of 2-10 selected phrases (CLU-13)."""
+        phrase_ids = [int(item) for item in ids.replace(" ", "").split(",") if item]
+        phrase_ids = list(dict.fromkeys(phrase_ids))
+        if not 2 <= len(phrase_ids) <= 10:
+            raise WebError("Фраз для сравнения должно быть минимум 2 и максимум 10.", 400)
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            result = ClusterEngine(project).compare_tops(
+                phrase_ids,
+                max(1, min(int(top_n or 10), 100)),
+                engine=engine if engine in ("yandex", "google") else None,
+            )
+        return result
+
+    @app.get("/api/workspace/positions")
+    def workspace_positions(request: Request):
+        """Return the position columns and row count (read-only view)."""
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            try:
+                columns = PositionStore(project).columns()
+            except Exception:
+                columns = []
+            try:
+                total = int(
+                    project.connection.execute("SELECT count(*) FROM Positions").fetchone()[0]
+                )
+            except sqlite3.Error:
+                total = 0
+        return {
+            "columns": [
+                {"name": column.name, "engine": column.engine, "created": column.created}
+                for column in columns
+            ],
+            "total": total,
+        }
+
+    @app.get("/api/workspace/log")
+    def workspace_log(request: Request, limit: int = 200):
+        limit = max(1, min(int(limit or 200), 1000))
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            try:
+                rows = project.connection.execute(
+                    "SELECT Message, Proxy, Time, Version FROM Log ORDER BY Id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            except sqlite3.Error:
+                rows = []
+        return {
+            "rows": [
+                {"message": str(row[0]), "proxy": str(row[1]), "time": str(row[2]), "version": str(row[3])}
+                for row in rows
+            ]
+        }
+
+    def _phrase_texts(project: KapProject, ids: Sequence[int]) -> dict[int, str]:
+        if not ids:
+            return {}
+        ids = list(ids)[:500]
+        marks = ",".join("?" * len(ids))
+        return {
+            int(row[0]): _decrypt(row[1])
+            for row in project.connection.execute(
+                f"SELECT Id, Phrase FROM Phrases WHERE Id IN ({marks})", ids
+            )
+        }
+
+    @app.post("/api/workspace/find")
+    def workspace_find(
+        request: Request,
+        query: str = Form(...),
+        scope: str = Form("all"),
+        case_sensitive: int = Form(0),
+        regex: int = Form(0),
+    ):
+        if not query.strip():
+            raise WebError("Запрос не может быть пустым", 400)
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            ids = CleaningTools(project).find(
+                query,
+                regex=bool(regex),
+                case_sensitive=bool(case_sensitive),
+                scope=scope,
+            )
+            texts = _phrase_texts(project, ids)
+        return {
+            "count": len(ids),
+            "rows": [{"id": item, "text": texts.get(item, "")} for item in ids[:200]],
+        }
+
+    @app.post("/api/workspace/replace", dependencies=writable)
+    def workspace_replace(
+        request: Request,
+        query: str = Form(...),
+        replacement: str = Form(""),
+        scope: str = Form("all"),
+        case_sensitive: int = Form(0),
+        regex: int = Form(0),
+    ):
+        if not query.strip():
+            raise WebError("Запрос не может быть пустым", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            count = CleaningTools(project).replace(
+                query,
+                replacement,
+                regex=bool(regex),
+                case_sensitive=bool(case_sensitive),
+                scope=scope,
+            )
+        return {"ok": True, "replaced": int(count)}
+
+    @app.post("/api/workspace/duplicates")
+    def workspace_duplicates(
+        request: Request,
+        scope: str = Form("all"),
+        exact: int = Form(0),
+        exclude: str = Form(""),
+    ):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            groups = CleaningTools(project).find_duplicates(
+                "exact" if exact else "general",
+                scope=scope,
+                exclude_words=exclude or None,
+            )
+            flat = [phrase_id for group in groups for phrase_id in group]
+            texts = _phrase_texts(project, flat)
+        return {
+            "count": len(groups),
+            "groups": [
+                [
+                    {"id": phrase_id, "text": texts.get(phrase_id, "")}
+                    for phrase_id in group[:20]
+                ]
+                for group in groups[:100]
+            ],
+        }
+
+    @app.get("/api/workspace/stopwords")
+    def workspace_stopwords(request: Request):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            lists = CleaningTools(project).stop_word_lists()
+        return {"lists": lists}
+
+    @app.post("/api/workspace/stopwords/apply")
+    def workspace_apply_stopwords(
+        request: Request,
+        list_id: int = Form(...),
+        scope: str = Form("all"),
+        wordform: str = Form("partial"),
+    ):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            ids = CleaningTools(project).apply_stop_words(
+                int(list_id), scope=scope, wordform=wordform
+            )
+            texts = _phrase_texts(project, ids)
+        return {
+            "count": len(ids),
+            "rows": [{"id": item, "text": texts.get(item, "")} for item in ids[:200]],
+        }
+
+    @app.post("/api/workspace/clear-urls", dependencies=writable)
+    def workspace_clear_urls(request: Request):
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            removed = SerpRepository(project).clear()
+        return {"ok": True, "removed": int(removed)}
+
+    @app.post("/api/workspace/collect", dependencies=writable)
+    def workspace_collect(
+        request: Request,
+        kind: str = Form(...),
+        ids: str = Form(""),
+        text: str = Form(""),
+        engine: str = Form("google"),
+        top_n: int = Form(10),
+        region: str = Form(""),
+        domain: str = Form(""),
+        language: str = Form(""),
+        device: str = Form(""),
+    ):
+        """Collect suggestions, Wordstat frequency or SERP through XMLRiver.
+
+        Credentials come from ``XMLRIVER_URL`` / ``XMLRIVER_USER`` /
+        ``XMLRIVER_KEY`` or from the ``OSS.XmlRiverUrl`` project property.
+        Without them the endpoint answers 400 with a readable message, so the
+        flyouts stay honest offline.
+        """
+        if kind not in ("suggestions", "questions", "wordstat", "serp"):
+            raise WebError(f"Неизвестный тип сбора: {kind}", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            url = os.environ.get("XMLRIVER_URL", "").strip()
+            if not url:
+                row = project.connection.execute(
+                    "SELECT PropertyValue FROM Properties WHERE PropertyName = 'OSS.XmlRiverUrl'"
+                ).fetchone()
+                url = str(row[0]).strip() if row else ""
+            user = os.environ.get("XMLRIVER_USER", "").strip()
+            key = os.environ.get("XMLRIVER_KEY", "").strip()
+            if not url and not key:
+                raise WebError(
+                    "Не настроен XMLRiver: задайте XMLRIVER_URL/XMLRIVER_KEY "
+                    "или свойство OSS.XmlRiverUrl",
+                    400,
+                )
+            phrase_ids = [int(item) for item in ids.replace(" ", "").split(",") if item]
+            texts: list[tuple[int, str]] = []
+            for phrase_id in phrase_ids:
+                row = project.connection.execute(
+                    "SELECT Phrase FROM Phrases WHERE Id = ?", (phrase_id,)
+                ).fetchone()
+                if row is not None:
+                    texts.append((phrase_id, _decrypt(row[0])))
+            seed = text.strip()
+            if not texts and seed:
+                texts = [(0, seed)]
+            if not texts:
+                raise WebError("Не выбраны фразы для сбора", 400)
+            collector = XmlRiverCollector(
+                url, user=user or None, key=key or None
+            )
+            options = {
+                "region": region.strip() or None,
+                "language": language.strip() or None,
+            }
+            payload: dict[str, Any] = {"kind": kind, "phrases": len(texts)}
+            if kind in ("suggestions", "questions"):
+                variants = ("",) if kind == "suggestions" else (
+                    "", " как", " что", " почему", " где", " когда", " сколько", " какой",
+                )
+                suggestions: list[str] = []
+                for _phrase_id, phrase_text in texts[:20]:
+                    suggestions.extend(
+                        collector.collect_suggestions(
+                            phrase_text,
+                            engine if engine in ("google", "yandex") else "google",
+                            variants=variants,
+                            **options,
+                        )
+                    )
+                payload["suggestions"] = list(dict.fromkeys(suggestions))[:500]
+            elif kind == "wordstat":
+                frequencies = collector.collect_wordstat(texts[0][1] if len(texts) == 1 else [t for _i, t in texts], **options)
+                conn = project.connection
+                updated = 0
+                for phrase_id, phrase_text in texts:
+                    if phrase_text not in frequencies:
+                        continue
+                    conn.execute(
+                        "INSERT OR IGNORE INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
+                        (phrase_id, crypto.encrypt(phrase_text)),
+                    )
+                    conn.execute(
+                        "UPDATE ParValueImp SET P_N1 = ? WHERE ID = ?",
+                        (int(frequencies[phrase_text]), phrase_id),
+                    )
+                    updated += 1
+                conn.commit()
+                payload["updated"] = updated
+                payload["frequencies"] = frequencies
+            else:
+                engine_name = engine if engine in ("google", "yandex") else "google"
+                serp = collector.collect_serp(
+                    [t for _i, t in texts],
+                    engine=engine_name,
+                    top_n=max(1, min(int(top_n or 10), 100)),
+                    domain=domain.strip() or None,
+                    device=device.strip() or None,
+                    **options,
+                )
+                store = SerpRepository(project)
+                written = 0
+                for phrase_id, phrase_text in texts:
+                    if phrase_id:
+                        written += store.set_phrase_urls(
+                            phrase_id, engine_name, serp.get(phrase_text, [])
+                        )
+                payload["urls"] = written
+        return payload
 
     @app.post("/api/workspace/cluster", dependencies=writable)
     def workspace_cluster(
@@ -1081,11 +1785,13 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         if mode not in ("soft", "middle", "hard"):
             raise WebError(f"Неизвестный режим кластеризации: {mode}", 400)
         with _open(request.app.state.kap_path, readonly=False) as project:
+            # The oracle clusters the visible working set only (Phrases.Visible=1).
             ids = [
                 int(row[0])
                 for row in project.connection.execute(
                     "SELECT DISTINCT s.id_phrase FROM SprUrls s "
-                    "JOIN Phrases p ON p.Id = s.id_phrase WHERE s.Disabled = 0"
+                    "JOIN Phrases p ON p.Id = s.id_phrase "
+                    "WHERE s.Disabled = 0 AND p.Visible = 1"
                 )
             ]
             if not ids:
@@ -1097,7 +1803,7 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 top_n=max(1, int(top_n)),
                 engine=engine if engine in ("yandex", "google") else None,
             )
-            written = apply_clusters(project, results, replace=True)
+            written = apply_clusters(project, results, visible_scope=True)
             stats = _workspace_stats(project, "clusters")
             stats["groups"] = int(
                 project.connection.execute("SELECT count(*) FROM Clusters").fetchone()[0]
@@ -1174,12 +1880,24 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         request: Request,
         group_id: int = Form(...),
         text: str = Form(...),
+        tab_id: int = Form(0),
     ):
         clean = text.strip()
         if not clean:
             raise WebError("Фраза не может быть пустой", 400)
         with _open(request.app.state.kap_path, readonly=False) as project:
             row_id = _call(project.add_phrase, int(group_id), clean)
+            if int(tab_id or 0) > 0:
+                conn = project.connection
+                conn.execute(
+                    "UPDATE ResTable SET idTab = ? WHERE id = ?", (int(tab_id), int(row_id))
+                )
+                conn.execute(
+                    "UPDATE Phrases SET idTab = ? WHERE Id = "
+                    "(SELECT PhraseID FROM ResTable WHERE id = ?)",
+                    (int(tab_id), int(row_id)),
+                )
+                conn.commit()
         return {"ok": True, "row_id": int(row_id), "group_id": int(group_id), "text": clean}
 
     @app.post("/api/workspace/phrases/{phrase_id}/move", dependencies=writable)
@@ -1187,16 +1905,54 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         request: Request,
         phrase_id: int,
         group_id: int = Form(...),
+        tab: str = Form("results"),
     ):
         with _open(request.app.state.kap_path, readonly=False) as project:
-            _call(project.move_phrase, int(phrase_id), int(group_id))
-        return {"ok": True, "row_id": int(phrase_id), "group_id": int(group_id)}
+            if tab == "clusters":
+                conn = project.connection
+                if conn.execute(
+                    "SELECT 1 FROM Phrases WHERE Id = ?", (int(phrase_id),)
+                ).fetchone() is None:
+                    raise WebError(f"Фраза {phrase_id} не найдена", 404)
+                if conn.execute(
+                    "SELECT 1 FROM Clusters WHERE Id = ?", (int(group_id),)
+                ).fetchone() is None:
+                    raise WebError(f"Кластер {group_id} не найден", 404)
+                conn.execute(
+                    "UPDATE Phrases SET Cluster = ? WHERE Id = ?",
+                    (int(group_id), int(phrase_id)),
+                )
+                conn.commit()
+            else:
+                _call(project.move_phrase, int(phrase_id), int(group_id))
+        return {"ok": True, "row_id": int(phrase_id), "group_id": int(group_id), "tab": tab}
 
     @app.post("/api/workspace/phrases/{phrase_id}/delete", dependencies=writable)
-    def workspace_delete_phrase(request: Request, phrase_id: int):
+    def workspace_delete_phrase(
+        request: Request, phrase_id: int, tab: str = Form("results")
+    ):
         with _open(request.app.state.kap_path, readonly=False) as project:
-            _call(project.delete_phrase, int(phrase_id))
-        return {"ok": True, "row_id": int(phrase_id)}
+            if tab == "clusters":
+                # A left-pane row is a master Phrases row; there is no ResTable
+                # leaf to delete.  Same cleanup as KapProject._purge_phrases,
+                # with the public backup call first.
+                conn = project.connection
+                if conn.execute(
+                    "SELECT 1 FROM Phrases WHERE Id = ?", (int(phrase_id),)
+                ).fetchone() is None:
+                    raise WebError(f"Фраза {phrase_id} не найдена", 404)
+                project.make_backup()
+                conn.execute("DELETE FROM SprUrls WHERE id_phrase = ?", (int(phrase_id),))
+                conn.execute(
+                    "DELETE FROM ResTable WHERE isGroup = 0 AND PhraseID = ?",
+                    (int(phrase_id),),
+                )
+                conn.execute("DELETE FROM ParValueImp WHERE ID = ?", (int(phrase_id),))
+                conn.execute("DELETE FROM Phrases WHERE Id = ?", (int(phrase_id),))
+                conn.commit()
+            else:
+                _call(project.delete_phrase, int(phrase_id))
+        return {"ok": True, "row_id": int(phrase_id), "tab": tab}
 
     # -- tree ----------------------------------------------------------------
 
@@ -1528,6 +2284,85 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         )
 
     # -- settings ------------------------------------------------------------
+
+    @app.get("/api/workspace/settings")
+    def workspace_settings_read(request: Request):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            clustering = _read_settings(project)
+            names = ["URLRelevantPage", "OSS.XmlRiverUrl"] + [
+                f"AutoCollect{day}"
+                for day in (
+                    "Enabled", "TimeStart", "Monday", "Tuesday", "Wednesday",
+                    "Thursday", "Friday", "Saturday", "Sunday",
+                )
+            ]
+            marks = ",".join("?" * len(names))
+            stored = {
+                str(row[0]): str(row[1])
+                for row in project.connection.execute(
+                    f"SELECT PropertyName, PropertyValue FROM Properties "
+                    f"WHERE PropertyName IN ({marks})",
+                    names,
+                )
+            }
+        return {"clustering": clustering, "properties": stored}
+
+    @app.post("/api/workspace/settings", dependencies=writable)
+    def workspace_settings(
+        request: Request,
+        mode: str = Form(""),
+        strength: str = Form(""),
+        top_n: str = Form(""),
+        migration: str = Form(""),
+        relevant_page: str | None = Form(None),
+        xmlriver_url: str | None = Form(None),
+        auto_collect: str | None = Form(None),
+        auto_time: str | None = Form(None),
+        weekdays: str | None = Form(None),
+    ):
+        """Save the workspace settings dialog (clustering + project properties)."""
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            if mode or strength or top_n:
+                mode = mode.strip() or "middle"
+                if mode not in CLUSTER_MODES:
+                    raise WebError("Неизвестный тип кластеризации", 400)
+                strength_value = _as_int(strength, 0)
+                top_value = _as_int(top_n, 0)
+                if strength_value < 1 or top_value < 1:
+                    raise WebError("Сила и TOP N должны быть целыми числами не меньше 1", 400)
+                _call(
+                    _write_settings,
+                    project,
+                    {
+                        "mode": mode,
+                        "strength": strength_value,
+                        "top_n": top_value,
+                        "migration": migration.strip().lower() in ("1", "on", "true", "yes"),
+                    },
+                )
+            properties: dict[str, str] = {}
+            if relevant_page is not None:
+                properties["URLRelevantPage"] = relevant_page.strip()
+            if xmlriver_url is not None:
+                properties["OSS.XmlRiverUrl"] = xmlriver_url.strip()
+            if auto_collect is not None:
+                properties["AutoCollectEnabled"] = "1" if auto_collect.strip() in ("1", "on", "true") else "0"
+            if auto_time:
+                properties["AutoCollectTimeStart"] = f"01.01.2000 {auto_time.strip()}:00"
+            if weekdays is not None:
+                wanted = {item.strip() for item in weekdays.split(",") if item.strip()}
+                for day in (
+                    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"
+                ):
+                    properties[f"AutoCollect{day}"] = "1" if day in wanted else "0"
+            for key, value in properties.items():
+                conn.execute(
+                    "INSERT OR REPLACE INTO Properties (PropertyName, PropertyValue) VALUES (?, ?)",
+                    (key, value),
+                )
+            conn.commit()
+        return {"ok": True, "saved": sorted(properties)}
 
     @app.get("/settings", response_class=HTMLResponse)
     def settings_page(request: Request):

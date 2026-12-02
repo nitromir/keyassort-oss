@@ -282,17 +282,17 @@ def test_top_thematic_threshold_and_limit(project: KapProject) -> None:
     _serp_rows(project, rows)
 
     niche = NicheAnalysis(project)
-    assert niche.top_thematic(min_occurrences=10) == [("big.example", 20, 10)]
-    assert niche.top_thematic(min_occurrences=10, limit=1) == [("big.example", 20, 10)]
+    assert niche.top_thematic(min_occurrences=10) == [("https://big.example", 20, 10)]
+    assert niche.top_thematic(min_occurrences=10, limit=1) == [("https://big.example", 20, 10)]
     assert niche.top_thematic(min_occurrences=3) == [
-        ("big.example", 20, 10),
-        ("small.example", 3, 3),
+        ("https://big.example", 20, 10),
+        ("https://small.example", 3, 3),
     ]
     assert niche.top_thematic(min_occurrences=10, engine="yandex") == [
-        ("big.example", 10, 10)
+        ("https://big.example", 10, 10)
     ]
     assert niche.top_thematic(min_occurrences=10, engine="google") == [
-        ("big.example", 10, 10)
+        ("https://big.example", 10, 10)
     ]
 
 
@@ -367,7 +367,7 @@ def test_real_project_search_system_mapping(real_kap_path: Path) -> None:
         assert niche.top_urls_for_phrase(phrase_id, "yandex", top_n=3) == []
         thematic = niche.top_thematic(min_occurrences=10, limit=5)
         assert len(thematic) == 5
-        assert thematic[0] == ("play.google.com", 7272, 2765)
+        assert thematic[0] == ("https://play.google.com", 7272, 2765)
         assert all(mentions >= 10 for _, mentions, _ in thematic)
         assert thematic == sorted(thematic, key=lambda item: (-item[1], item[0]))
         # Positions/PositionColumnsSettings are empty in the reference project.

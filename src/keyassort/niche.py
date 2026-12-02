@@ -9,11 +9,20 @@ and matches the reference project, where every ``SprUrls`` row is
 Fidelity notes:
 
 * ``top_thematic()`` returns both raw SERP mentions and distinct phrases per
-  host, matching the vendor columns «Упоминаний в ТОП» and «Запросов в ТОП».
+  site, matching the vendor columns «Упоминаний в ТОП» and «Запросов в ТОП».
   The ten-occurrence threshold applies to mentions, as the vendor text says
   sites must be encountered 10 or more times.
-* Hosts are used exactly as stored in ``UrlsAll.host``; there is no eTLD+1
-  normalisation (no extra dependency).  Subdomains therefore count separately.
+* Sites are keyed by ``scheme://host`` exactly as KeyAssort does, not by the
+  bare host: the window's URL column shows ``https://play.google.com`` and the
+  vendor export ``docs/audit/sources/samples/export.xlsx`` lists
+  ``https://www.youtube.com`` and ``http://www.youtube.com`` as two separate
+  domains.  The same host over http and https is therefore two rows.  This is
+  verified on the reference project: the full top-20 matches the oracle
+  screenshot row-for-row, including ``https://sourceforge.net`` 2,062 / 1,393
+  (the single ``http://`` row of that host falls below the threshold).
+* Hosts are used as stored in ``UrlsAll.host`` (lowercased); there is no
+  eTLD+1 normalisation (no extra dependency).  Subdomains therefore count
+  separately.
 * ``top_urls(..., top_n=N)`` treats ``top_n`` as the SERP depth to consider,
   matching ``top_urls_for_phrase``; the returned list is ordered by the number
   of phrases the URL ranks for.
@@ -62,37 +71,42 @@ class NicheAnalysis:
         *,
         engine: str | None = None,
     ) -> list[tuple[str, int, int]]:
-        """Return ``(host, mentions, phrase_count)`` for frequent hosts.
+        """Return ``(origin, mentions, phrase_count)`` for frequent sites.
+
+        ``origin`` is the vendor's site key, ``scheme://host`` (for example
+        ``https://play.google.com``).  KeyAssort groups by that key, so the
+        same host over http and https is two rows; see the module notes.
 
         Args:
             min_occurrences: Minimum number of SERP mentions (default 10, as
                 KeyAssort only shows sites encountered 10 or more times).
-            limit: Maximum number of hosts; ``0`` or negative means no limit.
+            limit: Maximum number of sites; ``0`` or negative means no limit.
             engine: Optional ``"yandex"`` or ``"google"`` filter.  ``None``
                 counts both engines, matching a combined view.
         """
         conn = self._connection()
         if not (db.table_exists(conn, "SprUrls") and db.table_exists(conn, "UrlsAll")):
             return []
-        where = ["s.Disabled = 0", "u.host <> ''"]
+        where = ["s.Disabled = 0", "u.host <> ''", "instr(u.url, '://') > 0"]
         params: list[Any] = []
         if engine is not None:
             where.append("s.SearchSystem = ?")
             params.append(_engine_id(engine))
         sql = (
-            "SELECT u.host AS host, count(*) AS mentions, "
+            "SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) "
+            "AS origin, count(*) AS mentions, "
             "count(DISTINCT s.id_phrase) AS phrases FROM SprUrls s "
             "JOIN UrlsAll u ON u.id = s.id_url "
             f"WHERE {' AND '.join(where)} "
-            "GROUP BY u.host HAVING mentions >= ? "
-            "ORDER BY mentions DESC, u.host"
+            "GROUP BY origin HAVING mentions >= ? "
+            "ORDER BY mentions DESC, origin"
         )
         params.append(max(1, int(min_occurrences)))
         if limit and int(limit) > 0:
             sql += " LIMIT ?"
             params.append(int(limit))
         return [
-            (str(row["host"]), int(row["mentions"]), int(row["phrases"]))
+            (str(row["origin"]), int(row["mentions"]), int(row["phrases"]))
             for row in conn.execute(sql, params)
         ]
 

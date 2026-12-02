@@ -1,0 +1,24 @@
+{
+  "content": {
+    "hasNextPage": "yes",
+    "currentPage": "1",
+    "regions": "213",
+    "includingPhrases": {
+      "phraseCaption": "Статистика по словам",
+      "items": [
+        {"number": "12 345", "phrase": "купить слона"},
+        {"number": "1 200", "phrase": "купить слона недорого"},
+        {"number": "300", "phrase": "слон цена"},
+        {"number": "90", "phrase": "купить слона в москве"}
+      ]
+    },
+    "phrasesAssociations": {
+      "phraseCaption": "Статистика по словам",
+      "items": [
+        {"number": "7 777", "phrase": "стоимость слона"},
+        {"number": "15", "phrase": "продажа слонов"}
+      ]
+    }
+  },
+  "block": "l-content"
+}

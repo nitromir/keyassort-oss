@@ -679,6 +679,37 @@ class PositionStore:
                     )
         return inserted
 
+    def prune_history(self, before: str | date) -> int:
+        """Delete position snapshots older than ``before`` (POS-08 pruning).
+
+        Mirrors ``Сервис → Удалить старые данные о позициях``: the dialog
+        picks a cutoff date and the snapshots before it are removed.  Returns
+        the number of deleted ``Positions`` rows; a ``.bak`` copy is created
+        only when something is deleted.
+
+        Args:
+            before: Cutoff date as ``DD.MM.YYYY``, ``YYYY-MM-DD`` or a
+                ``date``/``datetime`` object.
+
+        Raises:
+            KapError: If ``before`` is not a date or the project is read-only.
+        """
+        cutoff = _parse_header_date(before)
+        if cutoff is None:
+            raise KapError(f"invalid position cutoff date {before!r}")
+        conn = self._require_write()
+        with db.transaction(conn):
+            self._ensure_schema(conn)
+            pending = conn.execute(
+                "SELECT count(*) FROM Positions WHERE Date < ?", (cutoff,)
+            ).fetchone()[0]
+        if not pending:
+            return 0
+        self._project.make_backup()
+        with db.transaction(conn):
+            cursor = conn.execute("DELETE FROM Positions WHERE Date < ?", (cutoff,))
+            return int(cursor.rowcount or 0)
+
     # ------------------------------------------------------------------
     # target / relevant / competitor URLs
     # ------------------------------------------------------------------

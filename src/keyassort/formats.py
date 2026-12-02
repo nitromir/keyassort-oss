@@ -7,10 +7,24 @@ itself:
 * Key Collector XML export (:func:`write_kc_xml`);
 * the vendor three-sheet Excel export (:func:`export_three_sheet`);
 * tab-indented site structure import (:func:`import_structure_txt`);
-* position-history import from XLSX/CSV (:func:`import_positions`);
+* position-history import from XLSX/CSV (:func:`import_positions`) and
+  export back to the same layout (:func:`export_positions`);
 * project merge (:func:`merge_projects`);
 * SERP CSV export (:func:`export_serp_csv`);
 * TOP-by-group XLSX export (:func:`export_top_urls`).
+
+Export schemas verified against KeyAssort 3.2.5 artifacts
+--------------------------------------------------------
+
+``D:/Temp/ka-ui-test/marked.xlsx`` (three-sheet export, checked groups and
+checked phrases), ``top-4479.xlsx`` (ТОП по группе) and ``serp-top5.csv``
+(SERP export) are the oracle.  The three-sheet layout, header styles, column
+widths, blank-row pattern, numbering and the TOP-by-group ordering are pinned
+by ``tests/test_formats_parity.py``.  The SERP CSV is byte-identical.
+
+The export source is always the right pane (``ResTable``); the vendor dialog
+adds two independent filters, ``ExportOnlyChecked`` for groups and phrases
+(``KeyAssort.Export.ExportXmlFormatKC`` metadata, ``checkedIds``).
 
 Key Collector 4 container
 -------------------------
@@ -80,6 +94,7 @@ __all__ = [
     "ImportedGroup",
     "ImportedPhrase",
     "ImportedProject",
+    "export_positions",
     "export_serp_csv",
     "export_three_sheet",
     "export_top_urls",
@@ -932,14 +947,13 @@ def _marked_phrase_ids(project: Any) -> set[int]:
 
 
 def _serp_by_phrase(
-    project: Any, top_n: int = 10, *, max_position: int | None = None
+    project: Any, top_n: int | None = 10
 ) -> dict[int, tuple[str, list[str]]]:
     """Return ``{phrase_id: (engine_name, [url, ...])}``.
 
     Google rows are preferred, then Yandex, matching the vendor sample which
     contains a single engine's results.  URLs are de-duplicated per phrase and
-    truncated to ``top_n``.  When ``max_position`` is set, rows deeper than
-    that SERP position are skipped too.
+    truncated to ``top_n``; ``None`` keeps every stored position.
     """
     conn = project.connection
     if not (db.table_exists(conn, "SprUrls") and db.table_exists(conn, "UrlsAll")):
@@ -949,18 +963,14 @@ def _serp_by_phrase(
         "u.url AS url FROM SprUrls s JOIN UrlsAll u ON u.id = s.id_url "
         "WHERE u.url <> ''"
     )
-    params: list[Any] = []
-    if max_position is not None:
-        sql += " AND s.npp <= ?"
-        params.append(int(max_position))
-    rows = conn.execute(sql + " ORDER BY s.id_phrase, s.SearchSystem, s.npp", params).fetchall()
+    rows = conn.execute(sql + " ORDER BY s.id_phrase, s.SearchSystem, s.npp").fetchall()
     collected: dict[int, dict[int, list[str]]] = defaultdict(lambda: defaultdict(list))
     for row in rows:
         phrase_id = int(row["phrase_id"])
         engine = int(row["engine"] or 0)
         url = str(row["url"])
         bucket = collected[phrase_id][engine]
-        if url not in bucket and len(bucket) < top_n:
+        if url not in bucket and (top_n is None or len(bucket) < int(top_n)):
             bucket.append(url)
     result: dict[int, tuple[str, list[str]]] = {}
     for phrase_id, engines in collected.items():
@@ -978,6 +988,38 @@ def _find_group_node(nodes: Sequence[Any], group_id: int) -> Any | None:
         if found is not None:
             return found
     return None
+
+
+def _selected_roots(nodes: Sequence[Any], group_ids: Sequence[int]) -> list[Any]:
+    """Return the requested subtrees as export roots (IO-20 checked groups).
+
+    A selected group nested inside another selected group is covered by its
+    ancestor and is not repeated.  Unknown ids raise :class:`FormatError`
+    instead of silently exporting nothing.
+    """
+    wanted = {int(group_id) for group_id in group_ids}
+    known: set[int] = set()
+
+    def walk(items: Sequence[Any]) -> None:
+        for node in items:
+            known.add(int(node.id))
+            walk(node.children)
+
+    walk(nodes)
+    unknown = wanted - known
+    if unknown:
+        raise FormatError(f"group(s) {sorted(unknown)} not found in the results tree")
+    selected: list[Any] = []
+
+    def collect(items: Sequence[Any], covered: bool) -> None:
+        for node in items:
+            hit = int(node.id) in wanted
+            if hit and not covered:
+                selected.append(node)
+            collect(node.children, covered or hit)
+
+    collect(nodes, False)
+    return selected
 
 
 def write_kc_xml(
@@ -1042,7 +1084,11 @@ def write_kc_xml(
                         "DataType": data_type,
                     },
                 )
-                param.text = str(value)
+                # Integral numbers are written without the SQLite REAL
+                # suffix ("18100", not "18100.0"), matching the XLSX export.
+                param.text = str(_excel_number(value)) if isinstance(
+                    value, (int, float)
+                ) else str(value)
             engine_name, urls = url_map.get(phrase.phrase_id, ("Google", []))
             if urls:
                 urls_element = ET.SubElement(phrase_element, "urls")
@@ -1098,11 +1144,16 @@ def _append(worksheet: Any, values: Sequence[Any], width: int) -> None:
 
 
 def export_three_sheet(
-    project: Any, path: str | Path, *, marked_only: bool = False
+    project: Any,
+    path: str | Path,
+    *,
+    marked_only: bool = False,
+    group_ids: Sequence[int] | None = None,
 ) -> int:
     """Write the vendor three-sheet Excel export.
 
-    Sheets and columns match ``docs/audit/sources/samples/export.xlsx``:
+    Sheets and columns match the KeyAssort 3.2.5 oracle
+    (``D:/Temp/ka-ui-test/marked.xlsx``):
 
     * ``Ключевые фразы`` — ``№``, ``Фраза``, ``Категория``,
       ``кол-во фраз в группе``, ``(WS)``, ``"_WS"``, ``CPCYD``;
@@ -1115,32 +1166,66 @@ def export_three_sheet(
         path: Destination ``.xlsx`` file.
         marked_only: Export only phrases with ``Phrases.Marker = 1`` (IO-20).
             Groups are still written so the structure is preserved.
+        group_ids: Export only these results-tree subtrees (IO-20 «checked
+            groups»).  ``None`` exports the whole right pane.  A selected
+            group nested in another selected group is not repeated.
 
     Returns:
         Number of phrase rows written to the first sheet.
 
     Note:
-        ``(WS)`` is taken from ``ParValueImp.P_N2`` and ``"_WS"`` from
-        ``P_N1``; ``CPCYD`` is ``P_N4``.  Category paths use ``/`` as in the
-        vendor sample (the historical manual claims ``\\``).  The sample only
-        demonstrates two nesting levels; deeper trees repeat the same block
-        pattern.
+        The export source is the right pane (``ResTable``), never the left
+        pane: the menu item is «Экспорт (из правой части)».  The oracle file
+        ``marked.xlsx`` contains all 462 groups of the right pane and only the
+        checked phrase, so the checked filter applies to phrases while the
+        group structure is always written.  ``(WS)`` is ``ParValueImp.P_N2``
+        (max volume) and ``"_WS"`` is ``P_N1`` (min volume); ``CPCYD`` is
+        ``P_N4`` (CPC).  Category paths use ``/`` as in the oracle file.
+        Group aggregate ``_WS`` sums the exported phrases of the subtree.
+        «ТОП тематики» counts distinct domains across every stored SERP
+        position of the exported phrases (the published sample counts 527 for
+        a domain while its ten URL columns only account for 509, so the sheet
+        is not limited to URL1..URL10).
+
+        ``group_ids`` is an OSS extension: the vendor Key Collector export
+        carries ``ExportOnlyChecked``/``checkedIds`` for checked groups; the
+        Excel export only exposes the phrase-level checked filter.
     """
     try:
         from openpyxl import Workbook
     except ImportError as exc:  # pragma: no cover - dependency is declared
         raise FormatError("openpyxl is required to export XLSX files") from exc
 
+    roots = project.tree()
+    allowed_groups: set[int] | None = None
+    if group_ids is not None:
+        roots = _selected_roots(roots, group_ids)
+        allowed_groups = set()
+
+        def collect_groups(node: Any) -> None:
+            allowed_groups.add(int(node.id))
+            for child in node.children:
+                collect_groups(child)
+
+        for root in roots:
+            collect_groups(root)
+
     phrases = project.phrases(limit=0)
+    if allowed_groups is not None:
+        phrases = [
+            phrase for phrase in phrases if int(phrase.group_id) in allowed_groups
+        ]
     if marked_only:
         marked = _marked_phrase_ids(project)
         phrases = [phrase for phrase in phrases if phrase.phrase_id in marked]
     phrases_by_group: dict[int, list[Any]] = defaultdict(list)
     for phrase in phrases:
         phrases_by_group[int(phrase.group_id)].append(phrase)
+    # One read: URL1..URL10 for the sheets and every stored position for the
+    # domain statistics of «ТОП тематики».
     url_map = {
         phrase_id: urls
-        for phrase_id, (_, urls) in _serp_by_phrase(project, top_n=10).items()
+        for phrase_id, (_, urls) in _serp_by_phrase(project, top_n=None).items()
     }
 
     phrase_by_id = {phrase.phrase_id: phrase for phrase in phrases}
@@ -1225,7 +1310,6 @@ def export_three_sheet(
         for child in node.children:
             write_sheet1(child, current_chain)
 
-    roots = project.tree()
     for root in roots:
         write_sheet1(root, [])
 
@@ -1303,10 +1387,12 @@ def export_three_sheet(
     sheet2.append([STRUCTURE_FOOTER] + [None] * 14)
 
     # Sheet 3: domain frequency across the exported phrases, minimum 10.
+    # The vendor sample counts 527 mentions for a domain whose ten URL columns
+    # only account for 509, so every stored SERP position is counted here.
     domain_counter: Counter[str] = Counter()
     for phrase in phrases:
         seen: set[str] = set()
-        for url in url_map.get(phrase.phrase_id, [])[:10]:
+        for url in url_map.get(phrase.phrase_id, []):
             domain = _domain(url)
             if domain:
                 seen.add(domain)
@@ -1772,6 +1858,150 @@ def import_positions(
     return written
 
 
+def export_positions(
+    project: Any,
+    path: str | Path,
+    *,
+    column_name: str | None = None,
+    search_system: int | None = None,
+) -> int:
+    """Export a position history as XLSX (IO-19).
+
+    The header mirrors the vendor import samples ``1.csv``/``2.xlsx`` so the
+    file can be re-imported by :func:`import_positions`:
+    ``Ключевое слово``, ``Теги``, ``Частотность``, one ``dd.mm.yyyy`` column
+    per stored date (newest first), ``Целевой URL``, ``Релевантный URL``.
+
+    Args:
+        project: Open :class:`keyassort.kap.KapProject`.
+        path: Destination ``.xlsx`` file.
+        column_name: ``Positions.NameIn`` to export; the first stored column
+            when ``None``.
+        search_system: ``1`` for Yandex, ``2`` for Google; inferred from the
+            selected column when ``None``.
+
+    Returns:
+        Number of phrase rows written.
+
+    Note:
+        The vendor ``ExportPositions`` report uses ``ColumnSettings.ColumnKA``
+        and a visibility coefficient ``GetK(position)``; no oracle report file
+        exists on disk, so this writer keeps the import schema (round-trip
+        verified) and leaves the coefficient columns for a later wave.
+        ``Теги`` is always empty because the OSS model has no tag table.
+    """
+    try:
+        from openpyxl import Workbook
+    except ImportError as exc:  # pragma: no cover - dependency is declared
+        raise FormatError("openpyxl is required to export XLSX files") from exc
+
+    conn = project.connection
+    positions_exists = db.table_exists(conn, "Positions")
+    chosen_name = column_name
+    chosen_engine = search_system
+    if positions_exists:
+        if chosen_name is None:
+            row = conn.execute(
+                "SELECT NameIn, SearchSystems FROM Positions ORDER BY NameIn, SearchSystems LIMIT 1"
+            ).fetchone()
+            if row is not None:
+                chosen_name = str(row[0])
+                if chosen_engine is None:
+                    chosen_engine = int(row[1])
+        elif chosen_engine is None:
+            row = conn.execute(
+                "SELECT SearchSystems FROM Positions WHERE NameIn = ? LIMIT 1",
+                (chosen_name,),
+            ).fetchone()
+            if row is not None:
+                chosen_engine = int(row[0])
+    if chosen_engine is None:
+        chosen_engine = 1
+
+    dates: list[str] = []
+    if positions_exists and chosen_name is not None:
+        dates = [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT Date FROM Positions WHERE NameIn = ? AND SearchSystems = ? "
+                "ORDER BY Date DESC",
+                (chosen_name, chosen_engine),
+            )
+        ]
+
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Позиции"
+    header = ["Ключевое слово", "Теги", "Частотность"]
+    header += [_header_date_text(date) for date in dates]
+    header += ["Целевой URL", "Релевантный URL"]
+    worksheet.append(header)
+    _header_style(worksheet, len(header))
+
+    written = 0
+    if positions_exists and chosen_name is not None:
+        relevant_column = "idUrlRelevantPage_Y" if chosen_engine == 1 else "idUrlRelevantPage_G"
+        rows = conn.execute(
+            "SELECT pos.PhraseId AS pid, pos.Date AS date, pos.Value AS value, "
+            "p.Phrase AS cipher, v.P_N1 AS freq, tu.url AS target, ru.url AS relevant "
+            "FROM Positions pos JOIN Phrases p ON p.Id = pos.PhraseId "
+            "LEFT JOIN ParValueImp v ON v.ID = pos.PhraseId "
+            "LEFT JOIN UrlsAll tu ON tu.id = p.TargetURLId "
+            f"LEFT JOIN RelevantURL r ON r.id = p.{relevant_column} "
+            "LEFT JOIN UrlsAll ru ON ru.id = r.URLID "
+            "WHERE pos.NameIn = ? AND pos.SearchSystems = ? "
+            "ORDER BY pos.PhraseId, pos.Date",
+            (chosen_name, chosen_engine),
+        ).fetchall()
+        by_phrase: dict[int, dict[str, Any]] = {}
+        for row in rows:
+            item = by_phrase.setdefault(
+                int(row["pid"]),
+                {
+                    "text": crypto.decrypt_cached(str(row["cipher"] or "")),
+                    "freq": row["freq"],
+                    "target": row["target"] or "",
+                    "relevant": row["relevant"] or "",
+                    "values": {},
+                },
+            )
+            item["values"][str(row["date"])] = row["value"]
+        for item in by_phrase.values():
+            values = [
+                _excel_number(item["values"].get(date, ""))
+                if item["values"].get(date) not in (None, "")
+                else None
+                for date in dates
+            ]
+            worksheet.append(
+                [
+                    item["text"],
+                    "",
+                    _excel_number(item["freq"]),
+                    *values,
+                    item["target"],
+                    item["relevant"],
+                ]
+            )
+            written += 1
+
+    worksheet.column_dimensions["A"].width = 60
+    try:
+        workbook.save(Path(path))
+    except OSError as exc:
+        raise FormatError(f"cannot write {path}: {exc}") from exc
+    return written
+
+
+def _header_date_text(value: str) -> str:
+    """Return ``dd.mm.yyyy`` for an ISO ``yyyy-mm-dd`` position date."""
+    match = _ISO_DATE_RE.match(str(value).strip())
+    if not match:
+        return str(value)
+    year, month, day = match.groups()
+    return f"{day}.{month}.{year}"
+
+
 # ---------------------------------------------------------------------------
 # project merge
 # ---------------------------------------------------------------------------
@@ -2054,59 +2284,77 @@ def export_serp_csv(
 ) -> int:
     """Export collected SERP data as CSV.
 
-    The layout matches the vendor ``kei.xlsx`` import sample: a phrase in the
-    first column followed by one URL per row; the phrase is written only on
-    the first row of its block.
+    The oracle file ``D:/Temp/ka-ui-test/serp-top5.csv`` is UTF-8 with BOM,
+    comma-delimited, CRLF, header ``phrase,position,url,engine`` and repeats
+    the phrase on every row; :meth:`keyassort.serp.SerpRepository.export_csv`
+    reproduces it byte for byte.
 
     Args:
         project: Open :class:`keyassort.kap.KapProject`.
-        path: Destination CSV file (UTF-8 with BOM, ``;`` delimiter).
-        group_id: Restrict to a group subtree.
-        top_n: Export only SERP positions ``1..top_n`` (IO-24); ``None`` keeps
-            the existing behaviour (the delegated path exports every stored
-            position, the local fallback caps at 10 URLs).
+        path: Destination CSV file.
+        group_id: Restrict to a results-tree subtree.
+        top_n: Export only SERP positions ``1..top_n``; ``None`` exports every
+            stored position.  The reference setting «ТОП для экспорта
+            поисковой выдачи» defaults to 100 and is passed explicitly.
 
     Returns:
-        Number of CSV data rows written.  When ``keyassort.serp`` is present
-        the call is delegated and its row count is returned; the local
-        fallback writes one row per URL and returns the same measure.
+        Number of CSV data rows written.
 
     Note:
-        When ``keyassort.serp.SerpRepository`` is available the call is
-        delegated to its ``export_csv`` method; otherwise this local
-        implementation is used.
+        The call is delegated to :class:`keyassort.serp.SerpRepository`.  When
+        that module cannot be imported (a stripped-down install) the local
+        fallback below issues the same query and writes the same layout, so
+        the two paths are byte-identical.
     """
     if top_n is not None and int(top_n) < 1:
         raise FormatError("top_n must be >= 1")
     try:
-        from .serp import SerpRepository  # type: ignore[import-not-found]
-    except ImportError:
+        from .serp import SerpRepository
+    except ImportError:  # pragma: no cover - serp.py ships with the package
         SerpRepository = None  # type: ignore[assignment]
     if SerpRepository is not None:
-        return int(
-            SerpRepository(project).export_csv(path, group_id=group_id, top_n=top_n)
-        )
+        return int(SerpRepository(project).export_csv(path, group_id=group_id, top_n=top_n))
 
-    url_map = {
-        phrase_id: urls
-        for phrase_id, (_, urls) in _serp_by_phrase(
-            project, top_n=top_n or 10, max_position=top_n
-        ).items()
-    }
-    phrases = project.phrases(group_id=group_id, limit=0, recursive=True)
+    conn = project.connection
     target = Path(path)
+    if not (db.table_exists(conn, "SprUrls") and db.table_exists(conn, "UrlsAll")):
+        target.write_bytes(b"")
+        return 0
+    sql = (
+        "SELECT p.Phrase AS phrase, s.npp AS position, u.url AS url, "
+        "s.SearchSystem AS engine FROM SprUrls s "
+        "JOIN UrlsAll u ON u.id = s.id_url "
+        "LEFT JOIN Phrases p ON p.Id = s.id_phrase WHERE u.url <> ''"
+    )
+    params: list[Any] = []
+    if group_id not in (None, 0):
+        sql += (
+            " AND s.id_phrase IN (WITH RECURSIVE tree(id) AS ("
+            "SELECT ? UNION ALL SELECT r.id FROM ResTable r JOIN tree t "
+            "ON r.parentID = t.id WHERE r.isGroup = 1) "
+            "SELECT DISTINCT PhraseID FROM ResTable WHERE isGroup = 0 "
+            "AND parentID IN (SELECT id FROM tree))"
+        )
+        params.append(int(group_id))
+    if top_n is not None:
+        sql += " AND s.npp <= ?"
+        params.append(int(top_n))
+    sql += " ORDER BY s.id_phrase, s.SearchSystem, s.npp, s.rowid"
     written = 0
     try:
         with target.open("w", encoding="utf-8-sig", newline="") as handle:
-            writer = csv.writer(handle, delimiter=";")
-            writer.writerow(["Keyword", "URL"])
-            for phrase in phrases:
-                urls = url_map.get(phrase.phrase_id, [])
-                if not urls:
-                    continue
-                for index, url in enumerate(urls):
-                    writer.writerow([phrase.text if index == 0 else "", url])
-                    written += 1
+            writer = csv.writer(handle)
+            writer.writerow(["phrase", "position", "url", "engine"])
+            for row in conn.execute(sql, params):
+                written += 1
+                writer.writerow(
+                    [
+                        crypto.decrypt_cached(str(row["phrase"] or "")),
+                        int(row["position"]),
+                        str(row["url"]),
+                        {1: "yandex", 2: "google"}.get(int(row["engine"] or 0), str(row["engine"])),
+                    ]
+                )
     except OSError as exc:
         raise FormatError(f"cannot write {target}: {exc}") from exc
     return written

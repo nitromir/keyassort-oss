@@ -15,17 +15,27 @@ Identifier contract
 Every method that returns phrase identifiers returns **``Phrases.Id``**, the
 master keyword id.  ``ResTable.PhraseID`` points at the same value, so a
 master id can always be resolved to the result-tree leaves that display it.
-``filter_phrases`` also returns master ids; the ``tab`` argument selects
-which tab's phrases are considered (``results`` = phrases with a
-``ResTable`` leaf, ``clusters`` = phrases with ``Phrases.Cluster > 0``).
+``filter_phrases`` also returns master ids.  Scope names follow the reference
+panes (``docs/behavior/README.md``, "Domain model"):
+
+* ``clusters`` / ``left`` / ``visible`` / ``working`` — the left-pane working
+  set, ``Phrases.Visible = 1`` (phrases not yet assigned to ``ResTable``).
+  This includes the unclustered sentinel rows, not only ``Cluster > 0``.
+* ``results`` / ``right`` — the right-pane assigned structure, phrases with a
+  ``ResTable`` leaf.
+* ``all`` / ``both`` — both panes (visible working set plus assigned leaves).
+
+Disabled phrases (the trash state) are excluded from every pane scope.
 
 Schema and crypto
 -----------------
 ``Phrases.Phrase``, ``ParValueImp.Phrase`` and ``ResTable.Phrase`` are
-AES-encrypted (see :mod:`keyassort.crypto`).  Any text change writes the new
-ciphertext to all three places for every row that references the phrase, so
-the denormalised copies never drift.  ``ParValueImp`` and ``Phrases`` are
-1:1 and are updated together.
+AES-encrypted (see :mod:`keyassort.crypto`).  The reference find/replace
+rewrites **only** ``Phrases.Phrase`` and the ``ResTable.Phrase`` leaves; it
+leaves ``ParValueImp.Phrase`` stale (verified 2026-12-02 on
+``clean-fixture-work.kap``: 25 ``Phrases`` and 14 ``ResTable`` rows changed,
+``ParValueImp`` unchanged).  Group names (``ResTable.NameGroup`` /
+``ResTable.Phrase`` on ``isGroup = 1``) and ``Clusters.Name`` are not touched.
 
 ``StopWordsTab`` / ``StopWords`` exist in every real project but are absent
 from some synthetic fixtures; the write path creates them with the exact DDL
@@ -34,18 +44,19 @@ absence.
 
 Stop-word wordform modes
 ------------------------
-``wordform`` accepts:
+The reference labels and semantics are documented at
+``https://keyassort.com/instructions.html#instr5_3``:
 
 ``"partial"``
-    Lemmatised word-level match: a phrase matches when any of its tokens has
-    the same lemma as any token of the stop word.  This is the reference
-    behaviour "Да (частичное вхождение)".
+    "Да (частичное вхождение)": the stop word is a case-insensitive literal
+    substring of the phrase ("тип" matches "типичный", "логотип").
 ``"full"``
-    Lemmatised contiguous match: the stop word's lemma sequence must occur
-    as a contiguous subsequence of the phrase's lemma sequence ("Да (полное
-    вхождение)").
+    "Да (Полное вхождение)": the phrase consists of the stop word and
+    nothing else (whole-phrase match after punctuation/space normalisation).
 ``"none"``
-    Literal case-insensitive substring match, no lemmatisation ("Нет").
+    "Нет": no word-form dependence, so every inflection matches ("тип"
+    matches "типы", "типов", "типа").  Implemented as lemma containment of
+    every stop-word token in the phrase.
 
 Russian lemmatisation uses ``pymorphy3``; other languages fall back to
 casefolded tokens.  See ``_lemma`` for the exact approximation.
@@ -54,10 +65,13 @@ Implicit duplicates
 -------------------
 ``mode="general"`` groups phrases by the set of lemmatised content tokens,
 ignoring word order and the default function-word exclusions (prepositions,
-conjunctions and articles).  ``mode="exact"`` groups only text that is
-identical after casefold, ``ё``→``е`` and punctuation normalisation.
-Synonym and transliteration tolerance (the CLU-17 claim) is **not**
-implemented; the token set is the ceiling.
+conjunctions and articles).  The reference calls this "общая" wordform and
+promises every inflection of the search word.  ``mode="exact"`` groups only
+text that is identical after casefold, ``ё``→``е`` and punctuation
+normalisation ("точная" wordform).  Synonym and transliteration tolerance
+(the CLU-17 claim) is **not** implemented; the token set is the ceiling.
+"Умная отметка" sets ``Phrases.Marker`` on every group member except the
+kept one; deleting the extra members is a separate action.
 
 Filter grammar
 --------------
@@ -80,14 +94,21 @@ group path is appended to the text before evaluation (CLN-12).  The
 reference's "whole word" and "whole phrase" find modes are expressed as
 regular expressions (``\\bquery\\b`` / ``^query$``).
 
+The inline pane filter is a separate, simpler tool: ``inline_filter``
+implements the reference operators ``Содержит`` (substring), ``Не содержит``
+(negated substring) and ``Состоит из`` (the phrase consists only of the given
+words) plus the optional word-count constraint.  It is view-only; it never
+changes ``Phrases.Visible``.
+
 Trash
 -----
-KeyAssort 3.2.5 has a basket node in the results tree, but the project file
-also carries the documented ``Disabled`` flags on ``Phrases`` and
-``ResTable``.  This module uses those flags as the trash state: ``trash``
-sets ``Phrases.Disabled=1`` and ``ResTable.Disabled=1`` for every leaf,
-``restore`` clears them.  The tree position is preserved, so the operation is
-reversible and needs no special group row.
+The schema has no trash table.  KeyAssort 3.2.5 documents ``Disabled`` as the
+"excluded" flag on ``Phrases``, ``ResTable`` and ``Clusters``; this module
+uses ``Phrases.Disabled=1`` and ``ResTable.Disabled=1`` as the trash state.
+``trash`` sets the flags, ``restore`` clears them.  The reference's basket
+node is a view over these flags (inferred: no trash table exists in
+``docs/schema.sql`` and no disabled rows were present in the reference
+project).
 
 Colours
 -------
@@ -170,6 +191,8 @@ _SCOPES = {
     "clusters": "clusters",
     "cluster": "clusters",
     "left": "clusters",
+    "visible": "clusters",
+    "working": "clusters",
 }
 _WORDFORMS = {
     "partial": "partial",
@@ -178,8 +201,26 @@ _WORDFORMS = {
     "полное": "full",
     "none": "none",
     "no": "none",
-    "exact": "none",
     "нет": "none",
+}
+_MATCH_MODES = {
+    "part": "part",
+    "часть": "part",
+    "substring": "part",
+    "word": "word",
+    "слово": "word",
+    "phrase": "phrase",
+    "фраза": "phrase",
+}
+_INLINE_OPERATORS = {
+    "contains": "contains",
+    "содержит": "contains",
+    "not_contains": "not_contains",
+    "не содержит": "not_contains",
+    "not contains": "not_contains",
+    "equals": "equals",
+    "состоит из": "equals",
+    "consists": "equals",
 }
 _DUPLICATE_MODES = {
     "general": "general",
@@ -250,17 +291,6 @@ def _lemmas(text: str) -> list[str]:
 def _normalize_text(text: str) -> str:
     """Normalise text for the ``exact`` duplicate mode."""
     return " ".join(_tokens(text))
-
-
-def _contains_sequence(haystack: Sequence[str], needle: Sequence[str]) -> bool:
-    """Return ``True`` when ``needle`` occurs contiguously in ``haystack``."""
-    size = len(needle)
-    if not size or size > len(haystack):
-        return False
-    return any(
-        list(haystack[index : index + size]) == list(needle)
-        for index in range(len(haystack) - size + 1)
-    )
 
 
 @lru_cache(maxsize=1)
@@ -688,21 +718,33 @@ class CleaningTools:
             raise KapError(f"stop-word list {list_id} does not exist")
 
     def _iter_phrases(self, scope: str = "all") -> Iterator[_PhraseRec]:
-        """Yield every master phrase selected by ``scope``."""
+        """Yield every master phrase selected by ``scope``.
+
+        ``clusters`` is the left-pane working set (``Phrases.Visible = 1``),
+        ``results`` is the right-pane assigned structure (a ``ResTable``
+        leaf).  ``all`` is their union.  Trashed phrases (``Disabled = 1``)
+        are not shown in either pane and are skipped.
+        """
         scope = _normalize_choice(scope, _SCOPES, "scope")
         sql = (
             "SELECT p.Id AS pid, p.Phrase AS cipher, p.SortOrder AS sort_order, "
             "COALESCE(v.P_N1, 0) AS volume, p.Cluster AS cluster, "
             "EXISTS(SELECT 1 FROM ResTable r WHERE r.isGroup = 0 AND r.PhraseID = p.Id) "
-            "AS in_results FROM Phrases p LEFT JOIN ParValueImp v ON v.ID = p.Id"
+            "AS in_results FROM Phrases p LEFT JOIN ParValueImp v ON v.ID = p.Id "
+            "WHERE p.Disabled = 0"
         )
         if scope == "results":
             sql += (
-                " WHERE EXISTS (SELECT 1 FROM ResTable r WHERE r.isGroup = 0 "
+                " AND EXISTS (SELECT 1 FROM ResTable r WHERE r.isGroup = 0 "
                 "AND r.PhraseID = p.Id)"
             )
         elif scope == "clusters":
-            sql += " WHERE p.Cluster > 0"
+            sql += " AND p.Visible = 1"
+        else:
+            sql += (
+                " AND (p.Visible = 1 OR EXISTS (SELECT 1 FROM ResTable r "
+                "WHERE r.isGroup = 0 AND r.PhraseID = p.Id))"
+            )
         sql += " ORDER BY p.Id"
         for row in self._conn.execute(sql):
             yield _PhraseRec(
@@ -923,30 +965,34 @@ class CleaningTools:
             tokens = _tokens(word)
             if not tokens:
                 continue
-            if mode == "none":
-                matchers.append(("none", word.casefold()))
-            elif mode == "partial":
-                matchers.append(("partial", frozenset(_lemma(token) for token in tokens)))
+            if mode == "partial":
+                # "Да (частичное вхождение)": literal substring.
+                matchers.append(("partial", " ".join(word.casefold().split())))
+            elif mode == "full":
+                # "Да (Полное вхождение)": the phrase is the stop word only.
+                matchers.append(("full", _normalize_text(word)))
             else:
-                matchers.append(("full", [_lemma(token) for token in tokens]))
+                # "Нет": every word form of every stop-word token matches.
+                matchers.append(("none", frozenset(_lemma(token) for token in tokens)))
         if not matchers:
             return []
         matches: list[int] = []
         for record in self._iter_phrases(scope):
             lemmas: list[str] | None = None
             for kind, data in matchers:
-                if kind == "none":
-                    if data in record.text.casefold():
+                if kind == "partial":
+                    if data in " ".join(record.text.casefold().split()):
+                        matches.append(record.pid)
+                        break
+                    continue
+                if kind == "full":
+                    if _normalize_text(record.text) == data:
                         matches.append(record.pid)
                         break
                     continue
                 if lemmas is None:
                     lemmas = _lemmas(record.text)
-                if kind == "partial":
-                    if data & set(lemmas):
-                        matches.append(record.pid)
-                        break
-                elif _contains_sequence(lemmas, data):
+                if data <= set(lemmas):
                     matches.append(record.pid)
                     break
         return sorted(matches)
@@ -1008,7 +1054,12 @@ class CleaningTools:
     def mark_duplicates(
         self, groups: Iterable[Iterable[int]], keep: str = "top", *, delete: bool = False
     ) -> int:
-        """Keep one phrase per duplicate group and disable (or delete) the rest.
+        """Keep one phrase per duplicate group and mark (or delete) the rest.
+
+        This is the reference "Умная отметка": every group member except the
+        kept one gets ``Phrases.Marker = 1``; the kept member is left
+        unmarked.  The reference does not hide the duplicates, so
+        ``Disabled`` is not touched.
 
         Args:
             groups: Groups of master ``Phrases.Id`` values, typically from
@@ -1016,13 +1067,13 @@ class CleaningTools:
             keep: Which member to keep: ``"top"`` (highest volume),
                 ``"bottom"`` (lowest volume), ``"first"`` (lowest sort order)
                 or ``"last"`` (highest sort order).
-            delete: Delete the remaining phrases instead of only setting
-                ``Disabled=1``.  Deletion removes the master row, its
-                ``ParValueImp`` row and every ``ResTable`` leaf (the existing
+            delete: Delete the remaining phrases instead of marking them.
+                Deletion removes the master row, its ``ParValueImp`` row and
+                every ``ResTable`` leaf (the existing
                 :meth:`KapProject._purge_phrases` path) and creates a backup.
 
         Returns:
-            Number of phrases disabled or deleted.
+            Number of phrases marked or deleted.
 
         Raises:
             KapError: If ``keep`` is unknown or the project is read-only.
@@ -1078,12 +1129,7 @@ class CleaningTools:
                 for chunk in _chunks(ordered):
                     placeholders = ",".join("?" * len(chunk))
                     conn.execute(
-                        f"UPDATE Phrases SET Disabled = 1 WHERE Id IN ({placeholders})",
-                        chunk,
-                    )
-                    conn.execute(
-                        f"UPDATE ResTable SET Disabled = 1 WHERE isGroup = 0 "
-                        f"AND PhraseID IN ({placeholders})",
+                        f"UPDATE Phrases SET Marker = 1 WHERE Id IN ({placeholders})",
                         chunk,
                     )
         return len(ordered)
@@ -1091,14 +1137,31 @@ class CleaningTools:
     # ------------------------------------------------------------------
     # find / replace
     # ------------------------------------------------------------------
-    def _matcher(self, query: str, regex: bool, case_sensitive: bool) -> Any:
+    def _matcher(
+        self, query: str, regex: bool, case_sensitive: bool, match: str = "part"
+    ) -> Any:
         if not isinstance(query, str) or not query:
             raise KapError("search query must not be empty")
+        match = _normalize_choice(match, _MATCH_MODES, "match mode")
+        flags = 0 if case_sensitive else re.IGNORECASE
         if regex:
             try:
-                pattern = re.compile(query, 0 if case_sensitive else re.IGNORECASE)
+                if match == "phrase":
+                    pattern = re.compile(f"^(?:{query})$", flags)
+                elif match == "word":
+                    pattern = re.compile(f"(?<!\\w)(?:{query})(?!\\w)", flags)
+                else:
+                    pattern = re.compile(query, flags)
             except re.error as exc:
                 raise KapError(f"invalid regular expression: {exc}") from exc
+            return lambda text: pattern.search(text) is not None
+        if match == "phrase":
+            return lambda text: text.strip().casefold() == query.strip().casefold()
+        if match == "word":
+            try:
+                pattern = re.compile(f"(?<!\\w){re.escape(query)}(?!\\w)", flags)
+            except re.error as exc:  # pragma: no cover - escape cannot fail
+                raise KapError(f"invalid word pattern: {exc}") from exc
             return lambda text: pattern.search(text) is not None
         if case_sensitive:
             return lambda text: query in text
@@ -1111,6 +1174,7 @@ class CleaningTools:
         regex: bool = False,
         case_sensitive: bool = False,
         scope: str = "all",
+        match: str = "part",
     ) -> list[int]:
         """Return master ids of phrases matching ``query``.
 
@@ -1118,17 +1182,21 @@ class CleaningTools:
             query: Literal substring or regular expression.
             regex: Treat ``query`` as a Python regular expression.
             case_sensitive: Disable case folding.
-            scope: ``"all"``, ``"results"`` or ``"clusters"``.
+            scope: ``"all"`` (both panes), ``"results"`` (right) or
+                ``"clusters"`` (left working set).
+            match: Reference search granularity: ``"part"`` (part of a
+                phrase, the default), ``"word"`` (whole word) or ``"phrase"``
+                (whole phrase).
 
         Returns:
             Sorted master ``Phrases.Id`` values.
 
         Raises:
             KapError: If the query is empty, the regex is invalid, or the
-                scope is unknown.
+                scope/match is unknown.
         """
         scope = _normalize_choice(scope, _SCOPES, "scope")
-        matcher = self._matcher(query, regex, case_sensitive)
+        matcher = self._matcher(query, regex, case_sensitive, match)
         return [record.pid for record in self._iter_phrases(scope) if matcher(record.text)]
 
     def replace(
@@ -1138,14 +1206,23 @@ class CleaningTools:
         regex: bool = False,
         case_sensitive: bool = False,
         scope: str = "all",
+        match: str = "part",
     ) -> int:
         """Replace text in every matching phrase and return the change count.
 
-        The new ciphertext is written to ``Phrases.Phrase``,
-        ``ParValueImp.Phrase`` and every ``ResTable.Phrase`` leaf that
-        references the phrase, in one transaction.  Group names are not
-        touched (find/replace is a phrase tool).  Two phrases that become
-        identical are not merged; run :meth:`find_duplicates` afterwards.
+        The new ciphertext is written to ``Phrases.Phrase`` and every
+        ``ResTable.Phrase`` leaf that references the phrase, in one
+        transaction.  ``ParValueImp.Phrase`` is **not** rewritten: the
+        reference leaves it stale (verified on ``clean-fixture-work.kap``,
+        2026-12-02).  Group names (``ResTable`` rows with ``isGroup = 1``)
+        and ``Clusters.Name`` are not touched either.
+
+        A replacement that would create a second phrase with the same text
+        (case-insensitive) is skipped, which is what the reference does: it
+        warns "фраза … уже существует", continues with the remaining rows and
+        reports the number of successful replacements (25 of 29 in the
+        experiment).  Two phrases that become identical are therefore never
+        merged by this method; run :meth:`find_duplicates` afterwards.
 
         Args:
             query: Literal substring or regular expression.
@@ -1153,27 +1230,54 @@ class CleaningTools:
                 backreferences (``\\1``) are supported.
             regex: Treat ``query`` as a Python regular expression.
             case_sensitive: Disable case folding.
-            scope: ``"all"``, ``"results"`` or ``"clusters"``.
+            scope: ``"all"`` (both panes), ``"results"`` (right) or
+                ``"clusters"`` (left working set).
+            match: ``"part"`` (part of a phrase), ``"word"`` (whole word) or
+                ``"phrase"`` (whole phrase).
 
         Returns:
             Number of phrases whose text changed.
 
         Raises:
-            KapError: If the query is empty, the regex is invalid, the scope
-                is unknown, or the project is read-only.
+            KapError: If the query is empty, the regex is invalid, the
+                scope/match is unknown, or the project is read-only.
         """
         scope = _normalize_choice(scope, _SCOPES, "scope")
+        match = _normalize_choice(match, _MATCH_MODES, "match mode")
         if not isinstance(query, str) or not query:
             raise KapError("search query must not be empty")
         replacement = "" if replacement is None else str(replacement)
+        flags = 0 if case_sensitive else re.IGNORECASE
         if regex:
             try:
-                pattern = re.compile(query, 0 if case_sensitive else re.IGNORECASE)
+                if match == "phrase":
+                    pattern = re.compile(f"^(?:{query})$", flags)
+                elif match == "word":
+                    pattern = re.compile(f"(?<!\\w)(?:{query})(?!\\w)", flags)
+                else:
+                    pattern = re.compile(query, flags)
             except re.error as exc:
                 raise KapError(f"invalid regular expression: {exc}") from exc
 
             def new_text(text: str) -> str:
                 return pattern.sub(replacement, text)
+
+        elif match == "phrase":
+            if case_sensitive:
+                def new_text(text: str) -> str:
+                    return replacement if text.strip() == query.strip() else text
+            else:
+                needle = query.strip().casefold()
+
+                def new_text(text: str) -> str:
+                    return replacement if text.strip().casefold() == needle else text
+
+        elif match == "word":
+            pattern = re.compile(f"(?<!\\w){re.escape(query)}(?!\\w)", flags)
+
+            def new_text(text: str) -> str:
+                # A lambda keeps backslashes in ``replacement`` literal.
+                return pattern.sub(lambda _match: replacement, text)
 
         elif case_sensitive:
 
@@ -1187,12 +1291,25 @@ class CleaningTools:
                 # A lambda keeps backslashes in ``replacement`` literal.
                 return pattern.sub(lambda _match: replacement, text)
 
+        existing: dict[str, set[int]] = defaultdict(set)
+        for record in self._iter_phrases("all"):
+            existing[record.text.strip().casefold()].add(record.pid)
+        taken: set[str] = set()
         try:
-            updates = [
-                (record.pid, updated)
-                for record in self._iter_phrases(scope)
-                if (updated := new_text(record.text)) != record.text
-            ]
+            updates: list[tuple[int, str]] = []
+            for record in self._iter_phrases(scope):
+                updated = new_text(record.text)
+                if updated == record.text:
+                    continue
+                if not updated.strip():
+                    continue
+                key = updated.strip().casefold()
+                # The reference refuses to create a duplicate phrase; the
+                # phrase's own old text is not a conflict.
+                if key in taken or existing.get(key, set()) - {record.pid}:
+                    continue
+                taken.add(key)
+                updates.append((record.pid, updated))
         except re.error as exc:
             raise KapError(f"invalid regular expression replacement: {exc}") from exc
         if not updates:
@@ -1203,9 +1320,6 @@ class CleaningTools:
                 encrypted = crypto.encrypt(text)
                 conn.execute(
                     "UPDATE Phrases SET Phrase = ? WHERE Id = ?", (encrypted, phrase_id)
-                )
-                conn.execute(
-                    "UPDATE ParValueImp SET Phrase = ? WHERE ID = ?", (encrypted, phrase_id)
                 )
                 conn.execute(
                     "UPDATE ResTable SET Phrase = ? WHERE isGroup = 0 AND PhraseID = ?",
@@ -1260,6 +1374,73 @@ class CleaningTools:
                 result.append(record.pid)
         return result
 
+    def inline_filter(
+        self,
+        text: str,
+        operator: str = "contains",
+        *,
+        words: int | None = None,
+        tab: str = "clusters",
+        include_groups: bool = False,
+    ) -> list[int]:
+        """Return master ids matching the reference inline pane filter.
+
+        The reference filter bar offers ``Содержит`` (contains),
+        ``Не содержит`` (does not contain) and ``Состоит из`` (consists of)
+        plus a word-count constraint.  The filter is view-only: it never
+        changes ``Phrases.Visible``.
+
+        Args:
+            text: Filter text.
+            operator: ``"contains"``, ``"not_contains"`` or ``"equals"``
+                (``"Состоит из"``); Russian labels are accepted.
+            words: Exact word count the phrase must have, or ``None``.
+            tab: ``"clusters"`` (left working set) or ``"results"``.
+            include_groups: CLN-12: also match the decrypted group path.
+
+        Returns:
+            Sorted master ``Phrases.Id`` values.
+
+        Raises:
+            KapError: If the text is empty, the operator is unknown or the
+                tab is unknown.
+        """
+        tab = db.normalize_tab(tab)
+        choice = _normalize_choice(operator, _INLINE_OPERATORS, "filter operator")
+        needle = " ".join((text or "").casefold().split())
+        if not needle:
+            raise KapError("filter text must not be empty")
+        if words is not None and int(words) < 0:
+            raise KapError("word count must not be negative")
+        paths: dict[int, str] = {}
+        parents: dict[int, set[int]] = {}
+        if include_groups:
+            paths = self._group_paths(tab)
+            parents = self._phrase_group_ids(tab)
+        result: list[int] = []
+        for record in self._iter_phrases(tab):
+            candidate = record.text
+            if include_groups:
+                extra = " ".join(
+                    paths.get(group_id, "")
+                    for group_id in sorted(parents.get(record.pid, ()))
+                )
+                if extra:
+                    candidate = f"{candidate} {extra}"
+            normalized = " ".join(candidate.casefold().split())
+            if choice == "contains":
+                matched = needle in normalized
+            elif choice == "not_contains":
+                matched = needle not in normalized
+            else:
+                # "Состоит из": the phrase consists of exactly these words.
+                matched = _tokens(candidate) == _tokens(needle)
+            if matched and words is not None:
+                matched = len(_tokens(record.text)) == int(words)
+            if matched:
+                result.append(record.pid)
+        return result
+
     def filter_by_parameters(
         self, expression: str, tab: str = "results"
     ) -> list[int]:
@@ -1284,15 +1465,16 @@ class CleaningTools:
         sql = (
             "SELECT p.Id AS pid, p.Phrase AS p_phrase, p.Marker AS marker, "
             "p.SortOrder AS sort_order, p.Cluster AS cluster, v.* "
-            "FROM Phrases p LEFT JOIN ParValueImp v ON v.ID = p.Id"
+            "FROM Phrases p LEFT JOIN ParValueImp v ON v.ID = p.Id "
+            "WHERE p.Disabled = 0"
         )
         if tab == db.RESULT_TAB:
             sql += (
-                " WHERE EXISTS (SELECT 1 FROM ResTable r WHERE r.isGroup = 0 "
+                " AND EXISTS (SELECT 1 FROM ResTable r WHERE r.isGroup = 0 "
                 "AND r.PhraseID = p.Id)"
             )
         else:
-            sql += " WHERE p.Cluster > 0"
+            sql += " AND p.Visible = 1"
         result: list[int] = []
         for row in conn.execute(sql):
             values = {str(key).casefold(): row[key] for key in row.keys()}
@@ -1311,7 +1493,7 @@ class CleaningTools:
         if not db.table_exists(conn, "SprUrls"):
             return [record.pid for record in self._iter_phrases(tab)]
         sql = (
-            "SELECT p.Id FROM Phrases p WHERE NOT EXISTS "
+            "SELECT p.Id FROM Phrases p WHERE p.Disabled = 0 AND NOT EXISTS "
             "(SELECT 1 FROM SprUrls s WHERE s.id_phrase = p.Id)"
         )
         if tab == db.RESULT_TAB:
@@ -1320,7 +1502,7 @@ class CleaningTools:
                 "AND r.PhraseID = p.Id)"
             )
         else:
-            sql += " AND p.Cluster > 0"
+            sql += " AND p.Visible = 1"
         return sorted(int(row[0]) for row in conn.execute(sql + " ORDER BY p.Id"))
 
     def find_groups(self, query: str, tab: str = "results") -> list[int]:

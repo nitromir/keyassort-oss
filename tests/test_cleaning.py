@@ -109,34 +109,45 @@ def test_stop_word_table_schema(project: KapProject) -> None:
 
 
 def test_stop_word_wordforms(project: KapProject) -> None:
+    """Reference modes (instructions.html#instr5_3): partial = literal
+    substring, full = whole phrase, none = every inflection (lemma)."""
     ids = _add_russian(
         project,
-        ["куплю услугу", "услуга под ключ", "маркетинг"],
+        ["куплю услугу", "услуга под ключ", "услуга", "микроуслуга", "маркетинг"],
     )
     tools = CleaningTools(project)
     single = tools.create_stop_word_list("single")
     tools.add_stop_words(single, ["услуга"])
 
-    # "partial" and "full" are identical for a one-token stop word; both
-    # match every wordform of "услуга".
+    # "Да (частичное вхождение)": literal substring, so "услуга" matches the
+    # exact substring only; "услуги"/"услугу" are different strings.
+    assert set(tools.apply_stop_words(single, wordform="partial")) == {
+        ids["услуга под ключ"],
+        ids["услуга"],
+        ids["микроуслуга"],
+    }
+    # "Да (Полное вхождение)": the phrase is the stop word and nothing else.
+    assert tools.apply_stop_words(single, wordform="full") == [ids["услуга"]]
+    # "Нет": no word-form dependence, every inflection matches; the compound
+    # "микроуслуга" is a different lemma and does not match.
     expected = {
+        ids["куплю услугу"],
+        ids["услуга под ключ"],
+        ids["услуга"],
         _phrase_id(project, "услуги для бизнеса"),
         _phrase_id(project, "услуги бухгалтерии"),
         _phrase_id(project, "услуги маркетинга"),
-        ids["куплю услугу"],
-        ids["услуга под ключ"],
     }
-    assert set(tools.apply_stop_words(single, wordform="partial")) == expected
-    assert set(tools.apply_stop_words(single, wordform="full")) == expected
-    # "none" is a literal substring: "услуга" is not a substring of "услуги".
-    assert tools.apply_stop_words(single, wordform="none") == [ids["услуга под ключ"]]
+    assert set(tools.apply_stop_words(single, wordform="none")) == expected
 
     multi = tools.create_stop_word_list("multi")
     tools.add_stop_words(multi, ["услуги для бизнеса"])
+    assert set(tools.apply_stop_words(multi, wordform="partial")) == {
+        _phrase_id(project, "услуги для бизнеса")
+    }
     assert tools.apply_stop_words(multi, wordform="full") == [
         _phrase_id(project, "услуги для бизнеса")
     ]
-    assert set(tools.apply_stop_words(multi, wordform="partial")) == expected
     assert tools.apply_stop_words(multi, wordform="none") == [
         _phrase_id(project, "услуги для бизнеса")
     ]
@@ -231,7 +242,9 @@ def test_find_duplicates_general_and_exact(project: KapProject) -> None:
         tools.find_duplicates("general", scope="middle")
 
 
-def test_mark_duplicates_disable_and_restore(project: KapProject) -> None:
+def test_mark_duplicates_marker_and_restore(project: KapProject) -> None:
+    """Reference "Умная отметка": Marker=1 on every member except the kept
+    one; the duplicates stay visible (Disabled is not touched)."""
     ids = _add_russian(
         project,
         ["купить дом", "купил дома", "дом купить", "Купить дом"],
@@ -242,30 +255,14 @@ def test_mark_duplicates_disable_and_restore(project: KapProject) -> None:
     dom = next(group for group in groups if ids["купить дом"] in group)
 
     assert tools.mark_duplicates([dom], keep="top") == 3
-    disabled = {
-        int(row["Id"]): int(row["Disabled"])
-        for row in _raw(project, "SELECT Id, Disabled FROM Phrases WHERE Id IN (?,?,?,?)", tuple(dom))
+    marks = {
+        int(row["Id"]): int(row["Marker"])
+        for row in _raw(project, "SELECT Id, Marker FROM Phrases WHERE Id IN (?,?,?,?)", tuple(dom))
     }
-    assert disabled[ids["купить дом"]] == 0
-    assert all(disabled[pid] == 1 for pid in dom if pid != ids["купить дом"])
-    leaf_flags = {
-        int(row["PhraseID"]): int(row["Disabled"])
-        for row in _raw(
-            project,
-            "SELECT PhraseID, Disabled FROM ResTable WHERE isGroup = 0 "
-            "AND PhraseID IN (?,?,?,?)",
-            tuple(dom),
-        )
-    }
-    assert leaf_flags[ids["купить дом"]] == 0
-    assert all(leaf_flags[pid] == 1 for pid in dom if pid != ids["купить дом"])
-
-    assert tools.restore(dom) == 4
+    assert marks[ids["купить дом"]] == 0
+    assert all(marks[pid] == 1 for pid in dom if pid != ids["купить дом"])
     assert _raw(
         project, "SELECT count(*) FROM Phrases WHERE Disabled = 1"
-    )[0][0] == 0
-    assert _raw(
-        project, "SELECT count(*) FROM ResTable WHERE Disabled = 1"
     )[0][0] == 0
 
     for keep, expected in (
@@ -273,16 +270,22 @@ def test_mark_duplicates_disable_and_restore(project: KapProject) -> None:
         ("last", ids["Купить дом"]),
         ("bottom", ids["Купить дом"]),
     ):
-        tools.restore(dom)
+        tools.set_marker(dom, False)
         assert tools.mark_duplicates([dom], keep=keep) == 3
         flags = {
-            int(row["Id"]): int(row["Disabled"])
+            int(row["Id"]): int(row["Marker"])
             for row in _raw(
-                project, "SELECT Id, Disabled FROM Phrases WHERE Id IN (?,?,?,?)", tuple(dom)
+                project, "SELECT Id, Marker FROM Phrases WHERE Id IN (?,?,?,?)", tuple(dom)
             )
         }
         assert flags[expected] == 0
         assert all(flags[pid] == 1 for pid in dom if pid != expected)
+
+    tools.set_marker(dom, False)
+    assert tools.restore(dom) == 4
+    assert _raw(
+        project, "SELECT count(*) FROM Phrases WHERE Disabled = 1"
+    )[0][0] == 0
 
     with pytest.raises(KapError):
         tools.mark_duplicates([dom], keep="middle")
@@ -349,25 +352,52 @@ def test_find_modes_and_scope(project: KapProject) -> None:
         tools.find("crm", scope="middle")
 
 
-def test_replace_updates_master_meta_and_leaves(project: KapProject) -> None:
+def test_replace_updates_master_and_leaves(project: KapProject) -> None:
+    """Oracle finding: only Phrases.Phrase and ResTable leaves are rewritten;
+    ParValueImp.Phrase and group names stay stale."""
     tools = CleaningTools(project)
     agency_id = _phrase_id(project, "crm for agency")
 
     assert tools.replace("crm", "CRM") == 14
     assert _master_text(project, agency_id) == "CRM for agency"
     meta = _raw(project, "SELECT Phrase FROM ParValueImp WHERE ID = ?", (agency_id,))
-    assert crypto.decrypt(meta[0]["Phrase"]) == "CRM for agency"
+    assert crypto.decrypt(meta[0]["Phrase"]) == "crm for agency"
     leaves = _raw(
         project, "SELECT Phrase FROM ResTable WHERE isGroup = 0 AND PhraseID = ?", (agency_id,)
     )
     assert len(leaves) == 1
     assert crypto.decrypt(leaves[0]["Phrase"]) == "CRM for agency"
-    # Group names are not part of the phrase text and stay untouched.
+    # Group names are not phrase text and stay untouched.
     group_name = _raw(project, "SELECT NameGroup FROM ResTable WHERE id = 1")[0]["NameGroup"]
     assert crypto.decrypt(group_name) == "АНГЛИЙСКИЙ"
     assert len(tools.find("CRM", case_sensitive=True)) == 14
     assert tools.replace("crm", "CRM") == 0
     assert project.validate()["ok"] is True
+
+
+def test_replace_refuses_duplicate_text(project: KapProject) -> None:
+    """The reference warns and skips a replacement that would duplicate a
+    phrase text (case-insensitive), then continues with the rest."""
+    tools = CleaningTools(project)
+    _add(project, "agency", "crm demo two")
+    # "crm demo two" -> "crm demo" collides with the existing phrase.
+    assert tools.replace("demo two", "demo") == 0
+    assert _master_text(project, _phrase_id(project, "crm demo two")) == "crm demo two"
+
+    # A unique whole-phrase replacement is applied.
+    demo = _phrase_id(project, "crm demo")
+    assert tools.replace("crm demo", "CRM demo", match="phrase") == 1
+    assert _master_text(project, demo) == "CRM demo"
+
+
+def test_find_match_modes(project: KapProject) -> None:
+    tools = CleaningTools(project)
+    # "word" does not match substrings of longer tokens; "phrase" is exact.
+    assert set(tools.find("crm", match="word")) == set(tools.find("crm"))
+    assert tools.find("crm", match="phrase") == []
+    assert tools.find("crm demo", match="phrase") == [_phrase_id(project, "crm demo")]
+    with pytest.raises(KapError):
+        tools.find("crm", match="sentence")
 
 
 def test_replace_regex_and_scope(project: KapProject) -> None:
@@ -379,7 +409,7 @@ def test_replace_regex_and_scope(project: KapProject) -> None:
     assert tools.replace("cluster", "CLUSTER", scope="clusters") == 2
     assert _master_text(project, cluster_one) == "CLUSTER phrase one"
     meta = _raw(project, "SELECT Phrase FROM ParValueImp WHERE ID = ?", (cluster_one,))
-    assert crypto.decrypt(meta[0]["Phrase"]) == "CLUSTER phrase one"
+    assert crypto.decrypt(meta[0]["Phrase"]) == "cluster phrase one"
     assert not _raw(
         project, "SELECT 1 FROM ResTable WHERE isGroup = 0 AND PhraseID = ?", (cluster_one,)
     )

@@ -1,0 +1,185 @@
+# Positions and niche behavior protocol (POS-01 .. POS-14, NIC-01 .. NIC-07)
+
+Status: **TOP thematic and group TOP verified against the oracle**; position
+storage is schema-verified, the report has no oracle file. Owner:
+positions/niche agent. Oracle: KeyAssort 3.2.5 `Топ тематики`,
+`ТОП выдачи по группе`, `Сравнить топы`, position columns, and the vendor
+samples `docs/audit/sources/samples/2.xlsx`, `1.csv`, `export.xlsx`.
+
+Ours: `src/keyassort/positions.py`, `src/keyassort/niche.py`.
+
+## 1. Verified facts
+
+### 1.1 `Топ тематики` — full list verified
+
+Oracle: `docs/audit/screenshots/20-top-topics.png` (Google tab, rows 1-20) and
+the live window captured in `D:/Temp/ka-ui-test/after-google-click.png`. Both
+show the same 20 rows.
+
+The vendor groups by **`scheme://host`**, not by bare host. Evidence:
+
+- the window's URL column shows `https://play.google.com`, not `play.google.com`;
+- the vendor export `docs/audit/sources/samples/export.xlsx`, sheet
+  `ТОП тематики`, lists `https://www.youtube.com` and `http://www.youtube.com`
+  as two separate domains (also `https://vk.com` / `http://vk.com`), so the
+  scheme is part of the group key;
+- on the reference project the oracle row `https://sourceforge.net` is
+  2,062 / 1,393 while the bare-host aggregate is 2,063 / 1,394. The single
+  `http://sourceforge.net` row
+  (`http://sourceforge.net/project/showfiles.php?group_id=153473`, phrase 1495,
+  position 9) is a separate group with 1 mention and stays below the
+  10-mention threshold.
+
+Exact query that reproduces all 20 oracle rows on
+`vikna-apk/docs/keyword-research/bozzone.kap` (same data in
+`D:/Temp/ka-ui-test/bozzone.kap` and `cluster-test.kap`):
+
+```sql
+SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) AS origin,
+       count(*) AS mentions,
+       count(DISTINCT s.id_phrase) AS phrases
+FROM SprUrls s JOIN UrlsAll u ON u.id = s.id_url
+WHERE s.Disabled = 0 AND u.host <> '' AND instr(u.url, '://') > 0
+  AND s.SearchSystem = 2              -- 1 = Yandex, 2 = Google
+GROUP BY origin
+HAVING mentions >= 10
+ORDER BY mentions DESC, origin;
+```
+
+Google tab, full top-20 (mentions / distinct phrases):
+
+| # | origin | mentions | phrases |
+| --- | --- | --- | --- |
+| 1 | https://play.google.com | 7272 | 2765 |
+| 2 | https://www.youtube.com | 6197 | 4518 |
+| 3 | https://www.reddit.com | 3998 | 3277 |
+| 4 | https://apps.apple.com | 2944 | 1122 |
+| 5 | https://www.getapp.com | 2693 | 1657 |
+| 6 | https://sourceforge.net | 2062 | 1393 |
+| 7 | https://www.salesforce.com | 1904 | 1742 |
+| 8 | https://slashdot.org | 1878 | 1237 |
+| 9 | https://www.facebook.com | 1635 | 1290 |
+| 10 | https://apps.microsoft.com | 1422 | 706 |
+| 11 | https://gitnux.org | 1354 | 907 |
+| 12 | https://www.cloudcc.com | 1318 | 736 |
+| 13 | https://www.zoho.com | 1297 | 1260 |
+| 14 | https://www.capterra.com | 1144 | 1014 |
+| 15 | https://www.linkedin.com | 1069 | 902 |
+| 16 | https://www.g2.com | 1060 | 938 |
+| 17 | https://www.microsoft.com | 995 | 730 |
+| 18 | https://www.amocrm.ru | 927 | 269 |
+| 19 | https://www.softwareworld.co | 903 | 746 |
+| 20 | https://zapier.com | 900 | 893 |
+
+Yandex tab: empty — all 278,000 `SprUrls` rows are `SearchSystem = 2`.
+
+Other protocol facts:
+
+- `mentions` counts SERP rows, `phrases` counts distinct `SprUrls.id_phrase`
+  values, including phrase ids that have no `Phrases` row (240 orphan SERP rows
+  in the reference project). The oracle count 1,393 for
+  `https://sourceforge.net` includes its two orphan phrase ids.
+- Empty hosts (`UrlsAll.host = ''`, 30,454 mentions) and URLs without a scheme
+  are excluded.
+- The threshold applies to mentions (`HAVING mentions >= 10`); the last vendor
+  export rows have exactly 10.
+- No eTLD+1 normalisation: subdomains are separate (`www.` is kept).
+- The same host over http and https is two rows, as shown above.
+
+### 1.2 `ТОП выдачи по группе` — cluster 4479 verified
+
+Oracle: `D:/Temp/ka-ui-test/top-4479.xlsx` (copy committed as
+`tests/fixtures/top-4479.xlsx`), sheet `ТОП по группе`, 90 data rows, 52 URLs,
+9 phrases, positions 1-10.
+
+`NicheAnalysis.top_urls_with_phrases(cluster_id=4479, engine="google",
+top_n=10)` reproduces all 90 rows exactly: same URL text, count, phrase text
+and position, in the same order. `formats.export_top_urls(..., cluster_id=4479,
+top_n=10)` produces the same 90 rows.
+
+Protocol:
+
+- URLs are used exactly as stored in `UrlsAll.url`; no scheme, `www.`, slash,
+  case or query normalisation. The export contains uppercase paths, query
+  strings and a URL with a space, all verbatim.
+- Scope is the cluster subtree (`Clusters.ParentID` recursion). Cluster 4479
+  has no children in the reference project, so the child case is unverified.
+- Filters: `SearchSystem` from the engine tab (Google = 2), `npp` between 1
+  and TOP-N (the export's maximum position is 10), `Disabled = 0`, and
+  `UrlsAll.url <> ''` (empty URLs skipped).
+- `count` is the number of distinct phrases for the URL. Each phrase appears
+  once per URL, with its SERP position; a phrase that ranks twice for the same
+  URL would keep the first (lowest) position — no such case in 4479.
+- Ordering: URL count descending, then URL text ascending; phrases inside a URL
+  by position ascending, then `Phrases.Id` ascending.
+- `nps`, `prSpectr`, `prNewRes` are all 0 in the reference project, so the
+  implementation does not filter them; this is unverified.
+
+### 1.3 Position columns, history, import and report
+
+Schema (matches `docs/schema.sql` §PositionColumnsSettings/Positions/RelevantURL):
+
+- `PositionColumnsSettings(NameIn unique, ParsingType, URL, Subdomain, TOP,
+  GoogleDomain, RegionId, Language, Device, AdvancedColumnMode,
+  UrlMatchMode)`;
+- `Positions(id, PhraseId, NameIn, Date, Value, SearchSystems, URLID)` with
+  `Date` stored as `YYYY-MM-DD`;
+- `RelevantURL(id, PhraseId, NameIn, SearchSystems, URLID, Nps)`.
+
+Verified against the vendor import samples:
+
+- `2.xlsx` / `1.csv`: sheet `История позиций`; headers `Ключевое слово`,
+  `Теги`, `Частотность`, dated columns (`05.05.2023`, `04.05.2023`,
+  `03.05.2023`, `28.04.2023`), `Целевой URL`, `Релевантный URL`; 389 data rows;
+  value `101` means "outside TOP 100"; `1.csv` is UTF-16LE with BOM,
+  semicolon-delimited and quoted.
+- Each dated header becomes a `PositionColumnsSettings.NameIn`; `Date` is
+  normalised to ISO. Re-import replaces the rows of those columns.
+- Duplicate column names are rejected (`IdxUniquePosSet`); `add_column` and
+  `duplicate_column` enforce this.
+- `report()` writes sheet `История позиций` with the vendor columns plus
+  `Динамика` (latest minus earliest position) and only phrases with a
+  `ResTable` leaf (POS-14).
+- `prune_history(before)` mirrors `Сервис → Удалить старые данные о позициях`
+  (the dialog `frmDeleteOldPositions` has a date picker and an
+  `OnDeleteClick(DateTime)` handler): it deletes `Positions.Date < cutoff` and
+  creates a `.bak` only when rows are removed. The strict `<` comparison is
+  inferred from the menu wording; the live dialog was not exercised.
+- `AdvancedColumnMode` / `UrlMatchMode` are stored and exposed on
+  `PositionColumn`; the `Вид → Расширенный режим столбцов позиций` rendering
+  is a UI feature with no oracle comparison.
+
+## 2. Falsification log
+
+- Bare-host grouping was wrong: it merged `http://sourceforge.net` into
+  `https://sourceforge.net` and produced 2,063 / 1,394 instead of the oracle
+  2,062 / 1,393. Fixed by grouping on `scheme://host`; the full top-20 now
+  matches row-for-row.
+- Group TOP 4479 already matched; no change was needed.
+
+## 3. Remaining gaps
+
+- `nps`, `prSpectr`, `prNewRes` exclusion semantics: all zero in the reference
+  project, not filtered by us.
+- Cluster subtree with child clusters: unverified (the reference project's
+  clusters are flat).
+- A phrase ranking twice for the same URL in the group view: unverified.
+- Right-pane `ResTable` group TOP: the 4479 export is the left-pane cluster
+  path; the group path uses the same query over `ResTable` leaves but has no
+  oracle file.
+- Position report: no vendor position export was captured (the reference
+  project has no `Positions` rows), so the sheet name, columns and `Динамика`
+  formula are schema/UI-map derived, not diffed.
+- `prune_history` cutoff comparison (`<` vs `<=`) is inferred.
+- `Сравнить топы` (2-10 phrases, color-coded overlaps) is read-only and not
+  implemented as a data function; the phrase TOP (`top_urls_for_phrase`) is
+  covered by the reference-project test.
+- POS-01 (collection), POS-07 (scheduled auto-check) remain out of scope.
+
+## 4. Acceptance
+
+- [x] Full top-thematic list matches the oracle row-for-row for Google;
+  Yandex is empty.
+- [x] Group top URLs and phrase-position pairs match the 4479 oracle export.
+- [ ] Position column writes and the report match a vendor export — schema
+  verified, no oracle export file.

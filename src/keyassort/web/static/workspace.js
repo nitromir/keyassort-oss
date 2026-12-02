@@ -1,4 +1,10 @@
-/* KeyAssort-like dual-pane workspace for keyassort-oss. Vanilla JS, offline. */
+/* KeyAssort-like dual-pane workspace for keyassort-oss. Vanilla JS, offline.
+ *
+ * Core module: state, API, tree/phrase rendering, selection, drag and drop,
+ * dialogs and the action dispatcher.  Workspace tools (tabs, columns, palette,
+ * export list, flyouts, settings) live in workspace-tools.js and extend the
+ * `window.KA` namespace defined here.
+ */
 (function () {
   "use strict";
 
@@ -6,20 +12,90 @@
   if (!app) return;
 
   var readonly = app.dataset.readonly === "true";
-  var MUTATING = ["cluster", "new-group", "rename", "delete", "add-phrase"];
+  var MUTATING = [
+    "cluster", "new-group", "rename", "delete", "remove", "add-phrase",
+    "visibility", "color", "move", "save-columns", "settings", "clear-urls",
+    "collect", "replace", "export-list"
+  ];
+  var PALETTE = [
+    "#fde2e2", "#fcefd2", "#fbf7c9", "#ddf3d8",
+    "#d6f0f0", "#dbe6fb", "#e8dcf7", "#f6dcec"
+  ];
+  var DEFAULT_SETTINGS = {
+    tooltips: true,
+    filterGroups: true,
+    askCluster: true,
+    relevantPage: "",
+    sortLeft: "both",
+    sortRight: "both",
+    exportTop: 100,
+    xmlriverUrl: "",
+    collectTop: 20,
+    collectDomain: "www.google.com",
+    collectRegion: "-1",
+    collectDevice: "desktop",
+    clusterStrength: 2,
+    clusterMode: "hard",
+    clusterTop: 20,
+    clusterMigration: true,
+    autoCollect: false,
+    autoCollectTime: "00:00",
+    weekdays: []
+  };
+
+  function loadSettings() {
+    try {
+      return Object.assign({}, DEFAULT_SETTINGS, JSON.parse(localStorage.getItem("ka.settings") || "{}"));
+    } catch (err) {
+      return Object.assign({}, DEFAULT_SETTINGS);
+    }
+  }
+  function loadPalette() {
+    try {
+      var stored = JSON.parse(localStorage.getItem("ka.palette") || "[]");
+      if (Array.isArray(stored) && stored.length === PALETTE.length) return stored;
+    } catch (err) { /* ignore */ }
+    return PALETTE.slice();
+  }
+
+  function emptyData(tab) {
+    return {
+      nodes: [],
+      stats: {},
+      expanded: new Set(),
+      phrases: new Map(),
+      filter: "",
+      op: "contains",
+      words: 0,
+      loading: false,
+      error: "",
+      tabId: null,
+      tabs: [],
+      index: 0,
+      columns: []
+    };
+  }
 
   var state = {
     engine: localStorage.getItem("ka.engine") === "yandex" ? "yandex" : "google",
     zoom: Number(localStorage.getItem("ka.zoom")) || 100,
     selected: null,
+    multi: [],
     prompt: null,
     deleteTarget: null,
+    moveTarget: null,
     busy: false,
-    tabs: {
-      clusters: { nodes: [], stats: {}, expanded: new Set(), phrases: new Map(), filter: "", loading: false, error: "" },
-      results: { nodes: [], stats: {}, expanded: new Set(), phrases: new Map(), filter: "", loading: false, error: "" }
-    }
+    controllers: {},
+    hidden: localStorage.getItem("ka.hidden") === "1",
+    exportList: [],
+    palette: loadPalette(),
+    settings: loadSettings(),
+    tabs: { clusters: emptyData("clusters"), results: emptyData("results") }
   };
+  try {
+    state.exportList = JSON.parse(localStorage.getItem("ka.exportList") || "[]");
+    if (!Array.isArray(state.exportList)) state.exportList = [];
+  } catch (err) { state.exportList = []; }
 
   function qs(sel, root) { return (root || app).querySelector(sel); }
   function qsa(sel, root) { return Array.prototype.slice.call((root || app).querySelectorAll(sel)); }
@@ -40,6 +116,18 @@
     if (!isFinite(num) || !num) return "";
     return num.toLocaleString("ru-RU", { maximumFractionDigits: 0 });
   }
+  function fmtNumber(value) {
+    if (value === null || value === undefined || value === "") return "";
+    var num = Number(value);
+    if (!isFinite(num)) return String(value);
+    return num.toLocaleString("ru-RU", { maximumFractionDigits: 2 });
+  }
+  function geoValue(value) {
+    if (value === null || value === undefined || value === "") return "";
+    var num = Number(value);
+    if (!isFinite(num) || num === 255) return "";
+    return fmt(num);
+  }
   function formData(values) {
     var data = new FormData();
     Object.keys(values).forEach(function (key) { data.append(key, values[key]); });
@@ -54,6 +142,33 @@
     }
     return payload || {};
   }
+
+  /* --- notifications and status --------------------------------------- */
+
+  var notifications = [];
+
+  function renderNotifications() {
+    var list = qs("[data-notifications-list]");
+    if (!list) return;
+    list.textContent = "";
+    notifications.slice(0, 30).forEach(function (item) {
+      var card = el("div", "ka-notification" + (item.kind === "error" ? " error" : ""));
+      card.appendChild(el("span", "", item.message));
+      card.appendChild(el("span", "ka-notification-time", item.time));
+      list.appendChild(card);
+    });
+    if (!notifications.length) list.appendChild(el("div", "ka-hint", "Пока пусто."));
+  }
+
+  function notify(message, kind) {
+    notifications.unshift({
+      message: String(message),
+      kind: kind === "error" ? "error" : "info",
+      time: new Date().toLocaleTimeString("ru-RU")
+    });
+    renderNotifications();
+  }
+
   function setStatus(text, isError) {
     var status = qs("[data-global-status]");
     var ready = qs("[data-ready]");
@@ -62,6 +177,7 @@
       ready.textContent = text;
       ready.classList.toggle("ka-ready", !isError);
     }
+    if (isError) notify(text, "error");
   }
   window.addEventListener("error", function (event) {
     setStatus("Ошибка интерфейса: " + (event.message || "неизвестно"), true);
@@ -70,6 +186,9 @@
     var reason = event.reason && event.reason.message ? event.reason.message : String(event.reason);
     setStatus("Ошибка интерфейса: " + reason, true);
   });
+
+  /* --- tree helpers ---------------------------------------------------- */
+
   function findNode(nodes, id) {
     for (var i = 0; i < nodes.length; i += 1) {
       if (Number(nodes[i].id) === Number(id)) return nodes[i];
@@ -98,6 +217,113 @@
     if (state.selected && state.selected.tab) return state.selected.tab;
     return "results";
   }
+  function currentData() { return state.tabs[currentTab()]; }
+
+  /* --- columns --------------------------------------------------------- */
+
+  function widthFor(key) {
+    switch (key) {
+      case "CountItems": return "62px";
+      case "Sum": return "72px";
+      case "P_N1": case "P_N2": return "82px";
+      case "P_S1": return "78px";
+      case "P_N3": return "82px";
+      case "P_N4": return "70px";
+      case "P_S2": return "70px";
+      case "P_S3": return "60px";
+      case "P_S4": return "80px";
+      case "GeoMatchesYandex": case "GeoMatchesGoogle": return "58px";
+      case "CntMainPage": return "84px";
+      case "RelevantPage": case "Comment": return "150px";
+      default: return "72px";
+    }
+  }
+  function isNumericColumn(key) {
+    return ["CountItems", "Sum", "P_N1", "P_N2", "P_N3", "P_N4", "GeoMatchesYandex",
+      "GeoMatchesGoogle", "CntMainPage", "strength"].indexOf(key) !== -1;
+  }
+  function columnLayout(tab) {
+    var data = state.tabs[tab];
+    var keys = [];
+    if (tab === "clusters") keys.push({ key: "strength", label: "Сила" });
+    keys.push({ key: "name", label: tab === "clusters" ? "Кластер/Фраза" : "Группа/Фраза" });
+    var visible = (data.columns || []).filter(function (col) { return col.visible; })
+      .sort(function (a, b) { return a.position - b.position; });
+    var hasCount = visible.some(function (col) { return col.key === "CountItems"; });
+    visible.forEach(function (col) {
+      keys.push({ key: col.key, label: col.label });
+      if (col.key === "CountItems") keys.push({ key: "Sum", label: "Σ" });
+    });
+    if (!hasCount) keys.push({ key: "Sum", label: "Σ" });
+    keys.forEach(function (item) { item.width = item.key === "name" ? "minmax(170px, 1fr)" : widthFor(item.key); });
+    return { keys: keys, template: keys.map(function (item) { return item.width; }).join(" ") };
+  }
+  function renderHead(tab) {
+    var head = qs('[data-grid-head="' + tab + '"]');
+    if (!head) return;
+    var layout = columnLayout(tab);
+    head.style.gridTemplateColumns = layout.template;
+    head.textContent = "";
+    layout.keys.forEach(function (col) {
+      var span = el("span", col.key === "name" ? "ka-col-name" : (isNumericColumn(col.key) ? "ka-col-num" : ""), col.label);
+      head.appendChild(span);
+    });
+  }
+  async function loadColumns(tab) {
+    var data = state.tabs[tab];
+    try {
+      var payload = await api(
+        "/api/workspace/columns?tab=" + encodeURIComponent(tab) +
+        (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "")
+      );
+      data.columns = payload.columns || [];
+      if (payload.tab_id) data.tabId = payload.tab_id;
+    } catch (err) {
+      data.columns = [];
+    }
+    renderHead(tab);
+  }
+  function paletteColor(index) {
+    var num = Number(index);
+    if (!isFinite(num) || num < 1 || num > state.palette.length) return "";
+    return state.palette[num - 1];
+  }
+  function applyRowColor(row, index) {
+    var color = paletteColor(index);
+    if (color) row.style.backgroundColor = color;
+  }
+  function cellText(tab, kind, row, key) {
+    if (kind === "group") {
+      switch (key) {
+        case "strength": return row.strength ? fmt(row.strength) : "";
+        case "CountItems":
+          return tab === "results"
+            ? fmt(row.count || 0) + "/" + fmt(row.total || 0)
+            : fmt(row.total || row.count || 0);
+        case "Sum": return fmtVolume(row.volume);
+        case "P_N1": return row.min_volume ? fmtVolume(row.min_volume) : "";
+        case "P_S3": return row.language || "";
+        case "P_S4": return row.vertical || "";
+        default: return "";
+      }
+    }
+    switch (key) {
+      case "P_N1": return fmtVolume(row.volume);
+      case "P_N2": return fmtVolume(row.p_n2);
+      case "P_S1": return row.competition || "";
+      case "P_N3": return fmtNumber(row.p_n3);
+      case "P_N4": return fmtNumber(row.p_n4);
+      case "P_S2": return row.market || "";
+      case "P_S3": return row.language || "";
+      case "P_S4": return row.vertical || "";
+      case "GeoMatchesYandex": return geoValue(row.geo_y);
+      case "GeoMatchesGoogle": return geoValue(row.geo_g);
+      case "CntMainPage": return fmtNumber(row.cnt_main_page);
+      case "RelevantPage": return row.relevant_page || "";
+      case "Comment": return row.comment || "";
+      default: return "";
+    }
+  }
 
   /* --- statistics and bottom bar -------------------------------------- */
 
@@ -106,25 +332,50 @@
     var stats = data.stats || {};
     var status = qs('[data-status="' + tab + '"]');
     var collected = qs('[data-collected="' + tab + '"]');
+    var progress = qs('[data-progress="' + tab + '"]');
     if (status) {
       status.textContent = "Фраз/групп: " + fmt(stats.phrases || 0) + "/" + fmt(stats.groups || 0);
     }
     if (collected) {
       collected.textContent = "Собрано данных: " + fmt(stats.collected || 0) + " из " + fmt(stats.phrases || 0);
     }
+    if (progress) {
+      var percent = stats.phrases ? Math.round((stats.collected || 0) * 100 / stats.phrases) : 0;
+      progress.textContent = percent + "%";
+    }
   }
   function updateTotals() {
     var stats = state.tabs.clusters.stats || {};
     var total = qs("[data-total-collected]");
     if (total) {
-      total.textContent = "Собрано всего: " + fmt(stats.collected || 0) + " из " + fmt(stats.phrases || 0);
+      total.textContent = "Собрано всего: " + fmt(stats.total_collected || 0) + " из " + fmt(stats.total || 0);
     }
+  }
+
+  /* --- tab strip ------------------------------------------------------- */
+
+  function renderTabStrip(tab) {
+    var host = qs('[data-tabs="' + tab + '"]');
+    if (!host) return;
+    var data = state.tabs[tab];
+    host.textContent = "";
+    (data.tabs || []).forEach(function (item) {
+      var button = el("button", "ka-tab" + (Number(item.id) === Number(data.tabId) ? " active" : ""), item.name || "Вкладка");
+      button.type = "button";
+      button.dataset.tabId = String(item.id);
+      button.dataset.pane = tab;
+      button.title = "ПКМ: переименовать или удалить";
+      host.appendChild(button);
+    });
   }
 
   /* --- tree loading ---------------------------------------------------- */
 
   async function loadTree(tab, options) {
     var data = state.tabs[tab];
+    if (state.controllers[tab]) state.controllers[tab].abort();
+    var controller = new AbortController();
+    state.controllers[tab] = controller;
     data.loading = true;
     data.error = "";
     if (!options || !options.keepSelection) {
@@ -134,15 +385,23 @@
     }
     if (!options || !options.silent) renderTab(tab);
     try {
-      var payload = await api("/api/workspace/tree?tab=" + encodeURIComponent(tab));
+      var query = "/api/workspace/tree?tab=" + encodeURIComponent(tab) +
+        (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "") +
+        (state.hidden ? "&hidden=1" : "");
+      var payload = await api(query, { signal: controller.signal });
       data.nodes = payload.nodes || [];
       data.stats = payload.stats || {};
+      if (payload.tab_id) data.tabId = payload.tab_id;
+      if (payload.tabs) data.tabs = payload.tabs[tab] || [];
       data.loading = false;
+      renderTabStrip(tab);
+      await loadColumns(tab);
       renderTab(tab);
       updateStats(tab);
       if (tab === "clusters") updateTotals();
       return payload;
     } catch (err) {
+      if (err.name === "AbortError") return null;
       data.loading = false;
       data.error = err.message;
       renderTab(tab);
@@ -155,17 +414,35 @@
     await Promise.all([loadTree("clusters"), loadTree("results")]);
   }
 
-  /* --- rendering ------------------------------------------------------- */
+  /* --- filtering ------------------------------------------------------- */
 
-  function filterNodes(nodes, needle, tab) {
+  function wordCount(text) {
+    return String(text || "").trim().split(/\s+/).filter(Boolean).length;
+  }
+  function matchesFilter(tab, text) {
+    var data = state.tabs[tab];
+    var needle = (data.filter || "").trim().toLowerCase();
+    var words = Number(data.words) || 0;
+    if (!needle && !words) return true;
+    var haystack = String(text || "").toLowerCase();
+    var ok = true;
+    if (needle) {
+      if (data.op === "not-contains") ok = haystack.indexOf(needle) === -1;
+      else if (data.op === "equals") ok = haystack === needle;
+      else ok = haystack.indexOf(needle) !== -1;
+    }
+    if (ok && words > 0) ok = wordCount(text) >= words;
+    return ok;
+  }
+  function filterNodes(nodes, tab) {
     var out = [];
     nodes.forEach(function (node) {
-      var children = filterNodes(node.children || [], needle, tab);
+      var children = filterNodes(node.children || [], tab);
       var bucket = state.tabs[tab].phrases.get(Number(node.id));
       var phraseHits = bucket
-        ? bucket.items.filter(function (phrase) { return (phrase.text || "").toLowerCase().indexOf(needle) !== -1; })
+        ? bucket.items.filter(function (phrase) { return matchesFilter(tab, phrase.text); })
         : [];
-      var self = (node.name || "").toLowerCase().indexOf(needle) !== -1;
+      var self = matchesFilter(tab, node.name || "");
       if (!self && !children.length && !phraseHits.length) return;
       var copy = Object.assign({}, node, { children: children });
       copy._auto = !self && (children.length > 0 || phraseHits.length > 0);
@@ -173,6 +450,35 @@
     });
     return out;
   }
+  function applyFilter(tab) {
+    var input = qs('[data-filter="' + tab + '"]');
+    var op = qs('[data-filter-op="' + tab + '"]');
+    var words = qs('[data-words="' + tab + '"]');
+    var data = state.tabs[tab];
+    data.filter = input ? input.value : "";
+    data.op = op ? op.value : "contains";
+    data.words = words ? Math.max(0, Number(words.value) || 0) : 0;
+    var chip = qs('[data-filter-count="' + tab + '"]');
+    if (chip) chip.textContent = String((data.filter.trim() ? 1 : 0) + (data.words ? 1 : 0));
+    renderTab(tab);
+  }
+  function resetFilter(tab) {
+    var data = state.tabs[tab];
+    data.filter = "";
+    data.op = "contains";
+    data.words = 0;
+    var input = qs('[data-filter="' + tab + '"]');
+    var op = qs('[data-filter-op="' + tab + '"]');
+    var words = qs('[data-words="' + tab + '"]');
+    var chip = qs('[data-filter-count="' + tab + '"]');
+    if (input) input.value = "";
+    if (op) op.value = "contains";
+    if (words) words.value = "";
+    if (chip) chip.textContent = "0";
+    renderTab(tab);
+  }
+
+  /* --- rendering ------------------------------------------------------- */
 
   function renderTab(tab) {
     var data = state.tabs[tab];
@@ -189,24 +495,28 @@
       return;
     }
     var needle = (data.filter || "").trim().toLowerCase();
-    var nodes = needle ? filterNodes(data.nodes, needle, tab) : data.nodes;
+    var nodes = (needle || data.words) ? filterNodes(data.nodes, tab) : data.nodes;
     if (!nodes.length) {
-      table.appendChild(el("div", "ka-empty", needle ? "Ничего не найдено." : "Нет данных."));
+      table.appendChild(el("div", "ka-empty", (needle || data.words) ? "Ничего не найдено." : "Нет данных."));
       return;
     }
-    nodes.forEach(function (node) { renderGroup(table, tab, node, 0, needle); });
+    nodes.forEach(function (node) { renderGroup(table, tab, node, 0, needle || data.words); });
     table.scrollTop = scroll;
   }
 
   function buildGroupRow(tab, node, depth) {
-    var row = el("div", "ka-row group ka-" + tab + (Number(node.id) === -1 ? " ungrouped" : ""));
+    var row = el("div", "ka-row group ka-" + tab + (Number(node.id) === -1 ? " ungrouped" : "") +
+      (node.visible === false ? " hidden-row" : ""));
     row.dataset.kind = "group";
     row.dataset.id = String(node.id);
     row.dataset.tab = tab;
     row.dataset.depth = String(depth);
+    row.dataset.key = tab + ":group:" + node.id;
     row.dataset.name = node.name || "";
     row.style.setProperty("--depth", depth);
+    row.style.gridTemplateColumns = columnLayout(tab).template;
     row.draggable = !readonly && Number(node.id) !== -1;
+    applyRowColor(row, node.back_color);
 
     var name = el("span", "ka-name");
     var toggle = el("button", "ka-toggle");
@@ -218,20 +528,15 @@
     var label = el("span", "ka-label", node.name || "(без названия)");
     label.title = node.name || "";
     name.appendChild(label);
-    row.appendChild(name);
 
-    row.appendChild(el("span", "ka-num", fmt(node.total || node.count || 0)));
-    row.appendChild(el("span", "ka-num", fmtVolume(node.volume)));
-    row.appendChild(el("span", "ka-num", node.min_volume ? fmtVolume(node.min_volume) : ""));
-    if (tab === "clusters") {
-      row.appendChild(el("span", "ka-num", node.strength ? fmt(node.strength) : ""));
-    }
-    row.appendChild(el("span", "ka-lang", node.language || ""));
-    row.appendChild(el("span", "ka-vert", node.vertical || ""));
+    columnLayout(tab).keys.forEach(function (col) {
+      if (col.key === "name") { row.appendChild(name); return; }
+      row.appendChild(el("span", isNumericColumn(col.key) ? "ka-num" : (col.key === "P_S3" ? "ka-lang" : (col.key === "P_S4" ? "ka-vert" : "")), cellText(tab, "group", node, col.key)));
+    });
 
     row.addEventListener("click", function (event) {
       if (event.target.closest(".ka-toggle")) return;
-      selectRow(row, tab, "group", node);
+      selectRow(row, tab, "group", node, event.ctrlKey || event.metaKey);
     });
     row.addEventListener("dblclick", function (event) {
       if (event.target.closest(".ka-toggle")) return;
@@ -239,7 +544,7 @@
     });
     row.addEventListener("contextmenu", function (event) {
       event.preventDefault();
-      selectRow(row, tab, "group", node);
+      if (!row.classList.contains("selected")) selectRow(row, tab, "group", node, false);
       showGroupMenu(event.clientX, event.clientY, tab, node);
     });
     toggle.addEventListener("click", function (event) {
@@ -258,9 +563,12 @@
     row.dataset.phraseId = String(phrase.phrase_id || 0);
     row.dataset.tab = tab;
     row.dataset.depth = String(depth);
+    row.dataset.key = tab + ":phrase:" + (phrase.row_id || phrase.phrase_id || 0);
     row.dataset.name = phrase.text || "";
     row.style.setProperty("--depth", depth);
-    row.draggable = !readonly && tab === "results";
+    row.style.gridTemplateColumns = columnLayout(tab).template;
+    row.draggable = !readonly;
+    applyRowColor(row, phrase.back_color);
 
     var name = el("span", "ka-name");
     var spacer = el("button", "ka-toggle empty");
@@ -271,26 +579,26 @@
     var label = el("span", "ka-label", phrase.text || "");
     label.title = phrase.text || "";
     name.appendChild(label);
-    row.appendChild(name);
 
-    row.appendChild(el("span", "ka-num", ""));
-    row.appendChild(el("span", "ka-num", fmtVolume(phrase.volume)));
-    row.appendChild(el("span", "ka-num", ""));
-    if (tab === "clusters") row.appendChild(el("span", "ka-num", ""));
-    row.appendChild(el("span", "ka-lang", phrase.language || ""));
-    row.appendChild(el("span", "ka-vert", phrase.vertical || ""));
+    columnLayout(tab).keys.forEach(function (col) {
+      if (col.key === "name") { row.appendChild(name); return; }
+      row.appendChild(el("span", isNumericColumn(col.key) ? "ka-num" : (col.key === "P_S3" ? "ka-lang" : (col.key === "P_S4" ? "ka-vert" : "")), cellText(tab, "phrase", phrase, col.key)));
+    });
 
-    row.addEventListener("click", function () { selectRow(row, tab, "phrase", phrase); });
+    row.addEventListener("click", function (event) {
+      selectRow(row, tab, "phrase", phrase, event.ctrlKey || event.metaKey);
+    });
     row.addEventListener("contextmenu", function (event) {
       event.preventDefault();
-      selectRow(row, tab, "phrase", phrase);
+      if (!row.classList.contains("selected")) selectRow(row, tab, "phrase", phrase, false);
       showPhraseMenu(event.clientX, event.clientY, tab, phrase);
     });
     if (row.draggable) {
       row.addEventListener("dragstart", function (event) {
         event.dataTransfer.effectAllowed = "move";
         event.dataTransfer.setData("application/x-keyassort", JSON.stringify({
-          kind: "phrase", tab: tab, rowId: Number(phrase.row_id), id: Number(phrase.row_id)
+          kind: "phrase", tab: tab, rowId: Number(phrase.row_id), id: Number(phrase.row_id),
+          phraseId: Number(phrase.phrase_id), text: phrase.text || ""
         }));
         event.dataTransfer.setData("text/plain", phrase.text || "");
       });
@@ -334,9 +642,7 @@
     if (!bucket || !bucket.items.length) return;
     var items = bucket.items;
     if (filter) {
-      items = items.filter(function (phrase) {
-        return (phrase.text || "").toLowerCase().indexOf(filter) !== -1;
-      });
+      items = items.filter(function (phrase) { return matchesFilter(tab, phrase.text); });
     }
     items.forEach(function (phrase) { subtree.appendChild(buildPhraseRow(tab, phrase, depth + 1)); });
     if (!filter && bucket.total && bucket.total > bucket.items.length) {
@@ -363,12 +669,13 @@
       var node = findNode(data.nodes, groupId);
       var row = wrap.querySelector(".ka-row");
       var depth = row ? Number(row.dataset.depth || 0) : 0;
-      fillSubtree(wrap.querySelector(".ka-subtree"), tab, node, depth, data.filter.trim().toLowerCase());
+      fillSubtree(wrap.querySelector(".ka-subtree"), tab, node, depth, data.filter.trim() || data.words);
     }
     try {
       var payload = await api(
         "/api/workspace/phrases?tab=" + encodeURIComponent(tab) +
         "&group_id=" + encodeURIComponent(groupId) +
+        (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "") +
         "&limit=500&offset=" + encodeURIComponent(offset || 0)
       );
       bucket.items = offset ? bucket.items.concat(payload.phrases || []) : (payload.phrases || []);
@@ -391,7 +698,7 @@
     var node = findNode(state.tabs[tab].nodes, groupId);
     if (!row || !node) return;
     fillSubtree(wrap.querySelector(".ka-subtree"), tab, node, Number(row.dataset.depth),
-      state.tabs[tab].filter.trim().toLowerCase());
+      state.tabs[tab].filter.trim() || state.tabs[tab].words);
   }
 
   function toggleGroup(tab, node, row) {
@@ -410,27 +717,61 @@
     subtree.hidden = false;
     if (toggle) toggle.textContent = "−";
     var depth = Number(row.dataset.depth || 0);
-    fillSubtree(subtree, tab, node, depth, data.filter.trim().toLowerCase());
+    fillSubtree(subtree, tab, node, depth, data.filter.trim() || data.words);
     var bucket = data.phrases.get(Number(node.id));
     if (!bucket && Number(node.count || 0) > 0) loadPhrases(tab, Number(node.id), 0);
   }
 
-  function selectRow(row, tab, kind, payload) {
-    qsa(".ka-row.selected", app).forEach(function (item) { item.classList.remove("selected"); });
-    row.classList.add("selected");
-    state.selected = { tab: tab, kind: kind, id: Number(payload.id || payload.row_id || 0), payload: payload };
-    if (kind === "group") {
-      setStatus("Выбрано: " + (payload.name || "(без названия)"));
+  /* --- selection ------------------------------------------------------- */
+
+  function selectionEntry(tab, kind, payload) {
+    return {
+      tab: tab,
+      kind: kind,
+      id: Number(kind === "group" ? payload.id : (payload.row_id || payload.id || 0)),
+      phraseId: Number(payload.phrase_id || 0),
+      text: payload.text || payload.name || "",
+      payload: payload
+    };
+  }
+  function selectRow(row, tab, kind, payload, additive) {
+    var entry = selectionEntry(tab, kind, payload);
+    if (additive) {
+      var index = state.multi.findIndex(function (item) {
+        return item.tab === entry.tab && item.kind === entry.kind && item.id === entry.id;
+      });
+      if (index !== -1) state.multi.splice(index, 1);
+      else state.multi.push(entry);
     } else {
-      setStatus("Фраза: " + (payload.text || ""));
+      state.multi = [entry];
+    }
+    state.selected = state.multi.length ? state.multi[state.multi.length - 1] : null;
+    updateSelectionUI();
+    if (state.selected) {
+      if (state.selected.kind === "group") setStatus("Выбрано: " + (state.selected.text || "(без названия)"));
+      else setStatus("Фраза: " + (state.selected.text || ""));
+    } else {
+      setStatus("Готово.");
     }
     updateButtons();
   }
-
+  function updateSelectionUI() {
+    qsa(".ka-row.selected", app).forEach(function (item) { item.classList.remove("selected"); });
+    state.multi.forEach(function (entry) {
+      var key = entry.tab + ":" + entry.kind + ":" + entry.id;
+      qsa(".ka-row", app).forEach(function (row) {
+        if (row.dataset.key === key) row.classList.add("selected");
+      });
+    });
+  }
   function clearSelection() {
     qsa(".ka-row.selected", app).forEach(function (item) { item.classList.remove("selected"); });
+    state.multi = [];
     state.selected = null;
     updateButtons();
+  }
+  function selectedEntries(kind) {
+    return state.multi.filter(function (entry) { return !kind || entry.kind === kind; });
   }
 
   /* --- drag and drop --------------------------------------------------- */
@@ -440,7 +781,7 @@
       var payload = dragPayload(event);
       if (!payload) return;
       if (payload.kind === "group" && (payload.tab !== tab || Number(payload.id) === Number(node.id))) return;
-      if (payload.kind === "phrase" && tab !== "results") return;
+      if (payload.kind === "phrase" && tab !== "results" && payload.tab !== "clusters") return;
       event.preventDefault();
       event.dataTransfer.dropEffect = "move";
       row.classList.add("drop-hover");
@@ -459,12 +800,29 @@
           });
           setStatus("Группа перемещена в «" + (node.name || "") + "»");
           await loadTree(tab);
+        } else if (payload.tab === "clusters" && tab === "results") {
+          await api("/api/workspace/phrases", {
+            method: "POST",
+            body: formData({
+              group_id: node.id, text: payload.text || "",
+              tab_id: state.tabs.results.tabId || ""
+            })
+          });
+          setStatus("Фраза «" + (payload.text || "") + "» перенесена в «" + (node.name || "") + "»");
+          await loadTree("clusters");
+          await loadTree("results");
         } else if (tab === "results") {
           await api("/api/workspace/phrases/" + payload.rowId + "/move", {
-            method: "POST", body: formData({ group_id: node.id })
+            method: "POST", body: formData({ group_id: node.id, tab: "results" })
           });
           setStatus("Фраза перемещена в «" + (node.name || "") + "»");
           await loadTree("results");
+        } else if (tab === "clusters" && payload.tab === "clusters") {
+          await api("/api/workspace/phrases/" + payload.phraseId + "/move", {
+            method: "POST", body: formData({ group_id: node.id, tab: "clusters" })
+          });
+          setStatus("Фраза перемещена в кластер «" + (node.name || "") + "»");
+          await loadTree("clusters");
         }
       } catch (err) {
         setStatus("Ошибка: " + err.message, true);
@@ -488,6 +846,19 @@
     menu.textContent = "";
     items.forEach(function (item) {
       if (item.sep) { menu.appendChild(el("span", "ka-menu-sep")); return; }
+      if (item.swatches) {
+        var strip = el("div", "ka-context-swatches");
+        item.swatches.forEach(function (swatch) {
+          var button = el("button", "ka-swatch" + (swatch.active ? " active" : ""), "");
+          button.type = "button";
+          button.style.background = swatch.color || "#fff";
+          button.title = swatch.title || "";
+          button.addEventListener("click", function () { hideMenu(); swatch.run(); });
+          strip.appendChild(button);
+        });
+        menu.appendChild(strip);
+        return;
+      }
       var button = el("button", "", item.label);
       button.type = "button";
       button.disabled = !!item.disabled;
@@ -504,36 +875,78 @@
     menu.style.top = Math.min(y, window.innerHeight - height - 8) + "px";
   }
 
-  function hideMenu() { qs("[data-context]").hidden = true; }
+  function hideMenu() { var menu = qs("[data-context]"); if (menu) menu.hidden = true; }
+
+  function colorMenuItems(kind, id, tab) {
+    var payloadKind = kind === "group" ? (tab === "clusters" ? "cluster" : "result") : (tab === "clusters" ? "phrase" : "result");
+    var items = [{ swatches: [{ color: "", title: "Без заливки", run: function () { setColor(payloadKind, id, -1); } }] }];
+    state.palette.forEach(function (color, index) {
+      items[0].swatches.push({
+        color: color,
+        title: "Цвет " + (index + 1),
+        run: function () { setColor(payloadKind, id, index + 1); }
+      });
+    });
+    return items;
+  }
+
+  async function setColor(kind, id, color) {
+    var entries = state.multi.length ? state.multi.slice() : [{ tab: currentTab(), kind: kind === "result" ? "group" : "phrase", id: id }];
+    try {
+      for (var i = 0; i < entries.length; i += 1) {
+        var entry = entries[i];
+        var payloadKind = entry.kind === "group"
+          ? (entry.tab === "clusters" ? "cluster" : "result")
+          : (entry.tab === "clusters" ? "phrase" : "result");
+        var rowId = entry.kind === "phrase" && entry.tab === "results" ? entry.id : (entry.payload && entry.payload.phrase_id) || entry.id;
+        await api("/api/workspace/color", {
+          method: "POST",
+          body: formData({ kind: payloadKind, id: rowId, color: color })
+        });
+      }
+      setStatus(color < 0 ? "Заливка снята" : "Цвет заливки применён");
+      await Promise.all([loadTree("clusters", { keepSelection: true }), loadTree("results", { keepSelection: true })]);
+    } catch (err) {
+      setStatus("Ошибка: " + err.message, true);
+    }
+  }
 
   function showGroupMenu(x, y, tab, node) {
     var sentinel = Number(node.id) === -1;
     var items = [
       { label: "Новая подгруппа…", disabled: readonly || sentinel, run: function () { openNewGroup(tab, sentinel ? 0 : Number(node.id)); } },
       { label: "Переименовать…", disabled: readonly || sentinel, run: function () { openRename(tab, node); } },
-      { label: "Удалить…", disabled: readonly || sentinel, run: function () { openDeleteGroup(tab, node); } },
+      { label: "Удалить…", disabled: readonly || sentinel, run: function () { openDeleteSelection(); } },
       { sep: true },
-      { label: "Развернуть всё", run: function () { expandAll(tab); } },
-      { label: "Свернуть всё", run: function () { collapseAll(tab); } }
+      { label: "Переместить в…", disabled: readonly || sentinel, run: function () { openMove(); } },
+      { label: "Показ/скрыть", disabled: readonly, run: function () { toggleVisibility(); } }
     ];
     if (tab === "results") {
       items.splice(3, 0, { label: "Добавить фразу…", disabled: readonly, run: function () { openAddPhrase(tab, Number(node.id)); } });
     }
+    items.push({ sep: true });
+    colorMenuItems("group", Number(node.id), tab).forEach(function (item) { items.push(item); });
+    items.push({ sep: true });
+    items.push({ label: "Развернуть всё", run: function () { expandAll(tab); } });
+    items.push({ label: "Свернуть всё", run: function () { collapseAll(tab); } });
     showMenu(x, y, items);
   }
 
   function showPhraseMenu(x, y, tab, phrase) {
     var items = [
-      { label: "Копировать фразу", run: function () { copyText(phrase.text || ""); } }
+      { label: "Копировать фразу", run: function () { copyText(phrase.text || ""); } },
+      { label: "Переместить в…", disabled: readonly, run: function () { openMove(); } },
+      { label: "Показ/скрыть", disabled: readonly, run: function () { toggleVisibility(); } }
     ];
     if (tab === "results") {
       items.push({ sep: true });
-      items.push({
-        label: "Удалить фразу…",
-        disabled: readonly,
-        run: function () { openDeletePhrase(tab, phrase); }
-      });
+      items.push({ label: "Удалить фразу…", disabled: readonly, run: function () { openDeleteSelection(); } });
+    } else {
+      items.push({ sep: true });
+      items.push({ label: "Удалить фразу…", disabled: readonly, run: function () { openDeleteSelection(); } });
     }
+    items.push({ sep: true });
+    colorMenuItems("phrase", Number(phrase.phrase_id || phrase.row_id), tab).forEach(function (item) { items.push(item); });
     showMenu(x, y, items);
   }
 
@@ -617,19 +1030,19 @@
     });
   }
 
-  function openDeleteGroup(tab, node) {
-    state.deleteTarget = { kind: "group", tab: tab, node: node };
-    qs("[data-delete-text]").textContent = "Удалить группу «" + (node.name || "") + "»?";
+  function openDeleteSelection() {
+    var entries = state.multi.slice();
+    if (!entries.length) return;
+    state.deleteTarget = { entries: entries };
+    var text = entries.length === 1
+      ? (entries[0].kind === "group"
+        ? "Удалить группу «" + entries[0].text + "»?"
+        : "Удалить фразу «" + entries[0].text + "»?")
+      : "Удалить выбранные строки (" + entries.length + ")?";
+    qs("[data-delete-text]").textContent = text;
     var check = qs("[data-delete-recursive]");
     check.checked = false;
-    check.parentElement.hidden = false;
-    openModal("delete");
-  }
-
-  function openDeletePhrase(tab, phrase) {
-    state.deleteTarget = { kind: "phrase", tab: tab, phrase: phrase };
-    qs("[data-delete-text]").textContent = "Удалить фразу «" + (phrase.text || "") + "»?";
-    qs("[data-delete-recursive]").parentElement.hidden = true;
+    check.parentElement.hidden = entries.every(function (entry) { return entry.kind !== "group"; });
     openModal("delete");
   }
 
@@ -641,7 +1054,10 @@
       onConfirm: async function (value) {
         await api("/api/workspace/phrases", {
           method: "POST",
-          body: formData({ group_id: groupId, text: value })
+          body: formData({
+            group_id: groupId, text: value,
+            tab_id: state.tabs[tab].tabId || ""
+          })
         });
         setStatus("Фраза добавлена: " + value);
         await loadTree(tab);
@@ -653,48 +1069,89 @@
     });
   }
 
-  function openClusterDialog() {
-    var overlay = qs('[data-modal="cluster"]');
-    var engine = qs('select[name="engine"]', overlay);
-    if (engine) engine.value = state.engine;
-    var mode = localStorage.getItem("ka.clusterMode") || "middle";
-    var strength = localStorage.getItem("ka.clusterStrength") || "3";
-    var topN = localStorage.getItem("ka.clusterTopN") || "10";
-    qs('select[name="mode"]', overlay).value = mode;
-    qs('input[name="strength"]', overlay).value = strength;
-    qs('input[name="top_n"]', overlay).value = topN;
-    openModal("cluster");
+  function openMove() {
+    var entries = state.multi.slice();
+    if (!entries.length) return;
+    state.moveTarget = entries;
+    var tab = entries[0].tab;
+    var select = qs("[data-move-target]");
+    select.textContent = "";
+    var groups = [];
+    (function walk(nodes, depth) {
+      nodes.forEach(function (node) {
+        if (Number(node.id) !== -1) groups.push({ id: Number(node.id), name: node.name || "(без названия)", depth: depth });
+        walk(node.children || [], depth + 1);
+      });
+    })(state.tabs[tab].nodes, 0);
+    groups.forEach(function (group) {
+      var option = el("option", "", "  ".repeat(Math.min(group.depth, 6)) + group.name);
+      option.value = String(group.id);
+      select.appendChild(option);
+    });
+    qs("[data-move-text]").textContent = entries.length === 1
+      ? "Переместить «" + entries[0].text + "» в группу:"
+      : "Переместить выбранные строки (" + entries.length + ") в группу:";
+    openModal("move");
   }
 
-  async function runCluster() {
-    if (state.busy) return;
-    var overlay = qs('[data-modal="cluster"]');
-    var mode = qs('select[name="mode"]', overlay).value;
-    var strength = qs('input[name="strength"]', overlay).value;
-    var topN = qs('input[name="top_n"]', overlay).value;
-    var engine = qs('select[name="engine"]', overlay).value;
-    var button = qs('[data-confirm="cluster"]', overlay);
-    state.busy = true;
+  async function runMove() {
+    var entries = state.moveTarget || [];
+    var target = Number(qs("[data-move-target]").value || 0);
+    if (!entries.length || !target) return;
+    var button = qs('[data-confirm="move"]');
     button.disabled = true;
-    button.textContent = "Кластеризация…";
-    setStatus("Кластеризация выполняется…");
     try {
-      var result = await api("/api/workspace/cluster", {
-        method: "POST",
-        body: formData({ mode: mode, strength: strength, top_n: topN, engine: engine })
-      });
-      localStorage.setItem("ka.clusterMode", mode);
-      localStorage.setItem("ka.clusterStrength", strength);
-      localStorage.setItem("ka.clusterTopN", topN);
-      overlay.hidden = true;
-      setStatus("Готово: кластеров " + fmt(result.clusters || 0) + ", фраз " + fmt(result.phrases || 0));
-      await loadTree("clusters");
+      for (var i = 0; i < entries.length; i += 1) {
+        var entry = entries[i];
+        if (entry.kind === "group") {
+          await api("/api/workspace/groups/" + entry.id + "/move", {
+            method: "POST", body: formData({ tab: entry.tab, parent_id: target })
+          });
+        } else {
+          var phraseId = entry.tab === "clusters" ? entry.phraseId : entry.id;
+          await api("/api/workspace/phrases/" + phraseId + "/move", {
+            method: "POST", body: formData({ group_id: target, tab: entry.tab })
+          });
+        }
+      }
+      qs('[data-modal="move"]').hidden = true;
+      setStatus("Перемещено: " + entries.length);
+      await reloadBothTabs();
     } catch (err) {
-      setStatus("Ошибка кластеризации: " + err.message, true);
+      setStatus("Ошибка: " + err.message, true);
     } finally {
-      state.busy = false;
       button.disabled = false;
-      button.textContent = "Кластеризовать";
+    }
+  }
+
+  async function runDelete() {
+    var target = state.deleteTarget;
+    if (!target) return;
+    var overlay = qs('[data-modal="delete"]');
+    var button = qs('[data-confirm="delete"]', overlay);
+    var recursive = qs("[data-delete-recursive]").checked ? 1 : 0;
+    button.disabled = true;
+    try {
+      for (var i = 0; i < target.entries.length; i += 1) {
+        var entry = target.entries[i];
+        if (entry.kind === "group") {
+          await api("/api/workspace/groups/" + entry.id + "/delete", {
+            method: "POST", body: formData({ tab: entry.tab, recursive: recursive })
+          });
+        } else {
+          await api("/api/workspace/phrases/" + entry.id + "/delete", {
+            method: "POST", body: formData({ tab: entry.tab })
+          });
+        }
+      }
+      setStatus("Удалено: " + target.entries.length);
+      clearSelection();
+      await reloadBothTabs();
+      overlay.hidden = true;
+    } catch (err) {
+      setStatus("Ошибка: " + err.message, true);
+    } finally {
+      button.disabled = false;
     }
   }
 
@@ -724,52 +1181,141 @@
     }
   }
 
-  async function runDelete() {
-    var target = state.deleteTarget;
-    if (!target) return;
-    var overlay = qs('[data-modal="delete"]');
-    var button = qs('[data-confirm="delete"]', overlay);
+  function openClusterDialog() {
+    var overlay = qs('[data-modal="cluster"]');
+    var settings = state.settings;
+    var spinner = qs("[data-strength-spinner]");
+    qs('input[name="strength"]', overlay).value = spinner ? spinner.value : settings.clusterStrength;
+    qs('select[name="mode"]', overlay).value = settings.clusterMode || "middle";
+    qs('select[name="top_n"]', overlay).value = String(settings.clusterTop || 20);
+    qs('input[name="migration"]', overlay).checked = settings.clusterMigration !== false;
+    qs('select[name="engine"]', overlay).value = state.engine;
+    openModal("cluster");
+  }
+
+  async function runCluster() {
+    if (state.busy) return;
+    var overlay = qs('[data-modal="cluster"]');
+    var mode = qs('select[name="mode"]', overlay).value;
+    var strength = qs('input[name="strength"]', overlay).value;
+    var topN = qs('select[name="top_n"]', overlay).value;
+    var engine = qs('select[name="engine"]', overlay).value;
+    var button = qs('[data-confirm="cluster"]', overlay);
+    state.busy = true;
     button.disabled = true;
+    button.textContent = "Кластеризация…";
+    setStatus("Кластеризация выполняется…");
     try {
-      if (target.kind === "group") {
-        var recursive = qs("[data-delete-recursive]").checked ? 1 : 0;
-        await api("/api/workspace/groups/" + target.node.id + "/delete", {
-          method: "POST", body: formData({ tab: target.tab, recursive: recursive })
-        });
-        setStatus("Группа удалена");
-        clearSelection();
-        await loadTree(target.tab);
-      } else {
-        await api("/api/workspace/phrases/" + target.phrase.row_id + "/delete", { method: "POST" });
-        setStatus("Фраза удалена");
-        clearSelection();
-        await loadTree(target.tab);
-      }
+      var result = await api("/api/workspace/cluster", {
+        method: "POST",
+        body: formData({ mode: mode, strength: strength, top_n: topN, engine: engine })
+      });
+      state.settings.clusterMode = mode;
+      state.settings.clusterStrength = Number(strength);
+      state.settings.clusterTop = Number(topN);
+      saveSettings();
       overlay.hidden = true;
+      setStatus("Готово: кластеров " + fmt(result.clusters || 0) + ", фраз " + fmt(result.phrases || 0));
+      await loadTree("clusters");
+    } catch (err) {
+      setStatus("Ошибка кластеризации: " + err.message, true);
+    } finally {
+      state.busy = false;
+      button.disabled = false;
+      button.textContent = "Сохранить";
+    }
+  }
+
+  function saveSettings() {
+    localStorage.setItem("ka.settings", JSON.stringify(state.settings));
+  }
+
+  /* --- visibility and export ------------------------------------------ */
+
+  async function toggleVisibility() {
+    var entries = state.multi.slice();
+    if (!entries.length) {
+      setStatus("Выберите строки для показа/скрытия", true);
+      return;
+    }
+    try {
+      for (var i = 0; i < entries.length; i += 1) {
+        var entry = entries[i];
+        var kind = entry.kind === "group" ? "cluster" : "phrase";
+        var id = entry.kind === "group" ? entry.id : (entry.payload.phrase_id || entry.id);
+        await api("/api/workspace/visibility", {
+          method: "POST", body: formData({ kind: kind, id: id })
+        });
+      }
+      setStatus("Видимость изменена: " + entries.length);
+      await loadTree("clusters", { keepSelection: true });
+      await loadTree("results", { keepSelection: true });
     } catch (err) {
       setStatus("Ошибка: " + err.message, true);
-    } finally {
-      button.disabled = false;
     }
+  }
+
+  function addToExport() {
+    var phrases = selectedEntries().filter(function (entry) { return entry.kind === "phrase"; });
+    if (!phrases.length) {
+      setStatus("Выберите фразы для экспорта", true);
+      return;
+    }
+    var known = {};
+    state.exportList.forEach(function (item) { known[item.text] = true; });
+    var added = 0;
+    phrases.forEach(function (entry) {
+      if (!known[entry.text]) {
+        state.exportList.push({ text: entry.text, tab: entry.tab });
+        known[entry.text] = true;
+        added += 1;
+      }
+    });
+    localStorage.setItem("ka.exportList", JSON.stringify(state.exportList));
+    setStatus("Добавлено в экспорт: " + added + " (всего " + state.exportList.length + ")");
+  }
+
+  function downloadExportList() {
+    if (!state.exportList.length) {
+      setStatus("Список экспорта пуст: добавьте фразы кнопкой «Добавить в экспорт»", true);
+      return;
+    }
+    var lines = ["Фраза"];
+    state.exportList.forEach(function (item) {
+      var text = String(item.text || "").replace(/"/g, '""');
+      lines.push('"' + text + '"');
+    });
+    var blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+    var link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = "keyassort-selection.csv";
+    document.body.appendChild(link);
+    link.click();
+    setTimeout(function () { URL.revokeObjectURL(link.href); link.remove(); }, 0);
+    setStatus("Экспортировано строк: " + state.exportList.length);
   }
 
   /* --- toolbar actions ------------------------------------------------- */
 
   function updateButtons() {
-    var selected = state.selected;
-    var hasGroup = !!selected && selected.kind === "group" && Number(selected.id) !== -1;
-    var hasPhrase = !!selected && selected.kind === "phrase";
+    var groups = selectedEntries("group");
+    var phrases = selectedEntries("phrase");
+    var all = state.multi.length;
+    var hasGroup = groups.length === 1 && Number(groups[0].id) !== -1;
+    var hasAny = all > 0;
     qsa('[data-action="rename"]').forEach(function (button) { button.disabled = readonly || !hasGroup; });
-    qsa('[data-action="delete"]').forEach(function (button) {
-      button.disabled = readonly || (!hasGroup && !(hasPhrase && selected.tab === "results"));
-    });
+    qsa('[data-action="delete"]').forEach(function (button) { button.disabled = readonly || !hasAny; });
+    qsa('[data-action="remove"]').forEach(function (button) { button.disabled = readonly || !hasAny; });
+    qsa('[data-action="visibility"]').forEach(function (button) { button.disabled = readonly || !hasAny; });
+    qsa('[data-action="add-export"]').forEach(function (button) { button.disabled = !phrases.length; });
+    qsa('[data-action="compare"]').forEach(function (button) { button.disabled = phrases.length < 2 || phrases.length > 10; });
     qsa('[data-action="add-phrase"]').forEach(function (button) {
-      button.disabled = readonly || !(selected && selected.kind === "group" && selected.tab === "results");
+      button.disabled = readonly || !(groups.length === 1 && groups[0].tab === "results" && Number(groups[0].id) !== -1);
     });
     qsa('[data-action="new-group"]').forEach(function (button) {
       if (readonly) { button.disabled = true; return; }
-      var tab = button.dataset.tab;
-      var group = selected && selected.kind === "group" && selected.tab === tab ? selected : null;
+      var tab = button.dataset.pane;
+      var group = groups.length === 1 && groups[0].tab === tab ? groups[0] : null;
       button.disabled = !!(group && Number(group.id) === -1);
     });
   }
@@ -777,7 +1323,7 @@
   function expandAll(tab) {
     var data = state.tabs[tab];
     // ponytail: expand the group hierarchy only; loading every leaf's phrases
-    // would fire one request per group (1615 clusters in the sample project).
+    // would fire one request per group (hundreds of clusters).
     (function walk(nodes) {
       nodes.forEach(function (node) {
         if (node.children && node.children.length) {
@@ -791,12 +1337,6 @@
 
   function collapseAll(tab) {
     state.tabs[tab].expanded.clear();
-    renderTab(tab);
-  }
-
-  function applyFilter(tab) {
-    var input = qs('[data-filter="' + tab + '"]');
-    state.tabs[tab].filter = input ? input.value : "";
     renderTab(tab);
   }
 
@@ -821,6 +1361,28 @@
     if (select) select.value = engine;
   }
 
+  function applyTooltips() {
+    qsa("[data-tip]").forEach(function (node) {
+      if (state.settings.tooltips === false) node.removeAttribute("title");
+      else node.setAttribute("title", node.dataset.tip || "");
+    });
+  }
+
+  function refreshPane(pane) {
+    loadTree(pane, { keepSelection: true });
+    setStatus("Обновлено.");
+  }
+
+  function stopPane(pane) {
+    if (state.controllers[pane]) {
+      state.controllers[pane].abort();
+      state.controllers[pane] = null;
+      state.tabs[pane].loading = false;
+      renderTab(pane);
+      setStatus("Загрузка остановлена");
+    }
+  }
+
   /* --- splitter -------------------------------------------------------- */
 
   function initSplitter() {
@@ -843,7 +1405,19 @@
     });
   }
 
-  /* --- events ---------------------------------------------------------- */
+  /* --- action dispatcher ---------------------------------------------- */
+
+  var actions = {};
+
+  function registerAction(name, fn) { actions[name] = fn; }
+
+  function runAction(name, source) {
+    if (actions[name]) {
+      actions[name](source);
+      return;
+    }
+    setStatus("Действие недоступно: " + name, true);
+  }
 
   function bindEvents() {
     qsa(".ka-menu-btn").forEach(function (button) {
@@ -857,71 +1431,34 @@
       });
     });
 
-    qsa('[data-action="cluster"]').forEach(function (button) {
-      button.addEventListener("click", openClusterDialog);
-    });
-    qsa('[data-action="refresh"]').forEach(function (button) {
-      button.addEventListener("click", function () { reloadBothTabs(); setStatus("Обновлено."); });
-    });
-    qsa('[data-action="about"]').forEach(function (button) {
-      button.addEventListener("click", function () { openModal("about"); });
-    });
-    qsa('[data-action="expand-all"]').forEach(function (button) {
-      button.addEventListener("click", function () { expandAll(button.dataset.tab || currentTab()); });
-    });
-    qsa('[data-action="collapse-all"]').forEach(function (button) {
-      button.addEventListener("click", function () { collapseAll(button.dataset.tab || currentTab()); });
-    });
-    qsa('[data-action="filter"]').forEach(function (button) {
-      button.addEventListener("click", function () { applyFilter(button.dataset.tab); });
-    });
-    qsa('[data-action="new-group"]').forEach(function (button) {
-      button.addEventListener("click", function () {
-        var tab = button.dataset.tab;
-        var selected = state.selected;
-        var parent = selected && selected.kind === "group" && selected.tab === tab && Number(selected.id) > 0
-          ? Number(selected.id) : 0;
-        openNewGroup(tab, parent);
-      });
-    });
-    qsa('[data-action="rename"]').forEach(function (button) {
-      button.addEventListener("click", function () {
-        var selected = state.selected;
-        if (!selected || selected.kind !== "group") return;
-        openRename(selected.tab, selected.payload);
-      });
-    });
-    qsa('[data-action="delete"]').forEach(function (button) {
-      button.addEventListener("click", function () {
-        var selected = state.selected;
-        if (!selected) return;
-        if (selected.kind === "group") openDeleteGroup(selected.tab, selected.payload);
-        else if (selected.tab === "results") openDeletePhrase(selected.tab, selected.payload);
-      });
-    });
-    qsa('[data-action="add-phrase"]').forEach(function (button) {
-      button.addEventListener("click", function () {
-        var selected = state.selected;
-        if (!selected || selected.kind !== "group") return;
-        openAddPhrase(selected.tab, Number(selected.id));
-      });
-    });
-    qsa('[data-action="show-results"]').forEach(function (button) {
-      button.addEventListener("click", function () {
-        qs('[data-pane="results"]').scrollIntoView({ behavior: "smooth", block: "nearest" });
-        var input = qs('[data-filter="results"]');
-        if (input) input.focus();
-      });
+    document.addEventListener("click", function (event) {
+      var actionButton = event.target.closest("[data-action]");
+      if (actionButton && !actionButton.disabled) runAction(actionButton.dataset.action, actionButton);
+      if (!event.target.closest(".ka-menu")) {
+        qsa(".ka-menu").forEach(function (menu) { menu.classList.remove("open"); });
+      }
+      if (!event.target.closest("[data-context]")) hideMenu();
+      if (!event.target.closest(".ka-dropdown")) {
+        qsa(".ka-dropdown").forEach(function (item) { item.classList.remove("open"); });
+      }
+      if (!event.target.closest(".ka-flyout-host")) {
+        qsa(".ka-flyout-host").forEach(function (item) { item.classList.remove("open"); });
+      }
     });
 
-    qsa("[data-filter]").forEach(function (input) {
+    qsa("[data-filter], [data-words], [data-filter-op]").forEach(function (input) {
+      var tab = input.dataset.filter || input.dataset.words || input.dataset.filterOp;
       var timer = null;
       input.addEventListener("input", function () {
         clearTimeout(timer);
-        timer = setTimeout(function () { applyFilter(input.dataset.filter); }, 220);
+        timer = setTimeout(function () { applyFilter(tab); }, 180);
       });
+      input.addEventListener("change", function () { applyFilter(tab); });
       input.addEventListener("keydown", function (event) {
-        if (event.key === "Escape") { input.value = ""; applyFilter(input.dataset.filter); }
+        if (event.key === "Escape") {
+          input.value = "";
+          applyFilter(tab);
+        }
       });
     });
 
@@ -949,6 +1486,9 @@
     qsa('[data-confirm="delete"]').forEach(function (button) {
       button.addEventListener("click", runDelete);
     });
+    qsa('[data-confirm="move"]').forEach(function (button) {
+      button.addEventListener("click", runMove);
+    });
     var promptInput = qs("[data-prompt-input]");
     if (promptInput) {
       promptInput.addEventListener("keydown", function (event) {
@@ -956,62 +1496,170 @@
       });
     }
 
-    document.addEventListener("click", function (event) {
-      if (!event.target.closest(".ka-menu")) {
-        qsa(".ka-menu").forEach(function (menu) { menu.classList.remove("open"); });
-      }
-      if (!event.target.closest("[data-context]")) hideMenu();
-    });
     document.addEventListener("keydown", function (event) {
       if (event.key === "Escape") {
         closeAllModals();
         hideMenu();
         qsa(".ka-menu").forEach(function (menu) { menu.classList.remove("open"); });
       }
-      if (event.key === "F2" && state.selected && state.selected.kind === "group" && !readonly) {
+      var target = event.target;
+      var typing = target && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA");
+      if (event.key === "F2" && state.selected && state.selected.kind === "group" && !readonly && !typing) {
         event.preventDefault();
         openRename(state.selected.tab, state.selected.payload);
       }
-      if (event.key === "Delete" && state.selected && !readonly) {
-        var target = event.target;
-        if (target && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA")) return;
+      if (event.key === "Delete" && state.multi.length && !readonly && !typing) {
         event.preventDefault();
-        if (state.selected.kind === "group") openDeleteGroup(state.selected.tab, state.selected.payload);
-        else if (state.selected.tab === "results") openDeletePhrase(state.selected.tab, state.selected.payload);
+        openDeleteSelection();
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
         event.preventDefault();
         var input = qs('[data-filter="' + currentTab() + '"]');
         if (input) input.focus();
       }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c" && !typing && state.selected) {
+        copyText(state.selected.text || "");
+      }
     });
+
     qsa(".ka-table").forEach(function (table) {
       table.addEventListener("click", function (event) {
         if (event.target === table) clearSelection();
       });
     });
+
+    // Core actions shared with the tools module.
+    registerAction("refresh", function (source) {
+      var pane = (source && source.dataset.pane) || currentTab();
+      refreshPane(pane);
+    });
+    registerAction("stop", function (source) {
+      stopPane((source && source.dataset.pane) || currentTab());
+    });
+    registerAction("new-group", function (source) {
+      var tab = (source && source.dataset.pane) || currentTab();
+      var group = state.multi.length === 1 && state.multi[0].kind === "group" && state.multi[0].tab === tab
+        ? state.multi[0] : null;
+      openNewGroup(tab, group && Number(group.id) > 0 ? Number(group.id) : 0);
+    });
+    registerAction("rename", function () {
+      var group = selectedEntries("group")[0];
+      if (group) openRename(group.tab, group.payload);
+    });
+    registerAction("delete", function () { openDeleteSelection(); });
+    registerAction("remove", function () { openDeleteSelection(); });
+    registerAction("visibility", function () { toggleVisibility(); });
+    registerAction("add-export", function () { addToExport(); });
+    registerAction("export-list", function () { downloadExportList(); });
+    registerAction("add-phrase", function (source) {
+      var group = selectedEntries("group")[0];
+      var tab = (source && source.dataset.pane) || (group && group.tab) || "results";
+      if (group) openAddPhrase(tab, Number(group.id));
+      else openAddPhrase(tab, 0);
+    });
+    registerAction("expand-all", function (source) { expandAll((source && source.dataset.pane) || currentTab()); });
+    registerAction("collapse-all", function (source) { collapseAll((source && source.dataset.pane) || currentTab()); });
+    registerAction("filter", function (source) { applyFilter(source.dataset.pane); });
+    registerAction("filter-clear", function (source) {
+      var tab = source.dataset.pane;
+      var input = qs('[data-filter="' + tab + '"]');
+      if (input) input.value = "";
+      applyFilter(tab);
+    });
+    registerAction("filter-reset", function (source) { resetFilter(source.dataset.pane); });
+    registerAction("cluster", function () { openClusterDialog(); });
+    registerAction("about", function () { openModal("about"); });
+    registerAction("help", function () { openModal("help"); });
+    registerAction("collapse-ribbon", function (source) {
+      var ribbon = qs("[data-ribbon]");
+      ribbon.classList.toggle("collapsed");
+      source.textContent = ribbon.classList.contains("collapsed") ? "⌄" : "⌃";
+    });
+    registerAction("save-as", function () {
+      setStatus("Проект сохраняется автоматически после каждой операции");
+    });
+    registerAction("undo", function () { setStatus("Отмена недоступна"); });
+    registerAction("redo", function () { setStatus("Повтор недоступен"); });
+    registerAction("toggle-hidden", function () {
+      state.hidden = !state.hidden;
+      localStorage.setItem("ka.hidden", state.hidden ? "1" : "0");
+      setStatus(state.hidden ? "Показываются скрытые строки" : "Скрытые строки не показываются");
+      reloadBothTabs();
+    });
+    registerAction("notifications", function () {
+      var panel = qs("[data-notifications]");
+      panel.hidden = !panel.hidden;
+    });
   }
 
   /* --- init ------------------------------------------------------------ */
 
-  function init() {
-    qsa(".ka-table").forEach(function (table) {
-      table.style.setProperty("--ka-row-size", "12px");
-    });
+  async function init() {
     if (readonly) {
       qs("[data-readonly-pill]").hidden = false;
       qsa("button[data-action]").forEach(function (button) {
         if (MUTATING.indexOf(button.dataset.action) !== -1) button.disabled = true;
       });
+      qsa("[data-confirm]").forEach(function (button) { button.disabled = true; });
     }
     setEngine(state.engine);
     applyZoom();
+    applyTooltips();
     bindEvents();
     initSplitter();
     updateButtons();
-    loadTree("clusters");
-    loadTree("results");
+    renderNotifications();
+    await Promise.all([loadTree("clusters"), loadTree("results")]);
   }
+
+  window.KA = {
+    app: app,
+    readonly: readonly,
+    state: state,
+    PALETTE: PALETTE,
+    qs: qs,
+    qsa: qsa,
+    el: el,
+    fmt: fmt,
+    fmtVolume: fmtVolume,
+    fmtNumber: fmtNumber,
+    api: api,
+    formData: formData,
+    setStatus: setStatus,
+    notify: notify,
+    loadTree: loadTree,
+    reloadBothTabs: reloadBothTabs,
+    renderTab: renderTab,
+    renderTabStrip: renderTabStrip,
+    loadColumns: loadColumns,
+    renderHead: renderHead,
+    columnLayout: columnLayout,
+    applyFilter: applyFilter,
+    resetFilter: resetFilter,
+    findNode: findNode,
+    expandPath: expandPath,
+    currentTab: currentTab,
+    selectRow: selectRow,
+    clearSelection: clearSelection,
+    selectedEntries: selectedEntries,
+    updateButtons: updateButtons,
+    openPrompt: openPrompt,
+    openModal: openModal,
+    closeModal: closeModal,
+    showMenu: showMenu,
+    hideMenu: hideMenu,
+    setColor: setColor,
+    toggleVisibility: toggleVisibility,
+    addToExport: addToExport,
+    downloadExportList: downloadExportList,
+    saveSettings: saveSettings,
+    applyTooltips: applyTooltips,
+    setEngine: setEngine,
+    registerAction: registerAction,
+    runAction: runAction,
+    openClusterDialog: openClusterDialog,
+    openDeleteSelection: openDeleteSelection
+  };
 
   init();
 })();

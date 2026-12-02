@@ -51,16 +51,31 @@ from .db import (
 from .models import Cluster, Group, Phrase, ProjectInfo
 from .validate import validate_database
 
-__all__ = ["KapProject", "KapError", "KapDatabaseError"]
+__all__ = [
+    "KapProject",
+    "KapError",
+    "KapDatabaseError",
+    "TAB_TYPE_CLUSTERS",
+    "TAB_TYPE_RESULTS",
+]
 
 _RESULT_GROUP_SQL = (
     "SELECT id, parentID, NameGroup, Phrase, PhraseID, SortOrder, BackColor, Disabled, "
-    "Comment, idTab FROM ResTable WHERE isGroup = 1 ORDER BY parentID, SortOrder, id"
+    "Comment, idTab FROM ResTable WHERE isGroup = 1"
 )
+_RESULT_GROUP_ORDER = " ORDER BY parentID, SortOrder, id"
 _CLUSTER_GROUP_SQL = (
     "SELECT Id AS id, ParentID AS parentID, Name AS NameGroup, SortOrder, Visible, "
-    "StrongClustering, BackColor, Disabled, idTab FROM Clusters ORDER BY ParentID, SortOrder, Id"
+    "StrongClustering, BackColor, Disabled, idTab FROM Clusters"
 )
+_CLUSTER_GROUP_ORDER = " ORDER BY ParentID, SortOrder, Id"
+#: ``Tabs.TypeTab`` value of the clusters (left) pane.
+#: ``docs/dotnet-api.md`` decompiles the enum as ``LeftTab = 0``,
+#: ``RightTab = 1``.  Do not confuse this with ``idTab``: ``idTab`` is a
+#: ``Tabs.id`` row reference (1 and 2 in the reference project), not the kind.
+TAB_TYPE_CLUSTERS = 0
+#: ``Tabs.TypeTab`` value of the results (right) pane.
+TAB_TYPE_RESULTS = 1
 _PARAM_PREFIX = "P_"
 #: Cached-read sentinel; ``None`` is a valid cached value.
 _CACHE_MISS = object()
@@ -418,6 +433,44 @@ class KapProject:
             ],
         }
 
+    def pane_counts(self, tab: str = CLUSTER_TAB) -> dict[str, int]:
+        """Return the row counts the original workspace pane displays.
+
+        The left pane (``"clusters"``) shows the working set only:
+        ``Phrases.Visible = 1`` phrases and ``Clusters.Visible = 1`` rows.
+        The ``Clusters.Id = -1`` sentinel ("not grouped") is always counted.
+        In the reference project that is 1,643 phrases and 203 rows.
+
+        The right pane (``"results"``) has no visibility column and shows every
+        ``ResTable`` row: 12,246 phrases and 462 groups in the reference
+        project.
+
+        Args:
+            tab: ``"clusters"`` (left pane) or ``"results"`` (right pane).
+
+        Returns:
+            ``{"phrases": n, "groups": n}``.
+        """
+        with self._lock:
+            tab = db.normalize_tab(tab)
+            if tab == RESULT_TAB:
+                return {
+                    "phrases": self._count(
+                        "SELECT count(*) FROM ResTable WHERE isGroup = 0"
+                    ),
+                    "groups": self._count(
+                        "SELECT count(*) FROM ResTable WHERE isGroup = 1"
+                    ),
+                }
+            return {
+                "phrases": self._count(
+                    "SELECT count(*) FROM Phrases WHERE Visible = 1"
+                ),
+                "groups": self._count(
+                    "SELECT count(*) FROM Clusters WHERE Visible = 1 OR Id = -1"
+                ),
+            }
+
     def _count(self, sql: str, params: Sequence[Any] = ()) -> int:
         row = self._connection().execute(sql, tuple(params)).fetchone()
         return int(row[0]) if row is not None else 0
@@ -448,17 +501,30 @@ class KapProject:
     # ------------------------------------------------------------------
     # read: groups
     # ------------------------------------------------------------------
-    def _load_group_rows(self, tab: str) -> list[sqlite3.Row]:
-        key = f"group_rows:{tab}"
+    def _load_group_rows(
+        self, tab: str, *, visible_only: bool = False
+    ) -> list[sqlite3.Row]:
+        key = f"group_rows:{tab}:{int(bool(visible_only))}"
         cached = self._cache_get(key)
         if cached is not _CACHE_MISS:
             return cached
         conn = self._connection()
-        sql = _RESULT_GROUP_SQL if tab == RESULT_TAB else _CLUSTER_GROUP_SQL
+        if tab == RESULT_TAB:
+            sql = _RESULT_GROUP_SQL + _RESULT_GROUP_ORDER
+        else:
+            sql = _CLUSTER_GROUP_SQL
+            if visible_only:
+                # The left pane shows ``Clusters.Visible = 1`` rows only.  The
+                # ``Id = -1`` sentinel is the "not grouped" bucket and must stay
+                # visible even if a caller clears its flag.
+                sql += " WHERE (Visible = 1 OR Id = -1)"
+            sql += _CLUSTER_GROUP_ORDER
         return self._cache_put(key, conn.execute(sql).fetchall())
 
-    def _direct_phrase_counts(self, tab: str) -> dict[int, int]:
-        key = f"direct_phrase_counts:{tab}"
+    def _direct_phrase_counts(
+        self, tab: str, *, visible_only: bool = False
+    ) -> dict[int, int]:
+        key = f"direct_phrase_counts:{tab}:{int(bool(visible_only))}"
         cached = self._cache_get(key)
         if cached is not _CACHE_MISS:
             return cached
@@ -469,10 +535,14 @@ class KapProject:
                 "GROUP BY parentID"
             ).fetchall()
         else:
-            rows = conn.execute(
-                "SELECT Cluster AS gid, count(*) AS n FROM Phrases WHERE Cluster <> 0 "
-                "GROUP BY Cluster"
-            ).fetchall()
+            # ``Phrases.Visible = 1`` is the left-pane working set; 0 means the
+            # phrase was placed into ``ResTable`` (right pane).
+            sql = (
+                "SELECT Cluster AS gid, count(*) AS n FROM Phrases WHERE Cluster <> 0"
+            )
+            if visible_only:
+                sql += " AND Visible = 1"
+            rows = conn.execute(sql + " GROUP BY Cluster").fetchall()
         return self._cache_put(
             key, {int(row["gid"]): int(row["n"]) for row in rows}
         )
@@ -551,11 +621,17 @@ class KapProject:
         self,
         tab: str,
         rows: Sequence[sqlite3.Row] | None = None,
+        *,
+        visible_only: bool = False,
     ) -> tuple[dict[int, Group], dict[int, list[int]]]:
         """Build flat group models plus a parent to children index."""
         tab = db.normalize_tab(tab)
-        rows = list(rows if rows is not None else self._load_group_rows(tab))
-        counts = self._direct_phrase_counts(tab)
+        rows = list(
+            rows
+            if rows is not None
+            else self._load_group_rows(tab, visible_only=visible_only)
+        )
+        counts = self._direct_phrase_counts(tab, visible_only=visible_only)
         languages_map = self._group_languages() if tab == RESULT_TAB else {}
         parents = {int(row["id"]): int(row["parentID"]) for row in rows}
         children: dict[int, list[int]] = defaultdict(list)
@@ -608,11 +684,16 @@ class KapProject:
 
         return models, children
 
-    def tree(self, tab: str = RESULT_TAB) -> list[Group]:
+    def tree(self, tab: str = RESULT_TAB, *, visible_only: bool = False) -> list[Group]:
         """Return the full group tree for ``tab``.
 
         Args:
             tab: ``"results"`` (``ResTable``) or ``"clusters"`` (``Clusters``).
+            visible_only: For ``"clusters"``, return only ``Clusters.Visible = 1``
+                rows and count only ``Phrases.Visible = 1`` phrases, matching
+                the original left pane.  The ``Id = -1`` sentinel is always
+                kept.  For ``"results"`` the flag is a no-op: the right pane
+                has no visibility column.
 
         Returns:
             Top-level groups with populated ``children`` lists, ordered by
@@ -621,7 +702,7 @@ class KapProject:
         """
         with self._lock:
             tab = db.normalize_tab(tab)
-            models, children = self._group_models(tab)
+            models, children = self._group_models(tab, visible_only=visible_only)
             roots: list[Group] = []
             visited: set[int] = set()
 
@@ -658,6 +739,7 @@ class KapProject:
         tab: str = RESULT_TAB,
         *,
         language: str | None = None,
+        visible_only: bool = False,
     ) -> list[Group]:
         """Return groups as a flat list.
 
@@ -666,13 +748,15 @@ class KapProject:
                 returns every group.
             tab: ``"results"`` or ``"clusters"``.
             language: Optional language code filter (results tab only).
+            visible_only: For ``"clusters"``, only ``Clusters.Visible = 1``
+                rows (plus the ``-1`` sentinel); no effect on ``"results"``.
 
         Returns:
             Groups ordered by parent, ``SortOrder`` and id.
         """
         with self._lock:
             tab = db.normalize_tab(tab)
-            models, children = self._group_models(tab)
+            models, children = self._group_models(tab, visible_only=visible_only)
             if parent_id is None:
                 selected = list(models.values())
             else:
@@ -707,16 +791,21 @@ class KapProject:
         """Return the ``"A / B / C"`` path of a group."""
         return self.group(group_id, tab=tab).path
 
-    def clusters(self) -> list[Cluster]:
+    def clusters(self, *, visible_only: bool = False) -> list[Cluster]:
         """Return all clusters as a flat list with phrase counts.
 
         The cluster tree is read-only in the MVP; phrases are attached to a
         cluster through ``Phrases.Cluster``.
+
+        Args:
+            visible_only: Mirror the original left pane: only
+                ``Clusters.Visible = 1`` rows (the ``-1`` sentinel is always
+                kept) and only ``Phrases.Visible = 1`` phrases are counted.
         """
         with self._lock:
             conn = self._connection()
-            models, _ = self._group_models(CLUSTER_TAB)
-            counts = self._direct_phrase_counts(CLUSTER_TAB)
+            models, _ = self._group_models(CLUSTER_TAB, visible_only=visible_only)
+            counts = self._direct_phrase_counts(CLUSTER_TAB, visible_only=visible_only)
             extra = {
                 int(row["Id"]): (bool(row["Visible"]), int(row["StrongClustering"]))
                 for row in conn.execute("SELECT Id, Visible, StrongClustering FROM Clusters")
@@ -807,6 +896,7 @@ class KapProject:
         language: str | None = None,
         recursive: bool = False,
         tab: str = RESULT_TAB,
+        visible_only: bool = False,
     ) -> list[Phrase]:
         """Return phrases, optionally filtered by group, text or language.
 
@@ -824,6 +914,8 @@ class KapProject:
             language: Restrict to a ``ParValueImp.P_S3`` language code.
             recursive: Include descendant groups of ``group_id``.
             tab: ``"results"`` or ``"clusters"``.
+            visible_only: For ``"clusters"``, only ``Phrases.Visible = 1``
+                rows; no effect on ``"results"``.
 
         Returns:
             Phrases ordered by group, ``SortOrder`` and row id.
@@ -832,7 +924,12 @@ class KapProject:
             tab = db.normalize_tab(tab)
             if tab == CLUSTER_TAB:
                 return self.cluster_phrases(
-                    group_id, search=search, limit=limit, offset=offset, recursive=recursive
+                    group_id,
+                    search=search,
+                    limit=limit,
+                    offset=offset,
+                    recursive=recursive,
+                    visible_only=visible_only,
                 )
             sql = self._phrase_select()
             params: list[Any] = []
@@ -860,7 +957,14 @@ class KapProject:
             needle = search.strip().casefold()
             if not needle:
                 return self.phrases(
-                    group_id, None, limit, offset, language=language, recursive=recursive, tab=tab
+                    group_id,
+                    None,
+                    limit,
+                    offset,
+                    language=language,
+                    recursive=recursive,
+                    tab=tab,
+                    visible_only=visible_only,
                 )
             hit_ids = self._fts_phrase_ids(needle)
             if hit_ids is not None:
@@ -939,6 +1043,7 @@ class KapProject:
         offset: int = 0,
         *,
         recursive: bool = False,
+        visible_only: bool = False,
     ) -> list[Phrase]:
         """Return phrases assigned to a cluster (``Phrases.Cluster``).
 
@@ -948,6 +1053,8 @@ class KapProject:
             limit: Maximum number of phrases; ``0`` means no limit.
             offset: Number of matches to skip.
             recursive: Include descendant clusters.
+            visible_only: Only ``Phrases.Visible = 1`` rows, the original
+                left-pane working set.
         """
         params: list[Any] = []
         sql = (
@@ -968,6 +1075,8 @@ class KapProject:
                 return []
             sql += f" WHERE p.Cluster IN ({','.join('?' * len(ids))})"
             params.extend(ids)
+        if visible_only:
+            sql += " AND p.Visible = 1"
         needle = search.strip().casefold() if search else None
         if needle:
             hit_ids = self._fts_phrase_ids(needle)
@@ -1597,6 +1706,236 @@ class KapProject:
                 )
                 self._renumber_phrases(old_group)
                 self._renumber_phrases(new_group_id)
+
+    # ------------------------------------------------------------------
+    # write: visibility
+    # ------------------------------------------------------------------
+    def set_cluster_visible(self, cluster_id: int, visible: bool) -> None:
+        """Set ``Clusters.Visible`` for one cluster.
+
+        This is the original left-pane eye toggle (``SetClustersVisible`` in
+        ``LeftTabDAL``).  Hiding a cluster removes it from the visible tree;
+        the sentinel ``-1`` may be flagged too, but
+        :meth:`tree`/:meth:`clusters`/:meth:`pane_counts` always keep it.
+
+        Raises:
+            KapError: If the cluster is missing or the project is read-only.
+        """
+        with self._lock:
+            conn = self._require_write()
+            self._fetch_group_row(int(cluster_id), CLUSTER_TAB)
+            with transaction(conn):
+                conn.execute(
+                    "UPDATE Clusters SET Visible = ? WHERE Id = ?",
+                    (1 if visible else 0, int(cluster_id)),
+                )
+
+    def set_phrase_visible(self, phrase_id: int, visible: bool) -> None:
+        """Set ``Phrases.Visible`` for one master phrase.
+
+        ``Visible = 1`` is the left-pane working set; ``Visible = 0`` means the
+        phrase is shown in the right pane (``ResTable``).  Pane moves
+        (:meth:`add_phrase`, :meth:`delete_phrase`, :meth:`_release_phrases`)
+        keep the flag consistent with ``ResTable`` membership; this setter is
+        the explicit toggle for callers that only want to hide or show a row.
+
+        Raises:
+            KapError: If the phrase is missing or the project is read-only.
+        """
+        with self._lock:
+            conn = self._require_write()
+            row = conn.execute(
+                "SELECT Id FROM Phrases WHERE Id = ?", (int(phrase_id),)
+            ).fetchone()
+            if row is None:
+                raise KapError(f"phrase {phrase_id} not found")
+            with transaction(conn):
+                conn.execute(
+                    "UPDATE Phrases SET Visible = ? WHERE Id = ?",
+                    (1 if visible else 0, int(phrase_id)),
+                )
+
+    # ------------------------------------------------------------------
+    # tabs
+    # ------------------------------------------------------------------
+    def tabs(self) -> list[dict[str, Any]]:
+        """Return the ``Tabs`` registry ordered by ``Position`` and id.
+
+        Each item has ``id``, ``name``, ``type`` (``TAB_TYPE_CLUSTERS`` or
+        ``TAB_TYPE_RESULTS``), ``position`` and ``disabled``.  A tab is a view
+        bound to the same project; it does not duplicate rows.
+        """
+        with self._lock:
+            conn = self._connection()
+            if not db.table_exists(conn, "Tabs"):
+                return []
+            return [
+                {
+                    "id": int(row["id"]),
+                    "name": str(row["Name"]),
+                    "type": int(row["TypeTab"]),
+                    "position": int(row["Position"]),
+                    "disabled": bool(row["Disabled"]),
+                }
+                for row in conn.execute(
+                    "SELECT id, Name, TypeTab, Position, Disabled FROM Tabs "
+                    "ORDER BY Position, id"
+                )
+            ]
+
+    def _fetch_tab_row(self, tab_id: int) -> sqlite3.Row:
+        conn = self._connection()
+        if not db.table_exists(conn, "Tabs"):
+            raise KapError("project has no Tabs table")
+        row = conn.execute(
+            "SELECT id, Name, TypeTab, Disabled FROM Tabs WHERE id = ?",
+            (int(tab_id),),
+        ).fetchone()
+        if row is None:
+            raise KapError(f"tab {tab_id} not found")
+        return row
+
+    def _next_tab_name(self) -> str:
+        """Return ``Вкладка``, ``Вкладка2``, ... like the original ``+``."""
+        names = {
+            str(row[0]) for row in self._connection().execute("SELECT Name FROM Tabs")
+        }
+        base = "Вкладка"
+        if base not in names:
+            return base
+        index = 2
+        while f"{base}{index}" in names:
+            index += 1
+        return f"{base}{index}"
+
+    def create_tab(
+        self,
+        name: str | None = None,
+        type_tab: int = TAB_TYPE_CLUSTERS,
+    ) -> int:
+        """Create an empty tab and return its id.
+
+        The original ``+`` button inserts a row into ``Tabs`` with the next
+        ``Position``; the tab is bound to the same project and shows an empty
+        list because no ``ResTable``/``Clusters``/``Phrases`` rows carry its
+        ``idTab`` yet.
+
+        Args:
+            name: Tab caption; defaults to ``Вкладка`` or ``ВкладкаN``.
+            type_tab: ``TAB_TYPE_CLUSTERS`` (0) or ``TAB_TYPE_RESULTS`` (1).
+
+        Raises:
+            KapError: If the type is unknown, the name is empty, or the project
+                is read-only.
+        """
+        with self._lock:
+            conn = self._require_write()
+            if int(type_tab) not in (TAB_TYPE_CLUSTERS, TAB_TYPE_RESULTS):
+                raise KapError(
+                    f"unknown tab type {type_tab}; expected {TAB_TYPE_CLUSTERS} "
+                    f"or {TAB_TYPE_RESULTS}"
+                )
+            if not db.table_exists(conn, "Tabs"):
+                raise KapError("project has no Tabs table")
+            clean = (name or "").strip() or self._next_tab_name()
+            position = int(
+                conn.execute("SELECT COALESCE(MAX(Position), -1) + 1 FROM Tabs").fetchone()[0]
+            )
+            with transaction(conn):
+                cursor = conn.execute(
+                    "INSERT INTO Tabs (Name, TypeTab, URLforClustering, Disabled, Position) "
+                    "VALUES (?, ?, '', 0, ?)",
+                    (clean, int(type_tab), position),
+                )
+                new_id = int(cursor.lastrowid or 0)
+                # The original ``+`` also materialises the default column set
+                # for the new tab (``ColumnsSettingsByTabs``); the reference
+                # project has the same 15 columns for tabs 1, 2 and the extra
+                # tab 3.  Copying the template of the same pane reproduces that
+                # without hard-coding a version-specific column list.
+                if db.table_exists(conn, "ColumnsSettingsByTabs"):
+                    template = conn.execute(
+                        "SELECT IdTab FROM ColumnsSettingsByTabs WHERE IdTab IN "
+                        "(SELECT id FROM Tabs WHERE TypeTab = ? AND id <> ?) LIMIT 1",
+                        (int(type_tab), new_id),
+                    ).fetchone()
+                    if template is not None:
+                        conn.execute(
+                            "INSERT INTO ColumnsSettingsByTabs "
+                            "(IdTab, NameIn, Visible, Position, AdvancedColumnMode) "
+                            "SELECT ?, NameIn, Visible, Position, AdvancedColumnMode "
+                            "FROM ColumnsSettingsByTabs WHERE IdTab = ?",
+                            (new_id, int(template[0])),
+                        )
+                return new_id
+
+    def rename_tab(self, tab_id: int, name: str) -> None:
+        """Rename a tab (``TabsDAL.RenameTab``).
+
+        Raises:
+            KapError: If the tab is missing, the name is empty, or the project
+                is read-only.
+        """
+        with self._lock:
+            conn = self._require_write()
+            clean = (name or "").strip()
+            if not clean:
+                raise KapError("tab name must not be empty")
+            self._fetch_tab_row(int(tab_id))
+            with transaction(conn):
+                conn.execute(
+                    "UPDATE Tabs SET Name = ? WHERE id = ?", (clean, int(tab_id))
+                )
+
+    def delete_tab(self, tab_id: int, *, hard: bool = False) -> None:
+        """Delete a tab.
+
+        The original ``Удалить`` menu action is a soft delete: the reference
+        project keeps a third ``Вкладка2`` row with ``Disabled = 1``
+        (``TabsDAL.TabDisable``).  By default this method sets that flag.
+        ``hard=True`` removes the row (``TabsDAL.RemoveTab``) and refuses when
+        data rows still reference the tab or when it is the last tab of its
+        type.
+
+        Raises:
+            KapError: If the tab is missing, the project is read-only, or a
+                hard delete would orphan rows or remove the last tab.
+        """
+        with self._lock:
+            conn = self._require_write()
+            tab_id = int(tab_id)
+            row = self._fetch_tab_row(tab_id)
+            if not hard:
+                with transaction(conn):
+                    conn.execute(
+                        "UPDATE Tabs SET Disabled = 1 WHERE id = ?", (tab_id,)
+                    )
+                return
+            used = 0
+            for table in ("ResTable", "Clusters", "Phrases"):
+                if db.table_exists(conn, table):
+                    used += self._count(
+                        f"SELECT count(*) FROM {table} WHERE idTab = ?", (tab_id,)
+                    )
+            if used:
+                raise KapError(
+                    f"tab {tab_id} still owns {used} row(s); move or purge them first"
+                )
+            remaining = self._count(
+                "SELECT count(*) FROM Tabs WHERE TypeTab = ? AND id <> ?",
+                (int(row["TypeTab"]), tab_id),
+            )
+            if remaining == 0:
+                raise KapError(
+                    f"cannot remove tab {tab_id}: it is the last tab of type "
+                    f"{int(row['TypeTab'])}"
+                )
+            with transaction(conn):
+                if db.table_exists(conn, "ColumnsSettingsByTabs"):
+                    conn.execute(
+                        "DELETE FROM ColumnsSettingsByTabs WHERE IdTab = ?", (tab_id,)
+                    )
+                conn.execute("DELETE FROM Tabs WHERE id = ?", (tab_id,))
 
     # ------------------------------------------------------------------
     # bulk: export / import

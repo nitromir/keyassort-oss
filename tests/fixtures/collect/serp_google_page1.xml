@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<yandexsearch version="1.0">
+  <response date="20261202T120000">
+    <found priority="all">100</found>
+    <results>
+      <grouping>
+        <page first="1" last="10">1</page>
+        <group>
+          <doccount>1</doccount>
+          <doc>
+            <url>https://g1.example/one</url>
+            <title>one</title>
+            <sitelinks>
+              <sitelink><url>https://sitelink.example/ignored</url><title>ignored</title></sitelink>
+            </sitelinks>
+          </doc>
+        </group>
+        <group><doccount>1</doccount><doc><url>https://g1.example/two</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g1.example/three</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g1.example/four</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g1.example/five</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g1.example/six</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g1.example/seven</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g1.example/eight</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g1.example/nine</url></doc></group>
+        <group><doccount>1</doccount><doc><url>https://g1.example/ten</url></doc></group>
+      </grouping>
+    </results>
+  </response>
+</yandexsearch>

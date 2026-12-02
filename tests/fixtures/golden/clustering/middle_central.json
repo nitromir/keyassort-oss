@@ -1,7 +1,7 @@
 {
   "name": "middle_central",
-  "source": "docs/audit/website-features.md §3 CLU-02: middle clustering joins phrases only when they share the required URL set with one central phrase",
-  "calibration": "pending against KeyAssort 3.2.5; expectations derived from the documented semantics, not from a reference run",
+  "source": "docs/behavior/clustering.md: Middle is a seed star partition processed in phrase-id order",
+  "calibration": "id-order seed rule derived from the original KeyAssort 3.2.5 run on fx300-m3-default.kap (39/40 clusters exact, 90/90 phrases assigned). On this a-b-c-d path the original's id-order rule produces two stars, not one merged group.",
   "mode": "middle",
   "strength": 3,
   "migration": false,
@@ -16,8 +16,9 @@
   },
   "expected": {
     "groups": [
-      {"phrases": ["a", "b", "c"], "top": "b"}
+      {"phrases": ["a", "b"], "top": "a"},
+      {"phrases": ["c", "d"], "top": "c"}
     ],
-    "unassigned": ["d"]
+    "unassigned": []
   }
 }

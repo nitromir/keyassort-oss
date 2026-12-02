@@ -169,14 +169,25 @@ def test_soft_transitive_merges_path(tmp_path: Path) -> None:
     assert all(len(urls) >= 3 for urls in results[0].evidence.values())
 
 
-def test_middle_central_keeps_tail_out(tmp_path: Path) -> None:
+def test_middle_id_order_splits_path_into_stars(tmp_path: Path) -> None:
+    """Middle is a seed star partition processed in phrase-id order.
+
+    Oracle evidence (docs/behavior/clustering.md, fx300-m3-default.kap): the
+    original took the lowest-id unassigned phrase as the seed, claimed every
+    still-unassigned phrase sharing >= strength top-20 URLs with it, and
+    repeated.  On the a-b-c-d path this yields two stars, {a,b} and {c,d};
+    the degree-ordered variant merged them into {a,b,c} and left d out.
+    """
     with _engine(tmp_path, PATH_PHRASES) as (engine, ids):
         results = engine.cluster(
             [ids[key] for key in "abcd"], mode="middle", strength=3, migration=False
         )
-    assert _groups(results) == {frozenset(ids[key] for key in "abc")}
-    assert results[0].top_phrase == ids["b"]
-    assert ids["d"] not in _assigned(results)
+    assert _groups(results) == {
+        frozenset({ids["a"], ids["b"]}),
+        frozenset({ids["c"], ids["d"]}),
+    }
+    assert {result.top_phrase for result in results} == {ids["a"], ids["c"]}
+    assert _assigned(results) == set(ids.values())
 
 
 def test_hard_clique_splits_path(tmp_path: Path) -> None:
@@ -188,7 +199,9 @@ def test_hard_clique_splits_path(tmp_path: Path) -> None:
         frozenset({ids["a"], ids["b"]}),
         frozenset({ids["c"], ids["d"]}),
     }
-    assert {result.top_phrase for result in results} == {ids["b"], ids["c"]}
+    # Same id-order seed rule as middle: a and c are the lowest ids of their
+    # stars.  Oracle evidence in docs/behavior/clustering.md.
+    assert {result.top_phrase for result in results} == {ids["a"], ids["c"]}
 
 
 HARD_PHRASES = {
@@ -230,7 +243,8 @@ def test_apply_clusters_writes_left_tree_only(tmp_path: Path) -> None:
         conn = engine.project.connection
         res_before = int(conn.execute("SELECT count(*) FROM ResTable").fetchone()[0])
         stats = apply_clusters(engine.project, results)
-        assert stats == {"clusters": 1, "phrases": 3, "deleted": 0}
+        # Id-order middle splits the path into {a,b} and {c,d}.
+        assert stats == {"clusters": 2, "phrases": 4, "deleted": 0}
 
         clusters = [
             dict(row)
@@ -238,9 +252,9 @@ def test_apply_clusters_writes_left_tree_only(tmp_path: Path) -> None:
                 "SELECT * FROM Clusters WHERE Id <> -1 ORDER BY Id"
             )
         ]
-        assert len(clusters) == 1
+        assert len(clusters) == 2
         cluster = clusters[0]
-        assert decrypt_text(cluster["Name"]) == "b"
+        assert decrypt_text(cluster["Name"]) == "a"
         assert cluster["StrongClustering"] == 3
         assert cluster["ParentID"] == 0
         assert cluster["idTab"] == 1
@@ -253,10 +267,10 @@ def test_apply_clusters_writes_left_tree_only(tmp_path: Path) -> None:
                 "SELECT Id FROM Phrases WHERE Cluster = ?", (cluster["Id"],)
             )
         }
-        assert assigned == {ids[key] for key in "abc"}
+        assert assigned == {ids["a"], ids["b"]}
         assert (
             int(conn.execute("SELECT Cluster FROM Phrases WHERE Id = ?", (ids["d"],)).fetchone()[0])
-            == -1
+            == clusters[1]["Id"]
         )
         assert int(conn.execute("SELECT count(*) FROM ResTable").fetchone()[0]) == res_before
 
@@ -265,7 +279,54 @@ def test_apply_clusters_writes_left_tree_only(tmp_path: Path) -> None:
         assert decrypt_text(sentinel[0]) == "НЕ СГРУППИРОВАНО"
 
         again = apply_clusters(engine.project, results)
-        assert again == {"clusters": 1, "phrases": 3, "deleted": 1}
+        assert again == {"clusters": 2, "phrases": 4, "deleted": 2}
+
+
+def test_apply_clusters_visible_scope_is_additive(tmp_path: Path) -> None:
+    """Partial-scope runs reset visible phrases but keep old cluster rows.
+
+    Oracle evidence in ``docs/behavior/clustering.md``: a visible-scope run on
+    ``cluster-test.kap`` went from 564 to 784 cluster rows and 203 to 423
+    visible rows.  No cluster row is deleted, even when it becomes empty.
+    """
+    with _engine(tmp_path, PATH_PHRASES) as (engine, ids):
+        conn = engine.project.connection
+        conn.execute(
+            "UPDATE Phrases SET Visible = 1 WHERE Id IN (?, ?, ?)",
+            (ids["a"], ids["b"], ids["c"]),
+        )
+        conn.execute("UPDATE Phrases SET Visible = 0 WHERE Id = ?", (ids["d"],))
+        conn.execute(
+            "INSERT INTO Clusters (Id, ParentID, Name, Visible, BackColor, PhraseID, "
+            "Disabled, idUrlSite, idTab, StrongClustering, SortOrder) "
+            "VALUES (5, 0, ?, 1, -1, 0, 0, -1, 1, 2, 1)",
+            (encrypt("old-visible"),),
+        )
+        conn.execute("UPDATE Phrases SET Cluster = 5 WHERE Id = ?", (ids["c"],))
+        conn.execute(
+            "INSERT INTO Clusters (Id, ParentID, Name, Visible, BackColor, PhraseID, "
+            "Disabled, idUrlSite, idTab, StrongClustering, SortOrder) "
+            "VALUES (6, 0, ?, 1, -1, 0, 0, -1, 1, 3, 1)",
+            (encrypt("old-invisible"),),
+        )
+        conn.execute("UPDATE Phrases SET Cluster = 6 WHERE Id = ?", (ids["d"],))
+        conn.commit()
+
+        results = engine.cluster(
+            [ids["a"], ids["b"]], mode="middle", strength=3, migration=False
+        )
+        stats = apply_clusters(engine.project, results, visible_scope=True)
+
+        assert stats == {"clusters": 1, "phrases": 2, "deleted": 0}
+        assert conn.execute("SELECT count(*) FROM Clusters WHERE Id IN (5, 6)").fetchone()[0] == 2
+        assert conn.execute("SELECT Cluster FROM Phrases WHERE Id = ?", (ids["c"],)).fetchone()[0] == -1
+        assert conn.execute("SELECT Cluster FROM Phrases WHERE Id = ?", (ids["d"],)).fetchone()[0] == 6
+        new_cluster = conn.execute("SELECT Id FROM Clusters WHERE Id > 6").fetchone()[0]
+        members = {
+            int(row[0])
+            for row in conn.execute("SELECT Id FROM Phrases WHERE Cluster = ?", (new_cluster,))
+        }
+        assert members == {ids["a"], ids["b"]}
 
 
 # ---------------------------------------------------------------------------
@@ -331,8 +392,10 @@ def test_hard_migration_requires_clique_and_stronger_link(tmp_path: Path) -> Non
 # ---------------------------------------------------------------------------
 # markers
 # ---------------------------------------------------------------------------
+# Insertion order is a, b, m1 on purpose: without markers the id-order seed
+# rule starts at a and claims b and m1; with the marker set, m1 is seeded
+# first and claims a, leaving b out.  That is the oracle-supported contrast.
 MARKER_PHRASES = {
-    "m1": ["https://m.example/1", "https://m.example/2", "https://m.example/3"],
     "a": [
         "https://m.example/1",
         "https://m.example/2",
@@ -342,6 +405,7 @@ MARKER_PHRASES = {
         "https://a.example/3",
     ],
     "b": ["https://a.example/1", "https://a.example/2", "https://a.example/3"],
+    "m1": ["https://m.example/1", "https://m.example/2", "https://m.example/3"],
 }
 
 

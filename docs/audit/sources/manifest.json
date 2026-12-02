@@ -1,0 +1,287 @@
+[
+  {
+    "url": "http://actualtraffic.ru/site/keyassort/otzyvy/",
+    "kind": "review",
+    "local": "docs\\audit\\sources\\reviews\\actualtraffic-otzyvy.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=utf-8",
+    "bytes": 17228,
+    "title": "KeyAssort отзывы",
+    "fetched_at": "2026-12-02T05:39:28+02:00"
+  },
+  {
+    "url": "https://devaka.info/articles/keyassort",
+    "kind": "review",
+    "local": "docs\\audit\\sources\\reviews\\devaka-info-keyassort.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 196069,
+    "title": "KeyAssort — самый удобный инструмент для кластеризации ключевых слов — Devaka SEO Блог",
+    "fetched_at": "2026-12-02T05:39:28+02:00"
+  },
+  {
+    "url": "http://www.maultalk.com/topic195704.html",
+    "kind": "review",
+    "local": "docs\\audit\\sources\\reviews\\maultalk-topic195704.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=cp1251",
+    "bytes": 179344,
+    "title": "KeyAssort - программа для кластеризации (группировки) семантического ядра - SEO форум MaulTalk.com",
+    "fetched_at": "2026-12-02T05:40:27+02:00"
+  },
+  {
+    "url": "http://www.sbup.com/seo-forum/seo_servisy__seo_instrumenty_i_seo_utility/keyassort___programma_dlya_klasterizacii_gruppirovki_poiskovyh_zaprosov/",
+    "kind": "review",
+    "local": "docs\\audit\\sources\\reviews\\sbup-keyassort.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 76364,
+    "title": "KeyAssort - программа для кластеризации (группировки) поисковых запросов",
+    "fetched_at": "2026-12-02T05:40:30+02:00"
+  },
+  {
+    "url": "https://searchengines.guru/showpost.php?p=14540752&postcount=176",
+    "kind": "review",
+    "local": "docs\\audit\\sources\\reviews\\searchengines-14540752.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 14745,
+    "title": "Форум об интернет-маркетинге - Показать сообщение отдельно - KeyAssort - программа для кластеризации (группировки) поисковых запросов",
+    "fetched_at": "2026-12-02T05:39:36+02:00"
+  },
+  {
+    "url": "https://searchengines.guru/showpost.php?p=14805224&postcount=252",
+    "kind": "review",
+    "local": "docs\\audit\\sources\\reviews\\searchengines-14805224.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 15434,
+    "title": "Форум об интернет-маркетинге - Показать сообщение отдельно - KeyAssort - программа для кластеризации (группировки) поисковых запросов",
+    "fetched_at": "2026-12-02T05:43:09+02:00"
+  },
+  {
+    "url": "https://skladchik.com/threads/%D0%9E%D0%BF%D1%82-keyassort-%D0%BF%D1%80%D0%BE%D0%B3%D1%80%D0%B0%D0%BC%D0%BC%D0%B0-%D0%B4%D0%BB%D1%8F-%D0%B3%D1%80%D1%83%D0%BF%D0%BF%D0%B8%D1%80%D0%BE%D0%B2%D0%BA%D0%B8-%D0%BF%D0%BE%D0%B8%D1%81%D0%BA%D0%BE%D0%B2%D1%8B%D1%85-%D0%B7%D0%B0%D0%BF%D1%80%D0%BE%D1%81%D0%BE%D0%B2-%D0%B4%D0%BB%D1%8F-seo-%D0%B8-%D0%BA%D0%BE%D0%BD%D1%82%D0%B5%D0%BA%D1%81%D1%82%D0%B0.113992/",
+    "kind": "review",
+    "local": "docs\\audit\\sources\\reviews\\skladchik-113992.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 100159,
+    "title": "(Опт) KeyAssort- программа для группировки поисковых запросов для seo и контекста | Складчина, Скачать, Отзывы",
+    "fetched_at": "2026-12-02T05:40:31+02:00"
+  },
+  {
+    "url": "http://webmasters.ru/forum/f26/keyassort-programma-dlya-klasterizacii-gruppirovki-poiskovyh-zaprosov-73475/index2.html",
+    "kind": "review",
+    "local": "docs\\audit\\sources\\reviews\\webmasters-thread-73475-p2.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 97162,
+    "title": "KeyAssort - программа для кластеризации (группировки) поисковых запросов",
+    "fetched_at": "2026-12-02T05:39:52+02:00"
+  },
+  {
+    "url": "https://keyassort.com/files/1.csv",
+    "kind": "sample",
+    "local": "docs\\audit\\sources\\samples\\1.csv",
+    "status": 200,
+    "content_type": "text/csv",
+    "bytes": 82204,
+    "fetched_at": "2026-12-02T05:45:33+02:00"
+  },
+  {
+    "url": "https://keyassort.com/files/2.xlsx",
+    "kind": "sample",
+    "local": "docs\\audit\\sources\\samples\\2.xlsx",
+    "status": 200,
+    "content_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "bytes": 24740,
+    "fetched_at": "2026-12-02T05:45:33+02:00"
+  },
+  {
+    "url": "https://keyassort.com/files/export.xlsx",
+    "kind": "sample",
+    "local": "docs\\audit\\sources\\samples\\export.xlsx",
+    "status": 200,
+    "content_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "bytes": 421009,
+    "fetched_at": "2026-12-02T05:45:31+02:00"
+  },
+  {
+    "url": "https://www.youtube.com/watch?v=dS8uCJESA9o",
+    "kind": "video",
+    "local": "docs\\audit\\sources\\video\\01-dS8uCJESA9o.md",
+    "status": 200,
+    "language": "ru",
+    "error": "",
+    "segments": 89,
+    "fetched_at": "2026-12-02T05:44:24+02:00"
+  },
+  {
+    "url": "https://www.youtube.com/watch?v=PTZBAPpp6vU",
+    "kind": "video",
+    "local": "docs\\audit\\sources\\video\\02-PTZBAPpp6vU.md",
+    "status": 200,
+    "language": "ru",
+    "error": "",
+    "segments": 315,
+    "fetched_at": "2026-12-02T05:44:25+02:00"
+  },
+  {
+    "url": "https://www.youtube.com/watch?v=J9j0CptM-ic",
+    "kind": "video",
+    "local": "docs\\audit\\sources\\video\\03-J9j0CptM-ic.md",
+    "status": 200,
+    "language": "ru",
+    "error": "",
+    "segments": 97,
+    "fetched_at": "2026-12-02T05:44:26+02:00"
+  },
+  {
+    "url": "https://www.youtube.com/watch?v=trOK-jFXKl0",
+    "kind": "video",
+    "local": "docs\\audit\\sources\\video\\04-trOK-jFXKl0.md",
+    "status": 200,
+    "language": "ru",
+    "error": "",
+    "segments": 102,
+    "fetched_at": "2026-12-02T05:44:27+02:00"
+  },
+  {
+    "url": "https://www.youtube.com/watch?v=Z92JXIxe4kY",
+    "kind": "video",
+    "local": "docs\\audit\\sources\\video\\05-Z92JXIxe4kY.md",
+    "status": 200,
+    "language": "ru",
+    "error": "",
+    "segments": 187,
+    "fetched_at": "2026-12-02T05:44:28+02:00"
+  },
+  {
+    "url": "https://www.youtube.com/watch?v=_ZVGEkUqu8Q",
+    "kind": "video",
+    "local": "docs\\audit\\sources\\video\\06-_ZVGEkUqu8Q.md",
+    "status": 200,
+    "language": "ru",
+    "error": "",
+    "segments": 188,
+    "fetched_at": "2026-12-02T05:44:29+02:00"
+  },
+  {
+    "url": "https://keyassort.com/download.html",
+    "kind": "website",
+    "local": "docs\\audit\\sources\\website\\download.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 8826,
+    "title": "KeyAssort - скачать полнофункциональную версию",
+    "fetched_at": "2026-12-02T05:21:43+02:00"
+  },
+  {
+    "url": "https://keyassort.com/fast-start.html",
+    "kind": "website",
+    "local": "docs\\audit\\sources\\website\\fast-start.md",
+    "raw_html": "docs\\audit\\sources\\website\\fast-start.html",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 9215,
+    "title": "Быстрый старт с программой KeyAssort - видео",
+    "fetched_at": "2026-12-02T05:21:40+02:00"
+  },
+  {
+    "url": "https://keyassort.com/history.html",
+    "kind": "website",
+    "local": "docs\\audit\\sources\\website\\history.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 90877,
+    "title": "История изменений программы KeyAssort",
+    "fetched_at": "2026-12-02T05:21:41+02:00"
+  },
+  {
+    "url": "https://keyassort.com/",
+    "kind": "website",
+    "local": "docs\\audit\\sources\\website\\index.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 23696,
+    "title": "Cбор, чистка, проверка позиций, кластеризация ключевых слов | KeyAssort",
+    "fetched_at": "2026-12-02T05:21:37+02:00"
+  },
+  {
+    "url": "https://keyassort.com/instructions.html",
+    "kind": "website",
+    "local": "docs\\audit\\sources\\website\\instructions.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 84319,
+    "title": "Как пользоваться программой KeyAssort, инструкция по применению",
+    "fetched_at": "2026-12-02T05:21:40+02:00"
+  },
+  {
+    "url": "https://keyassort.com/manual.html",
+    "kind": "website",
+    "local": "docs\\audit\\sources\\website\\manual.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 11099,
+    "title": "Для чего нужна программа KeyAssort, какие функции она выполняет",
+    "fetched_at": "2026-12-02T05:21:39+02:00"
+  },
+  {
+    "url": "https://keyassort.com/overview.html",
+    "kind": "website",
+    "local": "docs\\audit\\sources\\website\\overview.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 16928,
+    "title": "Кейсы и обзоры программы KeyAssort у блогеров",
+    "fetched_at": "2026-12-02T05:21:38+02:00"
+  },
+  {
+    "url": "https://keyassort.com/page_faq.html",
+    "kind": "website",
+    "local": "docs\\audit\\sources\\website\\page_faq.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 20133,
+    "title": "FAQ (Часто задаваемые вопросы) по программе KeyAssort",
+    "fetched_at": "2026-12-02T05:21:42+02:00"
+  },
+  {
+    "url": "https://keyassort.com/programma-proverki-poziciy-saita.html",
+    "kind": "website",
+    "local": "docs\\audit\\sources\\website\\programma-proverki-poziciy-saita.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 18100,
+    "title": "Программа для сбора позиций сайтов в поисковых системах | KeyAssort",
+    "fetched_at": "2026-12-02T05:21:44+02:00"
+  },
+  {
+    "url": "https://keyassort.com/reviews.html",
+    "kind": "website",
+    "local": "docs\\audit\\sources\\website\\reviews.md",
+    "raw_html": "",
+    "status": 200,
+    "content_type": "text/html; charset=UTF-8",
+    "bytes": 22010,
+    "title": "Отзывы о программе KeyAssort",
+    "fetched_at": "2026-12-02T05:21:43+02:00"
+  }
+]

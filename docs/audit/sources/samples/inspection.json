@@ -1,0 +1,262 @@
+[
+  {
+    "file": "export.xlsx",
+    "bytes": 421009,
+    "sheets": [
+      {
+        "name": "Ключевые фразы",
+        "row_count": 1809,
+        "total_rows": 1810,
+        "max_column": 7,
+        "header": [
+          "№",
+          "Фраза",
+          "Категория",
+          "кол-во фраз в группе",
+          "(WS)",
+          "\"_WS\"",
+          "CPCYD"
+        ],
+        "sample_rows": [
+          [
+            "1",
+            "кредит для ип",
+            "Финансы/кредит для ип",
+            "8",
+            "8344",
+            "839",
+            "63.1"
+          ],
+          [
+            "1",
+            "кредиты индивидуальным предпринимателям на развитие бизнеса",
+            "Финансы/кредит для ип",
+            "8",
+            "64",
+            "51",
+            "18.7"
+          ],
+          [
+            "1",
+            "кредит наличными для индивидуальных предпринимателей",
+            "Финансы/кредит для ип",
+            "8",
+            "51",
+            "41",
+            "63.6"
+          ]
+        ]
+      },
+      {
+        "name": "Структура",
+        "row_count": 1970,
+        "total_rows": 1971,
+        "max_column": 15,
+        "header": [
+          "Фраза",
+          "кол-во",
+          "(WS)",
+          "\"_WS\"",
+          "CPCYD",
+          "URL1",
+          "URL2",
+          "URL3",
+          "URL4",
+          "URL5",
+          "URL6",
+          "URL7",
+          "URL8",
+          "URL9",
+          "URL10"
+        ],
+        "sample_rows": [
+          [
+            "Финансы",
+            "3/61",
+            "",
+            "8173",
+            ""
+          ],
+          [
+            "кредит для ип",
+            "8",
+            "",
+            "1086",
+            "",
+            "http://biznes-prost.ru/kak-poluchit-kredit-individualnomu-predprinimatelyu.html",
+            "http://www.lvul.ru/kak-vzyt-kredit-individualnomu-predprinimatelu/",
+            "http://dela.biz/stati-o-kreditah/663-kak-vzyat-kredit-ip.html",
+            "http://www.syl.ru/article/167949/new_kredityi-dlya-ip-kak-i-gde-poluchit-kredit-individualnomu-predprinimatelyu",
+            "http://101.credit/articles/kredity/ichp/",
+            "http://IPinform.ru/razvitie-biznesa/dengi-na-razvitie/kredit-dlya-ip-individualnyx-predprinimatelej.html",
+            "http://www.pfj.ru/rubrica/270813/558/",
+            "http://globuslife.ru/finansy/kredit-dlya-ip.html",
+            "http://indivip.ru/kredity/vybor-kredita-predprinimatelu.html",
+            "http://www.kkks.com.ua/kredit-predprinimatel-zaporozhye.html"
+          ],
+          [
+            "кредит для ип",
+            "",
+            "8344",
+            "839",
+            "63.1",
+            "http://dela.biz/stati-o-kreditah/663-kak-vzyat-kredit-ip.html",
+            "http://ipgid.ru/kredit-dlja-ip.html",
+            "http://biznes-prost.ru/kak-poluchit-kredit-individualnomu-predprinimatelyu.html",
+            "http://credites.ru/credit/kredit-dlya-ip-vse-tonkosti/",
+            "http://IPinform.ru/razvitie-biznesa/dengi-na-razvitie/kredit-dlya-ip-individualnyx-predprinimatelej.html",
+            "http://www.syl.ru/article/167949/new_kredityi-dlya-ip-kak-i-gde-poluchit-kredit-individualnomu-predprinimatelyu",
+            "http://globuslife.ru/finansy/kredit-dlya-ip.html",
+            "http://101.credit/articles/kredity/ichp/",
+            "http://www.zanimaem.ru/kredity-fizicheskim-litsam/potrebitelskij-kredit/kredit-individualnomu-predprinimatelyu.php/",
+            "http://kreditovich.com/poleznaya-informatsiya/321-kredit-dlya-individualnykh-predprinimatelej-i-osobennosti-ego-oformleniya"
+          ]
+        ]
+      },
+      {
+        "name": "ТОП тематики",
+        "row_count": 311,
+        "total_rows": 312,
+        "max_column": 3,
+        "header": [
+          "№",
+          "Домен",
+          "Запросов в ТОП"
+        ],
+        "sample_rows": [
+          [
+            "1",
+            "http://tbis.ru",
+            "527"
+          ],
+          [
+            "2",
+            "http://vseproip.com",
+            "437"
+          ],
+          [
+            "3",
+            "http://ipinform.ru",
+            "430"
+          ]
+        ]
+      }
+    ],
+    "source_url": "https://keyassort.com/files/export.xlsx"
+  },
+  {
+    "file": "2.xlsx",
+    "bytes": 24740,
+    "sheets": [
+      {
+        "name": "История позиций",
+        "row_count": 389,
+        "total_rows": 390,
+        "max_column": 9,
+        "header": [
+          "Ключевое слово",
+          "Теги",
+          "Частотность",
+          "05.05.2023",
+          "04.05.2023",
+          "03.05.2023",
+          "28.04.2023",
+          "Целевой URL",
+          "Релевантный URL"
+        ],
+        "sample_rows": [
+          [
+            "ботинки купить детские",
+            "детская обувь, демисезон",
+            "7",
+            "13",
+            "11",
+            "11",
+            "10",
+            "",
+            "https://www.sportmaster.ru/catalog/obuv_dlya_malchikov/botinki/"
+          ],
+          [
+            "ботинки купить детские демисезонные",
+            "детская обувь, демисезон, сандали",
+            "10",
+            "35",
+            "26",
+            "26",
+            "26",
+            "",
+            "https://www.sportmaster.ru/catalog/obuv_dlya_malchikov/botinki/"
+          ],
+          [
+            "кроссовки купить детские",
+            "детская обувь, кроссовки",
+            "346",
+            "9",
+            "7",
+            "7",
+            "10",
+            "",
+            "https://www.sportmaster.ru/catalog/krossovki_/?f-age_gender=age_gender_devochki,age_gender_malchiki"
+          ]
+        ]
+      }
+    ],
+    "source_url": "https://keyassort.com/files/2.xlsx"
+  },
+  {
+    "file": "1.csv",
+    "bytes": 82204,
+    "encoding": "utf-16-le",
+    "bom": "fffe2200",
+    "delimiter": ";",
+    "row_count": 389,
+    "header": [
+      "Ключевое слово",
+      "Теги",
+      "Частотность",
+      "05.05.2023",
+      "04.05.2023",
+      "03.05.2023",
+      "28.04.2023",
+      "Целевой URL",
+      "Релевантный URL"
+    ],
+    "sample_rows": [
+      [
+        "ботинки купить детские",
+        "детская обувь, демисезон",
+        "7",
+        "13",
+        "11",
+        "11",
+        "10",
+        "",
+        "https://www.sportmaster.ru/catalog/obuv_dlya_malchikov/botinki/"
+      ],
+      [
+        "ботинки купить детские демисезонные",
+        "детская обувь, демисезон, сандали",
+        "10",
+        "35",
+        "26",
+        "26",
+        "26",
+        "",
+        "https://www.sportmaster.ru/catalog/obuv_dlya_malchikov/botinki/"
+      ],
+      [
+        "кроссовки купить детские",
+        "детская обувь, кроссовки",
+        "346",
+        "9",
+        "7",
+        "7",
+        "10",
+        "",
+        "https://www.sportmaster.ru/catalog/krossovki_/?f-age_gender=age_gender_devochki,age_gender_malchiki"
+      ]
+    ],
+    "column_count": 9,
+    "source_url": "https://keyassort.com/files/1.csv"
+  }
+]

@@ -327,6 +327,132 @@ class PositionStore:
                     known.add(name)
         return result
 
+    def _column(self, name: str) -> PositionColumn:
+        for column in self.columns():
+            if column.name == name:
+                return column
+        raise KapError(f"position column {name!r} not found")
+
+    def record(
+        self,
+        phrase_id: int,
+        column_name: str,
+        value: int,
+        *,
+        search_system: int = 2,
+        url_id: int = -1,
+        when: datetime | date | None = None,
+    ) -> None:
+        """Write one ``Positions`` snapshot for a checked phrase.
+
+        The vendor writes ``NameIn = CPS_*``, a midnight date, ``Value = 0``
+        when the page is outside TOP, ``SearchSystems = 2`` for Google and
+        ``URLID = -1`` when the target page was not found (oracle run
+        2026-12-03, 16 rows).
+        """
+        conn = self._require_write()
+        moment = when or datetime.now()
+        if isinstance(moment, datetime):
+            day = moment.strftime("%Y-%m-%d 00:00:00")
+        else:
+            day = moment.strftime("%Y-%m-%d 00:00:00")
+        with db.transaction(conn):
+            self._ensure_schema(conn)
+            self._require_column(conn, column_name)
+            conn.execute(
+                "INSERT INTO Positions (PhraseId, NameIn, Date, Value, "
+                "SearchSystems, URLID) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    int(phrase_id),
+                    column_name,
+                    day,
+                    int(value),
+                    int(search_system),
+                    int(url_id),
+                ),
+            )
+
+    @staticmethod
+    def _url_matches(url: str, target: str, mode: int, subdomain: bool) -> bool:
+        if mode == 1:  # UrlStarts
+            return url.rstrip("/").lower().startswith(target.rstrip("/").lower())
+        if mode == 2:  # FullUrl
+            return url.rstrip("/").lower() == target.rstrip("/").lower()
+        host = _host(url)
+        wanted = _host(target)
+        if not host or not wanted:
+            return False
+        return host == wanted or (subdomain and host.endswith("." + wanted))
+
+    def check(
+        self,
+        collector: Any,
+        column_name: str,
+        phrases: Iterable[str],
+        *,
+        engine: str = "google",
+        top_n: int | None = None,
+        region: str | int | None = None,
+        domain: str | None = None,
+        language: str | None = None,
+        device: str | None = None,
+    ) -> int:
+        """Collect SERP data and write one ``Positions`` row per phrase.
+
+        Returns the number of rows written.  ``Value`` is the 1-based position
+        of the column target in the collected TOP, or 0 when it is absent;
+        ``URLID`` points to the matching ``UrlsAll`` row or -1.
+        """
+        column = self._column(column_name)
+        limit = max(1, int(top_n or column.top or 20))
+        data = collector.collect_serp(
+            phrases,
+            engine=engine,
+            top_n=limit,
+            region=region,
+            domain=domain,
+            language=language,
+            device=device,
+        )
+        conn = self._connection()
+        phrase_ids: dict[str, int] = {}
+        for row in conn.execute("SELECT Id, Phrase FROM Phrases"):
+            text = crypto.decrypt_cached(str(row[1] or ""))
+            if text and text not in phrase_ids:
+                phrase_ids[text] = int(row[0])
+        cache: dict[str, int] = {}
+        written = 0
+        with db.transaction(conn):
+            self._ensure_schema(conn)
+            self._require_column(conn, column_name)
+            for text, urls in data.items():
+                phrase_id = phrase_ids.get(text)
+                if phrase_id is None:
+                    continue
+                value = 0
+                url_id = -1
+                for index, url in enumerate(urls, start=1):
+                    if self._url_matches(
+                        str(url), column.url, int(column.url_match_mode), bool(column.subdomain)
+                    ):
+                        value = index
+                        url_id = self._url_id(conn, str(url), cache)
+                        break
+                conn.execute(
+                    "INSERT INTO Positions (PhraseId, NameIn, Date, Value, "
+                    "SearchSystems, URLID) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        phrase_id,
+                        column_name,
+                        datetime.now().strftime("%Y-%m-%d 00:00:00"),
+                        value,
+                        2 if engine == "google" else 1,
+                        url_id,
+                    ),
+                )
+                written += 1
+        return written
+
     def add_column(self, column: PositionColumn) -> int:
         """Insert a position column and return its SQLite rowid.
 

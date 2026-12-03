@@ -492,3 +492,48 @@ def test_url_part_analysis_counts_and_validation(project: KapProject) -> None:
     assert store.url_part_analysis("Y", "query") == [("q=1", 1), ("q=2", 1)]
     with pytest.raises(KapError):
         store.url_part_analysis("Y", "fragment")
+
+
+def test_check_writes_oracle_position_rows(project: KapProject) -> None:
+    """The oracle writes CPS_*, midnight, SearchSystems=2 and URLID=-1."""
+    phrase = next(iter(project.phrases(limit=1)))
+    store = PositionStore(project)
+    store.add_column(
+        PositionColumn(
+            name="CPS_1",
+            url="https://target.example",
+            top=10,
+            url_match_mode=0,
+        )
+    )
+
+    class FakeCollector:
+        def collect_serp(self, phrases, engine, top_n, **kwargs):  # type: ignore[no-untyped-def]
+            return {
+                text: ["https://other.example/a", "https://target.example/page"]
+                for text in phrases
+            }
+
+    written = store.check(FakeCollector(), "CPS_1", [phrase.text], top_n=10)
+    assert written == 1
+    row = project.connection.execute(
+        "SELECT PhraseId, NameIn, Date, Value, SearchSystems, URLID "
+        "FROM Positions WHERE NameIn = 'CPS_1'"
+    ).fetchone()
+    assert row[0] == phrase.phrase_id
+    assert row[1] == "CPS_1"
+    assert row[2].endswith("00:00:00")
+    assert row[3] == 2
+    assert row[4] == 2
+    assert row[5] != -1
+
+    class EmptyCollector:
+        def collect_serp(self, phrases, engine, top_n, **kwargs):  # type: ignore[no-untyped-def]
+            return {text: ["https://other.example/a"] for text in phrases}
+
+    store.check(EmptyCollector(), "CPS_1", [phrase.text], top_n=10)
+    missing = project.connection.execute(
+        "SELECT Value, URLID FROM Positions WHERE NameIn = 'CPS_1' "
+        "ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert tuple(missing) == (0, -1)

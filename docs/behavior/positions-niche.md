@@ -176,10 +176,33 @@ Verified against the vendor import samples:
   covered by the reference-project test.
 - POS-01 (collection), POS-07 (scheduled auto-check) remain out of scope.
 
-## 4. Acceptance
+## 4. Live position check (2026-12-03)
+
+Oracle: project `D:/Temp/ka-ui-test/pos-oracle.kap`, column `CPS_1`
+(`URL=https://www.hubspot.com`, `TOP=10`, `GoogleDomain=.com`, `UrlMatchMode=0`),
+three selected left-pane phrases. Steps: `SERP` flyout -> `Проверка позиций`
+-> `Где собирать?` -> `Левая вкладка` -> `Продолжить`. The oracle wrote 16
+`Positions` rows, all with the same shape:
+
+```
+(PhraseId, 'CPS_1', '2026-12-03 00:00:00', 0, 2, -1)
+```
+
+`NameIn` is the configured `CPS_*` column, `Date` is midnight, `Value=0` means
+outside TOP, `SearchSystems=2` is Google and `URLID=-1` means the target page
+was not found. Our `positions-check` writes the identical rows for the same
+phrases (verified live on `pos-ours-check.kap`; only the SQLite rowids differ).
+
+Implementation: `PositionStore.record()` and `PositionStore.check()` in
+`src/keyassort/positions.py`, CLI `positions-check`, URL matching modes
+`OnlyDomain`/`UrlStarts`/`FullUrl`. Tests use a fake collector and assert the
+row shape above.
+
+## 5. Acceptance
 
 - [x] Full top-thematic list matches the oracle row-for-row for Google;
   Yandex is empty.
 - [x] Group top URLs and phrase-position pairs match the 4479 oracle export.
-- [ ] Position column writes and the report match a vendor export — schema
-  verified, no oracle export file.
+- [x] Live `Проверка позиций` writes the same `Positions` rows as the oracle
+  (CPS_1, midnight, SearchSystems=2, URLID=-1 for a miss).
+- [ ] Position report sheet layout still has no vendor export file.

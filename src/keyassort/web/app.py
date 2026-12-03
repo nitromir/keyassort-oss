@@ -39,7 +39,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from keyassort import crypto
 from keyassort.cleaning import CleaningTools
 from keyassort.clustering import ClusterEngine, apply_clusters
-from keyassort.collect import CollectionWriter, XmlRiverCollector
+from keyassort.collect import CollectionSettings, CollectionWriter, XmlRiverCollector
 from keyassort.kap import KapProject
 from keyassort.niche import NicheAnalysis
 from keyassort.positions import PositionStore
@@ -1685,9 +1685,9 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         """Collect suggestions, Wordstat frequency or SERP through XMLRiver.
 
         Credentials come from ``XMLRIVER_URL`` / ``XMLRIVER_USER`` /
-        ``XMLRIVER_KEY`` or from the ``OSS.XmlRiverUrl`` project property.
-        Without them the endpoint answers 400 with a readable message, so the
-        flyouts stay honest offline.
+        ``XMLRIVER_KEY``, the ``OSS.XmlRiverUrl`` project property or the
+        vendor's global ``SettingsDB``.  Without them the endpoint answers 400
+        with a readable message, so the flyouts stay honest offline.
         """
         if kind not in ("suggestions", "questions", "wordstat", "serp"):
             raise WebError(f"Неизвестный тип сбора: {kind}", 400)
@@ -1700,10 +1700,21 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 url = str(row[0]).strip() if row else ""
             user = os.environ.get("XMLRIVER_USER", "").strip()
             key = os.environ.get("XMLRIVER_KEY", "").strip()
+            if not url:
+                # The vendor keeps the account URLs in the global SettingsDB,
+                # not in the project.  Fall back to it so the UI works without
+                # extra environment variables.
+                settings = CollectionSettings.from_settings_db()
+                if kind == "wordstat":
+                    url = settings.wordstat_url
+                elif engine == "yandex":
+                    url = settings.yandex_url
+                else:
+                    url = settings.google_url
             if not url and not key:
                 raise WebError(
-                    "Не настроен XMLRiver: задайте XMLRIVER_URL/XMLRIVER_KEY "
-                    "или свойство OSS.XmlRiverUrl",
+                    "Не настроен XMLRiver: задайте XMLRIVER_URL/XMLRIVER_KEY, "
+                    "свойство OSS.XmlRiverUrl или URL в SettingsDB",
                     400,
                 )
             phrase_ids = [int(item) for item in ids.replace(" ", "").split(",") if item]

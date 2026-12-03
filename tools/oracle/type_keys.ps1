@@ -3,7 +3,8 @@ param(
     [int]$ProcessId = 0,
     [switch]$Enter,
     [switch]$SelectAll,
-    [switch]$NoFocus
+    [switch]$NoFocus,
+    [long]$Handle = 0
 )
 # Send keystrokes to the foreground KeyAssort window (dialog-aware).
 # ASCII only: Windows PowerShell 5.1 reads BOM-less files as ANSI.
@@ -39,6 +40,7 @@ $cb = [TK+E]{
     return $true
 }
 [TK]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
+if ($Handle -ne 0) { $script:target = [IntPtr]$Handle }
 if ($script:target -eq [IntPtr]::Zero) { "no target window"; exit 1 }
 if (-not $NoFocus) {
     [TK]::SetForegroundWindow($script:target) | Out-Null

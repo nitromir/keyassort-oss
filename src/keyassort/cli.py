@@ -677,6 +677,36 @@ def cmd_positions(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_positions_check(args: argparse.Namespace) -> int:
+    settings = CollectionSettings.from_settings_db()
+    base_url = args.base_url or (
+        settings.google_url if args.engine == "google" else settings.yandex_url
+    )
+    collector = XmlRiverCollector(
+        base_url,
+        user=args.user,
+        key=args.key,
+        proxy=args.proxy,
+    )
+    top_n = args.top_n or (
+        settings.google_top if args.engine == "google" else settings.yandex_top
+    )
+    with _open(args) as project:
+        written = PositionStore(project).check(
+            collector,
+            args.column,
+            args.phrase,
+            engine=args.engine,
+            top_n=top_n,
+            region=args.region,
+            domain=args.domain,
+            language=args.language,
+            device=args.device,
+        )
+    print(f"checked {written} phrases, wrote {written} position rows")
+    return 0
+
+
 def cmd_positions_import(args: argparse.Namespace) -> int:
     with _open(args) as project:
         count = formats.import_positions(
@@ -1433,6 +1463,21 @@ def build_parser() -> argparse.ArgumentParser:
     positions.add_argument("project")
     positions.add_argument("--json", action="store_true")
     positions.set_defaults(func=cmd_positions)
+
+    positions_check = subparsers.add_parser(
+        "positions-check", help="collect SERP data and record site positions"
+    )
+    positions_check.add_argument("project")
+    positions_check.add_argument("--column", required=True)
+    positions_check.add_argument("--phrase", action="append", required=True)
+    positions_check.add_argument("--engine", choices=("yandex", "google"), default="google")
+    positions_check.add_argument("--top-n", type=int, default=None)
+    positions_check.add_argument("--region", default=None)
+    positions_check.add_argument("--domain", default=None)
+    positions_check.add_argument("--language", default=None)
+    positions_check.add_argument("--device", default=None)
+    _add_collect_common(positions_check)
+    positions_check.set_defaults(func=cmd_positions_check)
 
     positions_import = subparsers.add_parser(
         "positions-import", help="import position history"

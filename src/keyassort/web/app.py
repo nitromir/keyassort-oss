@@ -753,8 +753,8 @@ def _workspace_phrase_rows(
     :data:`WORKSPACE_SCAN_LIMIT` rows per request.
     """
     conn = project.connection
-    scope, params = _tab_sql("p", tab_id)
     if tab == "clusters":
+        scope, params = _tab_sql("p", tab_id)
         sql = (
             "SELECT p.Id, p.Id, p.Phrase, p.Cluster, p.SortOrder, p.BackColor, p.Visible, "
             "p.GeoMatchesYandex, p.GeoMatchesGoogle, p.CntMainPage_Y, NULL, NULL, "
@@ -765,6 +765,7 @@ def _workspace_phrase_rows(
         )
         args = list(params) + [int(group_id)]
     else:
+        scope, params = _tab_sql("r", tab_id)
         sql = (
             "SELECT r.id, r.PhraseID, COALESCE(NULLIF(r.Phrase, ''), p.Phrase), r.parentID, "
             "r.SortOrder, r.BackColor, 0, p.GeoMatchesYandex, p.GeoMatchesGoogle, "

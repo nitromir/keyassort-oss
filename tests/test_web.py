@@ -192,6 +192,37 @@ def test_workspace_phrases_api(client: TestClient, project_path: Path) -> None:
     assert "volume" in payload["phrases"][0]
 
 
+def test_workspace_nested_result_group_phrases(
+    client: TestClient, project_path: Path
+) -> None:
+    """A nested right-pane group must return its own phrase rows.
+
+    Regression: the results branch scoped the query on ``Phrases.idTab``
+    (always 1) instead of ``ResTable.idTab`` (2), so expanding a subgroup
+    silently returned zero phrases.
+    """
+    tab_id = client.get("/api/workspace/tree", params={"tab": "results"}).json()["tab_id"]
+    with KapProject(str(project_path), readonly=True) as project:
+        row = project.connection.execute(
+            "SELECT r.parentID FROM ResTable r "
+            "JOIN ResTable p ON p.id = r.parentID AND p.isGroup = 1 "
+            "WHERE r.isGroup = 0 AND p.parentID <> 0 AND r.idTab = ? "
+            "GROUP BY r.parentID ORDER BY count(*) DESC LIMIT 1",
+            (tab_id,),
+        ).fetchone()
+    assert row is not None, "sample project has no nested group with phrase rows"
+    group_id = int(row[0])
+    response = client.get(
+        "/api/workspace/phrases",
+        params={"tab": "results", "group_id": group_id, "tab_id": tab_id},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["tab_id"] == tab_id
+    assert payload["phrases"], f"nested result group {group_id} returned no phrases"
+    assert payload["total"] >= len(payload["phrases"])
+
+
 def test_workspace_cluster_api(client: TestClient, project_path: Path) -> None:
     client.post(
         "/api/workspace/settings",

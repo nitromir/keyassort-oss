@@ -13,6 +13,82 @@
     <span class="ka-win-buttons" aria-hidden="true"><i>—</i><i>▢</i><i>×</i></span>
   </div>
 
+  <div class="ka-menubar" role="menubar">
+    <div class="ka-menu" data-menu>
+      <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Файл</button>
+      <div class="ka-menu-list" role="menu">
+        <a role="menuitem" href="/overview">Обзор проекта</a>
+        <button type="button" role="menuitem" data-action="save-as" data-tip="Проект сохраняется автоматически">Сохранить проект как…</button>
+        <span class="ka-menu-sep"></span>
+        <div class="ka-menu-sub">
+          <button type="button" role="menuitem" aria-haspopup="true">Импорт ▸</button>
+          <div class="ka-menu-list" role="menu">
+            <button type="button" role="menuitem" disabled data-tip="Импорт xlsx/csv выполняется через CLI">Файл с параметрами (*.xlsx, *.csv)</button>
+            <button type="button" role="menuitem" disabled data-tip="Импорт xlsx/csv выполняется через CLI">С данными о поисковой выдаче (*.xlsx, *.csv)</button>
+            <button type="button" role="menuitem" disabled data-tip="Импорт txt выполняется через CLI">Список фраз (*.txt)</button>
+            <button type="button" role="menuitem" data-action="add-phrase">Ручное добавление фраз</button>
+            <button type="button" role="menuitem" disabled data-tip="Импорт .kc4 выполняется через CLI">Импорт проекта Key Collector 4 (*.kc4)</button>
+            <button type="button" role="menuitem" disabled data-tip="Объединение проектов выполняется через CLI">Объединение проектов KeyAssort 3.0 (*.kap)</button>
+            <button type="button" role="menuitem" disabled data-tip="Импорт структуры выполняется через CLI">Cтруктура сайта</button>
+            <button type="button" role="menuitem" data-action="positions">Импорт позиций</button>
+          </div>
+        </div>
+        <div class="ka-menu-sub">
+          <button type="button" role="menuitem" aria-haspopup="true">Экспорт ( из правой части ) ▸</button>
+          <div class="ka-menu-list" role="menu">
+            <a role="menuitem" href="/export.xlsx">Excel (*.xlsx)</a>
+            <button type="button" role="menuitem" disabled data-tip="Экспорт Key Collector не реализован в веб-интерфейсе">Key Collector</button>
+            <a role="menuitem" href="/export.csv">Поисковая выдача(*.csv)</a>
+            <button type="button" role="menuitem" data-action="positions">Позиций (*.xlsx)</button>
+            <span class="ka-menu-sep"></span>
+            <button type="button" role="menuitem" data-action="export-list">Экспорт выделенного (*.csv)</button>
+          </div>
+        </div>
+        <div class="ka-menu-sub">
+          <button type="button" role="menuitem" aria-haspopup="true">Последние проекты ▸</button>
+          <div class="ka-menu-list" role="menu">
+            <button type="button" role="menuitem" data-action="refresh" title="{{ kap_path }}">{{ kap_name }}</button>
+          </div>
+        </div>
+        <span class="ka-menu-sep"></span>
+        <button type="button" role="menuitem" disabled data-tip="Это вкладка браузера">Выход</button>
+      </div>
+    </div>
+    <div class="ka-menu" data-menu>
+      <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Сервис</button>
+      <div class="ka-menu-list" role="menu">
+        <button type="button" role="menuitem" data-action="clear-urls">Очистить загруженные URL</button>
+        <button type="button" role="menuitem" data-action="notifications">Уведомления</button>
+        <button type="button" role="menuitem" data-action="positions">Удалить старые данные о позициях</button>
+        <button type="button" role="menuitem" data-action="log">Лог</button>
+        <span class="ka-menu-sep"></span>
+        <button type="button" role="menuitem" data-action="settings">Настройки программы</button>
+      </div>
+    </div>
+    <div class="ka-menu" data-menu>
+      <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Вид</button>
+      <div class="ka-menu-list" role="menu">
+        <button type="button" role="menuitem" data-action="columns">Управление столбцами</button>
+        <button type="button" role="menuitem" disabled data-tip="В проекте нет столбцов позиций">Расширенный режим столбцов позиций</button>
+        <span class="ka-menu-sep"></span>
+        <button type="button" role="menuitem" data-action="toggle-hidden">Показывать скрытые</button>
+        <button type="button" role="menuitem" data-action="expand-all">Развернуть всё</button>
+        <button type="button" role="menuitem" data-action="collapse-all">Свернуть всё</button>
+        <button type="button" role="menuitem" data-action="refresh">Обновить</button>
+      </div>
+    </div>
+    <div class="ka-menu" data-menu>
+      <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Справка</button>
+      <div class="ka-menu-list" role="menu">
+        <button type="button" role="menuitem" data-action="help">Просмотр справки</button>
+        <button type="button" role="menuitem" disabled data-tip="Офлайн-сборка не проверяет обновления">Проверить обновления</button>
+        <button type="button" role="menuitem" data-action="about">О программе</button>
+      </div>
+    </div>
+    <span class="ka-menubar-spacer"></span>
+    <span class="ka-menubar-hint" data-global-status>Готово.</span>
+  </div>
+
   <div class="ka-ribbon" role="toolbar" aria-label="Лента команд" data-ribbon>
     <div class="ka-ribbon-edge">
       <button type="button" class="ka-undo" data-action="undo" disabled data-tip="Отмена">↶</button>
@@ -98,82 +174,6 @@
       <span class="ka-pill" data-readonly-pill hidden>Только чтение</span>
       <button type="button" class="ka-icon-btn ka-ribbon-collapse" data-action="collapse-ribbon" data-tip="Свернуть ленту">⌃</button>
     </div>
-  </div>
-
-  <div class="ka-menubar" role="menubar">
-    <div class="ka-menu" data-menu>
-      <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Файл</button>
-      <div class="ka-menu-list" role="menu">
-        <a role="menuitem" href="/overview">Обзор проекта</a>
-        <button type="button" role="menuitem" data-action="save-as" data-tip="Проект сохраняется автоматически">Сохранить проект как…</button>
-        <span class="ka-menu-sep"></span>
-        <div class="ka-menu-sub">
-          <button type="button" role="menuitem" aria-haspopup="true">Импорт ▸</button>
-          <div class="ka-menu-list" role="menu">
-            <button type="button" role="menuitem" disabled data-tip="Импорт xlsx/csv выполняется через CLI">Файл с параметрами (*.xlsx, *.csv)</button>
-            <button type="button" role="menuitem" disabled data-tip="Импорт xlsx/csv выполняется через CLI">С данными о поисковой выдаче (*.xlsx, *.csv)</button>
-            <button type="button" role="menuitem" disabled data-tip="Импорт txt выполняется через CLI">Список фраз (*.txt)</button>
-            <button type="button" role="menuitem" data-action="add-phrase">Ручное добавление фраз</button>
-            <button type="button" role="menuitem" disabled data-tip="Импорт .kc4 выполняется через CLI">Импорт проекта Key Collector 4 (*.kc4)</button>
-            <button type="button" role="menuitem" disabled data-tip="Объединение проектов выполняется через CLI">Объединение проектов KeyAssort 3.0 (*.kap)</button>
-            <button type="button" role="menuitem" disabled data-tip="Импорт структуры выполняется через CLI">Cтруктура сайта</button>
-            <button type="button" role="menuitem" data-action="positions">Импорт позиций</button>
-          </div>
-        </div>
-        <div class="ka-menu-sub">
-          <button type="button" role="menuitem" aria-haspopup="true">Экспорт ( из правой части ) ▸</button>
-          <div class="ka-menu-list" role="menu">
-            <a role="menuitem" href="/export.xlsx">Excel (*.xlsx)</a>
-            <button type="button" role="menuitem" disabled data-tip="Экспорт Key Collector не реализован в веб-интерфейсе">Key Collector</button>
-            <a role="menuitem" href="/export.csv">Поисковая выдача(*.csv)</a>
-            <button type="button" role="menuitem" data-action="positions">Позиций (*.xlsx)</button>
-            <span class="ka-menu-sep"></span>
-            <button type="button" role="menuitem" data-action="export-list">Экспорт выделенного (*.csv)</button>
-          </div>
-        </div>
-        <div class="ka-menu-sub">
-          <button type="button" role="menuitem" aria-haspopup="true">Последние проекты ▸</button>
-          <div class="ka-menu-list" role="menu">
-            <button type="button" role="menuitem" data-action="refresh" title="{{ kap_path }}">{{ kap_name }}</button>
-          </div>
-        </div>
-        <span class="ka-menu-sep"></span>
-        <button type="button" role="menuitem" disabled data-tip="Это вкладка браузера">Выход</button>
-      </div>
-    </div>
-    <div class="ka-menu" data-menu>
-      <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Сервис</button>
-      <div class="ka-menu-list" role="menu">
-        <button type="button" role="menuitem" data-action="clear-urls">Очистить загруженные URL</button>
-        <button type="button" role="menuitem" data-action="notifications">Уведомления</button>
-        <button type="button" role="menuitem" data-action="positions">Удалить старые данные о позициях</button>
-        <button type="button" role="menuitem" data-action="log">Лог</button>
-        <span class="ka-menu-sep"></span>
-        <button type="button" role="menuitem" data-action="settings">Настройки программы</button>
-      </div>
-    </div>
-    <div class="ka-menu" data-menu>
-      <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Вид</button>
-      <div class="ka-menu-list" role="menu">
-        <button type="button" role="menuitem" data-action="columns">Управление столбцами</button>
-        <button type="button" role="menuitem" disabled data-tip="В проекте нет столбцов позиций">Расширенный режим столбцов позиций</button>
-        <span class="ka-menu-sep"></span>
-        <button type="button" role="menuitem" data-action="toggle-hidden">Показывать скрытые</button>
-        <button type="button" role="menuitem" data-action="expand-all">Развернуть всё</button>
-        <button type="button" role="menuitem" data-action="collapse-all">Свернуть всё</button>
-        <button type="button" role="menuitem" data-action="refresh">Обновить</button>
-      </div>
-    </div>
-    <div class="ka-menu" data-menu>
-      <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Справка</button>
-      <div class="ka-menu-list" role="menu">
-        <button type="button" role="menuitem" data-action="help">Просмотр справки</button>
-        <button type="button" role="menuitem" disabled data-tip="Офлайн-сборка не проверяет обновления">Проверить обновления</button>
-        <button type="button" role="menuitem" data-action="about">О программе</button>
-      </div>
-    </div>
-    <span class="ka-menubar-spacer"></span>
-    <span class="ka-menubar-hint" data-global-status>Готово.</span>
   </div>
 
   <div class="ka-workspace">

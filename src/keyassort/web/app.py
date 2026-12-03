@@ -497,6 +497,17 @@ COLUMN_LABELS = {
 DEFAULT_COLUMNS = ("CountItems", "P_N1", "P_S3", "P_S4")
 PALETTE_SIZE = 8
 
+#: Group operations offered by the per-column Σ dialog of the reference
+#: (``frmColumnGroupOperations``: Сумма / Среднее / Минимум / Максимум).
+#: The value is stored in ``ColumnsSettings.GrOper``; ``""`` means "no
+#: aggregate", which is also the reference default.
+COLUMN_OPERATIONS = {
+    "sum": "SUM",
+    "avg": "AVG",
+    "min": "MIN",
+    "max": "MAX",
+}
+
 
 def _decrypt(value: Any) -> str:
     try:
@@ -615,6 +626,18 @@ def _workspace_result_tree(
         )
     }
     nodes: dict[int, dict[str, Any]] = {}
+    operations = {
+        key: str(meta.get("operation") or "")
+        for key, meta in _column_settings(conn).items()
+        if str(meta.get("operation") or "") in COLUMN_OPERATIONS
+        and int(meta.get("column_type", 0)) == 0
+        and meta.get("param_type") == "числовое"
+    }
+    aggregates = {
+        key: _group_aggregates(conn, key, operation, leaf_scope, leaf_params)
+        for key, operation in operations.items()
+        if key in COLUMN_KEYS
+    }
     for row in groups:
         group_id = int(row[0])
         count, volume, min_volume = counts.get(group_id, (0, 0.0, 0.0))
@@ -633,11 +656,19 @@ def _workspace_result_tree(
             "language": "",
             "vertical": "",
             "children": [],
+            "agg": {
+                key: values[group_id]
+                for key, values in aggregates.items()
+                if group_id in values
+            },
         }
-    return _assemble_workspace(nodes)
+    return _assemble_workspace(nodes, operations)
 
 
-def _assemble_workspace(nodes: Mapping[int, dict[str, Any]]) -> list[dict[str, Any]]:
+def _assemble_workspace(
+    nodes: Mapping[int, dict[str, Any]],
+    operations: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
     """Link workspace nodes by parent id and compute subtree totals."""
     roots: list[dict[str, Any]] = []
     for node in nodes.values():
@@ -659,6 +690,18 @@ def _assemble_workspace(nodes: Mapping[int, dict[str, Any]]) -> list[dict[str, A
             float(child["min_volume"]) for child in node["children"] if child["total"]
         )
         node["min_volume"] = min(candidates) if candidates else 0.0
+        agg = node.get("agg") or {}
+        for key, operation in (operations or {}).items():
+            parts: list[tuple[float, int]] = []
+            if own_count and agg.get(key) is not None:
+                parts.append((float(agg[key]), own_count))
+            for child in node["children"]:
+                value = (child.get("agg") or {}).get(key)
+                if value is not None and child["total"]:
+                    parts.append((float(value), int(child["total"])))
+            combined = _combine_aggregates(parts, operation)
+            if combined is not None:
+                node.setdefault("agg", {})[key] = combined
         return int(node["total"])
 
     for root in roots:
@@ -831,6 +874,30 @@ def _workspace_phrase_rows(
 WORKSPACE_SCAN_LIMIT = 20000
 
 
+def _column_settings(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    """Return ``ColumnsSettings`` metadata keyed by ``NameIn``.
+
+    The reference marks metric columns with ``ColumnType = 0`` and numeric
+    metrics with ``ParamType = 'числовое'``; only the numeric metrics carry the
+    Σ button, while the funnel is drawn on every metric column.  ``GrOper`` is
+    the per-column group operation chosen in the Σ dialog.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT NameIn, ColumnType, ParamType, GrOper FROM ColumnsSettings"
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {
+        str(row[0]): {
+            "column_type": int(row[1] or 0),
+            "param_type": str(row[2] or ""),
+            "operation": str(row[3] or "").strip().lower(),
+        }
+        for row in rows
+    }
+
+
 def _workspace_columns(conn: sqlite3.Connection, tab_id: int | None) -> list[dict[str, Any]]:
     """Return the column checklist of one tab, backed by ColumnsSettingsByTabs."""
     stored: dict[str, tuple[bool, int]] = {}
@@ -844,18 +911,24 @@ def _workspace_columns(conn: sqlite3.Connection, tab_id: int | None) -> list[dic
                 stored[str(row[0])] = (bool(row[1]), int(row[2] or 0))
         except sqlite3.Error:
             stored = {}
+    settings = _column_settings(conn)
     columns = []
     for index, key in enumerate(COLUMN_KEYS):
         if key in stored:
             visible, position = stored[key]
         else:
             visible, position = key in DEFAULT_COLUMNS, index
+        meta = settings.get(key, {})
+        metric = int(meta.get("column_type", 0)) == 0
         columns.append(
             {
                 "key": key,
                 "label": COLUMN_LABELS[key],
                 "visible": bool(visible),
                 "position": int(position),
+                "aggregate": metric and meta.get("param_type") == "числовое",
+                "filterable": metric,
+                "operation": meta.get("operation", ""),
             }
         )
     columns.sort(key=lambda item: (item["position"], COLUMN_KEYS.index(item["key"])))
@@ -888,6 +961,65 @@ def _write_workspace_columns(
                 (int(tab_id), key, flag, index),
             )
     conn.commit()
+
+
+def _write_column_operation(
+    conn: sqlite3.Connection, key: str, operation: str
+) -> None:
+    """Persist the Σ dialog choice of one column in ``ColumnsSettings.GrOper``.
+
+    The reference keeps the operation per column (not per tab): the
+    ``ColumnsSettingsByTabs`` table has no ``GrOper`` field.
+    """
+    cursor = conn.execute(
+        "UPDATE ColumnsSettings SET GrOper = ? WHERE NameIn = ?",
+        (operation, key),
+    )
+    if cursor.rowcount == 0:
+        raise WebError(f"Столбец {key} не найден в ColumnsSettings", 404)
+    conn.commit()
+
+
+def _group_aggregates(
+    conn: sqlite3.Connection,
+    key: str,
+    operation: str,
+    leaf_scope: str,
+    leaf_params: Sequence[Any],
+) -> dict[int, float]:
+    """Return ``{group_id: aggregate}`` for one metric column.
+
+    ``key`` and ``operation`` are validated against :data:`COLUMN_OPERATIONS`
+    before they reach the SQL text.
+    """
+    func = COLUMN_OPERATIONS[operation]
+    rows = conn.execute(
+        f"SELECT r.parentID, {func}(v.{key}) FROM ResTable r "
+        f"JOIN ParValueImp v ON v.ID = r.PhraseID "
+        f"WHERE r.isGroup = 0{leaf_scope} GROUP BY r.parentID",
+        list(leaf_params),
+    ).fetchall()
+    return {int(row[0]): float(row[1]) for row in rows if row[1] is not None}
+
+
+def _combine_aggregates(
+    parts: Sequence[tuple[float, int]], operation: str
+) -> float | None:
+    """Fold child group aggregates into a parent group value.
+
+    ``parts`` holds ``(value, phrase_count)`` pairs.  ``avg`` is weighted by
+    the phrase count so a parent matches the aggregate over its subtree.
+    """
+    if not parts:
+        return None
+    if operation == "sum":
+        return sum(value for value, _count in parts)
+    if operation == "min":
+        return min(value for value, _count in parts)
+    if operation == "max":
+        return max(value for value, _count in parts)
+    total = sum(count for _value, count in parts)
+    return sum(value * count for value, count in parts) / total if total else None
 
 
 def _walk(nodes: Iterable[dict[str, Any]], depth: int = 0) -> Iterator[tuple[dict[str, Any], int]]:
@@ -1551,6 +1683,22 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 raise WebError(f"Вкладка {tab_id} не найдена", 404)
             _call(_write_workspace_columns, conn, int(tab_id), keys)
         return {"ok": True, "tab_id": int(tab_id), "visible": keys}
+
+    @app.post("/api/workspace/column-operation", dependencies=writable)
+    def workspace_column_operation(
+        request: Request,
+        key: str = Form(...),
+        operation: str = Form(""),
+    ):
+        """Store the Σ dialog choice («Сумма»/«Среднее»/«Минимум»/«Максимум»)."""
+        if key not in COLUMN_KEYS:
+            raise WebError(f"Неизвестный столбец: {key}", 400)
+        operation = operation.strip().lower()
+        if operation and operation not in COLUMN_OPERATIONS:
+            raise WebError(f"Неизвестная операция: {operation}", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            _call(_write_column_operation, project.connection, key, operation)
+        return {"ok": True, "key": key, "operation": operation}
 
     @app.post("/api/workspace/visibility", dependencies=writable)
     def workspace_visibility(

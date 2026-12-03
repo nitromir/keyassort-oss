@@ -1086,6 +1086,75 @@ def test_workspace_columns_roundtrip(client: TestClient, project_path: Path) -> 
     assert bad.status_code == 400
 
 
+def test_workspace_column_operation_aggregates(client: TestClient, project_path: Path) -> None:
+    """The per-column Σ dialog stores GrOper and aggregates group rows."""
+    group_id, _name = _group_with_phrases(project_path)
+    columns = client.get("/api/workspace/columns", params={"tab": "results"}).json()["columns"]
+    by_key = {column["key"]: column for column in columns}
+    assert by_key["P_N1"]["aggregate"] is True
+    assert by_key["P_S1"]["aggregate"] is False
+    assert by_key["P_S1"]["filterable"] is True
+    assert by_key["CountItems"]["filterable"] is False
+
+    saved = client.post(
+        "/api/workspace/column-operation", data={"key": "P_N1", "operation": "sum"}
+    )
+    assert saved.status_code == 200, saved.text
+    with KapProject(str(project_path), readonly=True) as project:
+        stored = project.connection.execute(
+            "SELECT GrOper FROM ColumnsSettings WHERE NameIn = 'P_N1'"
+        ).fetchone()
+        expected = project.connection.execute(
+            "SELECT SUM(v.P_N1) FROM ResTable r "
+            "JOIN ParValueImp v ON v.ID = r.PhraseID "
+            "WHERE r.isGroup = 0 AND r.parentID = ?",
+            (group_id,),
+        ).fetchone()[0]
+    assert stored is not None and str(stored[0]) == "sum"
+    assert expected is not None
+
+    def walk(nodes):
+        for node in nodes:
+            yield node
+            yield from walk(node.get("children") or [])
+
+    nodes = client.get("/api/workspace/tree", params={"tab": "results"}).json()["nodes"]
+    node = next(item for item in walk(nodes) if int(item["id"]) == group_id)
+    assert node["agg"]["P_N1"] == float(expected)
+
+    # Parent groups must roll their children up; the oracle shows the same
+    # subtree total on the language rows.
+    with KapProject(str(project_path), readonly=True) as project:
+        root_row = project.connection.execute(
+            "SELECT g.id FROM ResTable g WHERE g.isGroup = 1 AND g.parentID = 0 "
+            "AND EXISTS (SELECT 1 FROM ResTable c WHERE c.parentID = g.id "
+            "AND c.isGroup = 1) ORDER BY g.id LIMIT 1"
+        ).fetchone()
+        assert root_row is not None
+        root_id = int(root_row[0])
+        expected_root = project.connection.execute(
+            "WITH RECURSIVE tree(id) AS ("
+            "  SELECT id FROM ResTable WHERE id = ? AND isGroup = 1"
+            "  UNION ALL"
+            "  SELECT r.id FROM ResTable r JOIN tree t ON r.parentID = t.id "
+            "  WHERE r.isGroup = 1"
+            ") "
+            "SELECT SUM(v.P_N1) FROM ResTable r "
+            "JOIN tree t ON r.parentID = t.id "
+            "JOIN ParValueImp v ON v.ID = r.PhraseID "
+            "WHERE r.isGroup = 0",
+            (root_id,),
+        ).fetchone()[0]
+    assert expected_root is not None
+    root = next(item for item in walk(nodes) if int(item["id"]) == root_id)
+    assert root["agg"]["P_N1"] == float(expected_root)
+
+    bad = client.post(
+        "/api/workspace/column-operation", data={"key": "P_N1", "operation": "median"}
+    )
+    assert bad.status_code == 400
+
+
 def test_workspace_color(client: TestClient, project_path: Path) -> None:
     node = next(node for node in _cluster_nodes(client) if node["id"] != -1)
     response = client.post(

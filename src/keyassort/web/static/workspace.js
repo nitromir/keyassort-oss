@@ -82,7 +82,8 @@
       tabId: null,
       tabs: [],
       index: 0,
-      columns: []
+      columns: [],
+      colFilters: {}
     };
   }
 
@@ -234,7 +235,6 @@
   function widthFor(key) {
     switch (key) {
       case "CountItems": return "62px";
-      case "Sum": return "72px";
       case "P_N1": case "P_N2": return "82px";
       case "P_S1": return "78px";
       case "P_N3": return "82px";
@@ -249,7 +249,7 @@
     }
   }
   function isNumericColumn(key) {
-    return ["CountItems", "Sum", "P_N1", "P_N2", "P_N3", "P_N4", "GeoMatchesYandex",
+    return ["CountItems", "P_N1", "P_N2", "P_N3", "P_N4", "GeoMatchesYandex",
       "GeoMatchesGoogle", "CntMainPage", "strength"].indexOf(key) !== -1;
   }
   function columnLayout(tab) {
@@ -259,12 +259,17 @@
     keys.push({ key: "name", label: tab === "clusters" ? "Кластер/Фраза" : "Группа/Фраза" });
     var visible = (data.columns || []).filter(function (col) { return col.visible; })
       .sort(function (a, b) { return a.position - b.position; });
-    var hasCount = visible.some(function (col) { return col.key === "CountItems"; });
     visible.forEach(function (col) {
-      keys.push({ key: col.key, label: col.label });
-      if (col.key === "CountItems") keys.push({ key: "Sum", label: "Σ" });
+      // Σ / funnel are right-pane controls in the reference: the left pane
+      // header has neither icon.
+      keys.push({
+        key: col.key,
+        label: col.label,
+        aggregate: tab === "results" && !!col.aggregate,
+        filterable: tab === "results" && !!col.filterable,
+        operation: col.operation || ""
+      });
     });
-    if (!hasCount) keys.push({ key: "Sum", label: "Σ" });
     keys.forEach(function (item) { item.width = item.key === "name" ? "minmax(170px, 1fr)" : widthFor(item.key); });
     return { keys: keys, template: keys.map(function (item) { return item.width; }).join(" ") };
   }
@@ -275,7 +280,36 @@
     head.style.gridTemplateColumns = layout.template;
     head.textContent = "";
     layout.keys.forEach(function (col) {
-      var span = el("span", col.key === "name" ? "ka-col-name" : (isNumericColumn(col.key) ? "ka-col-num" : ""), col.label);
+      var span = el("span", col.key === "name" ? "ka-col-name" : (isNumericColumn(col.key) ? "ka-col-num" : ""));
+      if (col.aggregate || col.filterable) {
+        if (col.aggregate) {
+          var sigma = el("button", "ka-col-btn" + (col.operation ? " active" : ""), "Σ");
+          sigma.type = "button";
+          sigma.title = "Групповая операция";
+          sigma.dataset.colKey = col.key;
+          sigma.dataset.colOp = "sigma";
+          sigma.addEventListener("click", function (event) {
+            event.stopPropagation();
+            openColumnOperation(tab, col.key, sigma);
+          });
+          span.appendChild(sigma);
+        }
+        if (col.filterable) {
+          var funnel = el("button", "ka-col-btn" + (state.tabs[tab].colFilters[col.key] ? " active" : ""), "▽");
+          funnel.type = "button";
+          funnel.title = "Фильтр по столбцу";
+          funnel.dataset.colKey = col.key;
+          funnel.dataset.colOp = "filter";
+          funnel.addEventListener("click", function (event) {
+            event.stopPropagation();
+            openColumnFilter(tab, col.key, funnel);
+          });
+          span.appendChild(funnel);
+        }
+        span.appendChild(document.createTextNode(col.label));
+      } else {
+        span.textContent = col.label;
+      }
       head.appendChild(span);
     });
   }
@@ -293,6 +327,146 @@
     }
     renderHead(tab);
   }
+  /* --- per-column Σ / funnel popups ------------------------------------ */
+
+  var columnPopup = null;
+
+  function closeColumnPopup() {
+    if (columnPopup) { columnPopup.remove(); columnPopup = null; }
+  }
+
+  function columnMeta(tab, key) {
+    var columns = state.tabs[tab].columns || [];
+    for (var i = 0; i < columns.length; i += 1) {
+      if (columns[i].key === key) return columns[i];
+    }
+    return null;
+  }
+
+  function openColumnPopup(anchor, build) {
+    closeColumnPopup();
+    var box = el("div", "ka-context ka-colop");
+    build(box);
+    document.body.appendChild(box);
+    var rect = anchor.getBoundingClientRect();
+    var width = box.offsetWidth || 210;
+    box.style.left = Math.min(rect.left, window.innerWidth - width - 8) + "px";
+    box.style.top = (rect.bottom + 2) + "px";
+    columnPopup = box;
+    return box;
+  }
+
+  // The reference dialog (frmColumnGroupOperations) offers four mutually
+  // exclusive operations and OK/Cancel; "" means "no aggregate".
+  function openColumnOperation(tab, key, anchor) {
+    var meta = columnMeta(tab, key);
+    if (!meta) return;
+    openColumnPopup(anchor, function (box) {
+      box.appendChild(el("div", "ka-colop-title", meta.label));
+      var inputs = [];
+      [["sum", "Сумма"], ["avg", "Среднее"], ["min", "Минимум"], ["max", "Максимум"]]
+        .forEach(function (pair) {
+          var label = el("label", "ka-colop-row");
+          var input = document.createElement("input");
+          input.type = "checkbox";
+          input.value = pair[0];
+          input.checked = meta.operation === pair[0];
+          input.addEventListener("change", function () {
+            if (!input.checked) return;
+            inputs.forEach(function (other) { if (other !== input) other.checked = false; });
+          });
+          label.appendChild(input);
+          label.appendChild(document.createTextNode(pair[1]));
+          box.appendChild(label);
+          inputs.push(input);
+        });
+      var actions = el("div", "ka-colop-actions");
+      var ok = el("button", "ka-btn ka-btn-primary", "OK");
+      ok.type = "button";
+      var cancel = el("button", "ka-btn", "Cancel");
+      cancel.type = "button";
+      cancel.addEventListener("click", closeColumnPopup);
+      ok.addEventListener("click", async function () {
+        var chosen = inputs.filter(function (input) { return input.checked; })[0];
+        var operation = chosen ? chosen.value : "";
+        try {
+          await api("/api/workspace/column-operation", {
+            method: "POST",
+            body: formData({ key: key, operation: operation })
+          });
+          meta.operation = operation;
+          closeColumnPopup();
+          renderHead(tab);
+          await loadTree(tab, { keepSelection: true });
+          setStatus("Операция столбца «" + meta.label + "»: " +
+            (chosen ? chosen.nextSibling.textContent : "нет"));
+        } catch (err) {
+          setStatus("Ошибка: " + err.message, true);
+        }
+      });
+      actions.appendChild(ok);
+      actions.appendChild(cancel);
+      box.appendChild(actions);
+    });
+  }
+
+  // The funnel dialog of the reference was not fully driven during the
+  // oracle session; this is a practical operator+value filter kept in session
+  // state (not persisted).
+  function openColumnFilter(tab, key, anchor) {
+    var meta = columnMeta(tab, key);
+    if (!meta) return;
+    var current = state.tabs[tab].colFilters[key] || { op: "contains", value: "" };
+    openColumnPopup(anchor, function (box) {
+      box.appendChild(el("div", "ka-colop-title", meta.label));
+      var select = document.createElement("select");
+      select.className = "ka-colop-select";
+      [["contains", "содержит"], ["equals", "равно"], ["gt", "больше"],
+        ["gte", "больше или равно"], ["lt", "меньше"], ["lte", "меньше или равно"]]
+        .forEach(function (pair) {
+          var option = document.createElement("option");
+          option.value = pair[0];
+          option.textContent = pair[1];
+          select.appendChild(option);
+        });
+      select.value = current.op || "contains";
+      var input = document.createElement("input");
+      input.className = "ka-colop-input";
+      input.type = "text";
+      input.placeholder = "Значение";
+      input.value = current.value || "";
+      box.appendChild(select);
+      box.appendChild(input);
+      var actions = el("div", "ka-colop-actions");
+      var ok = el("button", "ka-btn ka-btn-primary", "OK");
+      ok.type = "button";
+      var reset = el("button", "ka-btn", "Сброс");
+      reset.type = "button";
+      reset.addEventListener("click", function () {
+        delete state.tabs[tab].colFilters[key];
+        closeColumnPopup();
+        renderHead(tab);
+        renderTab(tab);
+      });
+      ok.addEventListener("click", function () {
+        if (input.value.trim()) {
+          state.tabs[tab].colFilters[key] = { op: select.value, value: input.value.trim() };
+        } else {
+          delete state.tabs[tab].colFilters[key];
+        }
+        closeColumnPopup();
+        renderHead(tab);
+        renderTab(tab);
+        setStatus(input.value.trim()
+          ? "Фильтр столбца «" + meta.label + "» применён"
+          : "Фильтр столбца «" + meta.label + "» снят");
+      });
+      actions.appendChild(ok);
+      actions.appendChild(reset);
+      box.appendChild(actions);
+    });
+  }
+
   function paletteColor(index) {
     var num = Number(index);
     if (!isFinite(num) || num < 1 || num > state.palette.length) return "";
@@ -310,8 +484,12 @@
           return tab === "results"
             ? fmt(row.count || 0) + "/" + fmt(row.total || 0)
             : fmt(row.total || row.count || 0);
-        case "Sum": return fmtVolume(row.volume);
-        case "P_N1": return row.min_volume ? fmtVolume(row.min_volume) : "";
+        case "P_N1": case "P_N2": case "P_N3": case "P_N4": {
+          // Group cells show the Σ-dialog aggregate only; the reference leaves
+          // them empty until an operation is chosen.
+          var agg = (row.agg || {})[key];
+          return agg === undefined || agg === null ? "" : fmtNumber(agg);
+        }
         case "P_S3": return row.language || "";
         case "P_S4": return row.vertical || "";
         default: return "";
@@ -444,6 +622,33 @@
     if (ok && words > 0) ok = wordCount(text) >= words;
     return ok;
   }
+  function matchColumnValue(text, op, needle) {
+    var left = String(text === null || text === undefined ? "" : text).trim();
+    var right = String(needle || "").trim();
+    if (!right) return true;
+    if (op === "contains") return left.toLowerCase().indexOf(right.toLowerCase()) !== -1;
+    if (op === "equals") return left.toLowerCase() === right.toLowerCase();
+    var a = Number(left.replace(/\s/g, "").replace(",", "."));
+    var b = Number(right.replace(/\s/g, "").replace(",", "."));
+    if (!isFinite(a) || !isFinite(b)) return false;
+    if (op === "gt") return a > b;
+    if (op === "gte") return a >= b;
+    if (op === "lt") return a < b;
+    if (op === "lte") return a <= b;
+    return true;
+  }
+  function hasColumnFilters(tab) {
+    var filters = state.tabs[tab].colFilters || {};
+    return Object.keys(filters).some(function (key) { return filters[key].value; });
+  }
+  function columnFilterHit(tab, kind, row) {
+    var filters = state.tabs[tab].colFilters || {};
+    return Object.keys(filters).every(function (key) {
+      var filter = filters[key];
+      if (!filter || !filter.value) return true;
+      return matchColumnValue(cellText(tab, kind, row, key), filter.op, filter.value);
+    });
+  }
   function filterNodes(nodes, tab) {
     var out = [];
     var active = (state.tabs[tab].filter || "").trim() || state.tabs[tab].words;
@@ -452,9 +657,11 @@
       var children = filterNodes(node.children || [], tab);
       var bucket = state.tabs[tab].phrases.get(Number(node.id));
       var phraseHits = bucket
-        ? bucket.items.filter(function (phrase) { return matchesFilter(tab, phrase.text); })
+        ? bucket.items.filter(function (phrase) {
+            return matchesFilter(tab, phrase.text) && columnFilterHit(tab, "phrase", phrase);
+          })
         : [];
-      var self = matchesFilter(tab, node.name || "");
+      var self = matchesFilter(tab, node.name || "") && columnFilterHit(tab, "group", node);
       if (active && !matchGroupNames) self = false;
       if (!self && !children.length && !phraseHits.length) return;
       var copy = Object.assign({}, node, { children: children });
@@ -508,7 +715,8 @@
       return;
     }
     var needle = (data.filter || "").trim().toLowerCase();
-    var nodes = (needle || data.words) ? filterNodes(data.nodes, tab) : data.nodes;
+    var filtered = needle || data.words || hasColumnFilters(tab);
+    var nodes = filtered ? filterNodes(data.nodes, tab) : data.nodes;
     if (tab === "clusters") {
       // The oracle pins the virtual «НЕ СГРУППИРОВАНО» bucket above all
       // clusters; the stored SortOrder of the sentinel is not authoritative.
@@ -1507,6 +1715,7 @@
         qsa(".ka-menu").forEach(function (menu) { menu.classList.remove("open"); });
       }
       if (!event.target.closest("[data-context]")) hideMenu();
+      if (!event.target.closest(".ka-colop")) closeColumnPopup();
       if (!event.target.closest(".ka-dropdown")) {
         qsa(".ka-dropdown").forEach(function (item) { item.classList.remove("open"); });
       }

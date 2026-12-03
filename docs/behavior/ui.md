@@ -69,11 +69,31 @@ tab 2 (right) and a disabled tab 3. The workspace implements:
 
 `ColumnsSettingsByTabs` backs the checklist (`IdTab`, `NameIn`, `Visible`,
 `Position`); `ColumnsSettings` supplies the labels. The workspace manager
-shows the 14 catalogue columns (Phrase and the aggregate `Σ` are fixed), the
-pane `Σ▾` dropdown toggles the same rows, and `POST /api/workspace/columns`
-persists the selection. The colour palette writes `BackColor` 1..8 on
-`Clusters`, `Phrases` or `ResTable` (`POST /api/workspace/color`), matching
-`GlobalParams.backColor1..8`.
+shows the 14 catalogue columns, the pane `Σ▾` dropdown toggles the same rows,
+and `POST /api/workspace/columns` persists the selection. The colour palette
+writes `BackColor` 1..8 on `Clusters`, `Phrases` or `ResTable`
+(`POST /api/workspace/color`), matching `GlobalParams.backColor1..8`.
+
+### Per-column Σ and funnel (right pane)
+
+The original draws a Σ button and a funnel on the four numeric metric
+columns (`Min search volume`, `Max search volume`, `Competition index`,
+`CPC`), a funnel only on the other metric columns, and neither on the left
+pane or `кол-во`. The rule comes from `ColumnsSettings`: Σ iff
+`ColumnType = 0` and `ParamType = 'числовое'`; funnel iff `ColumnType = 0`.
+
+Σ opens `frmColumnGroupOperations` with the exact options `Сумма`,
+`Среднее`, `Минимум`, `Максимум` and `OK`/`Cancel`; the choice is stored in
+`ColumnsSettings.GrOper` and changes the group-row aggregate over the whole
+subtree (observed oracle values for a 15-phrase group: blank → 185 → 12.3 →
+0 → 100). `POST /api/workspace/column-operation` persists it, and the tree
+payload carries the rolled-up `agg` values for every group.
+
+The funnel popup could not be driven in the oracle session (clicking it only
+selected the header cell). OSS implements a practical operator+value filter
+(`содержит`, `равно`, `больше`, `больше или равно`, `меньше`, `меньше или
+равно`) over the displayed cell value; it is session state, not persisted.
+
 
 ## Control checklist
 
@@ -100,8 +120,10 @@ persists the selection. The colour palette writes `BackColor` 1..8 on
 - [x] Menu `Вид`: column manager, extended position columns (disabled: no
       position columns in the project), show hidden, expand/collapse, refresh.
 - [x] Menu `Справка`: help, update check (disabled offline), about.
-- [x] Status bar: Google/Yandex, `Собрано всего: N из M`, XMLRiver balance
-      placeholder, ready message.
+- [x] Menu bar `Файл / Сервис / Вид / Справка` above the ribbon, matching the
+      original window order.
+- [x] Status bar: Google/Yandex, `Собрано всего: N из M`, live XMLRiver
+      balance (`GET /api/workspace/balance`), ready message.
 
 ### Pane controls
 
@@ -114,7 +136,8 @@ persists the selection. The colour palette writes `BackColor` 1..8 on
       chip and reset funnel. Filtering is client-side over loaded rows;
       groups are filtered by name and loaded phrases by text.
 - [x] Column settings (`Σ▾`) and `Управление столбцами`, persisted in
-      `ColumnsSettingsByTabs`.
+      `ColumnsSettingsByTabs`; per-column Σ/funnel buttons in the right pane
+      with `GrOper` persistence and a session column filter.
 - [x] Colour palette dropdown and row context-menu swatches (`BackColor`).
 - [x] Add-to-export button (selection list + `Файл → Экспорт выделенного
       (*.csv)`) and trash/`−` delete.

@@ -316,6 +316,19 @@
 }
 .ka-grid-head span:last-child { border-right: 0; }
 .ka-col-num { text-align: right; }
+.ka-col-btn {
+  padding: 0 2px;
+  margin-right: 2px;
+  border: 0;
+  background: transparent;
+  color: #6b6b6b;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+.ka-col-btn:hover { color: #1d1d1d; }
+.ka-col-btn.active { color: #1a7f4b; font-weight: 700; }
 
 .ka-table {
   flex: 1;
@@ -577,6 +590,19 @@
   padding: 4px 6px;
 }
 .ka-context-swatches .ka-swatch { width: 20px; height: 20px; }
+
+.ka-colop { min-width: 190px; }
+.ka-colop-title { padding: 4px 8px 6px; font-weight: 600; }
+.ka-colop-row { display: flex; flex-direction: row; align-items: center; gap: 6px; padding: 3px 8px; cursor: pointer; }
+.ka-colop-row input { margin: 0; }
+.ka-colop-select, .ka-colop-input {
+  display: block;
+  width: calc(100% - 16px);
+  margin: 4px 8px;
+  font: inherit;
+}
+.ka-colop-actions { display: flex; gap: 6px; padding: 6px 8px 4px; }
+.ka-colop-actions .ka-btn { flex: 1; width: auto; }
 
 @media (max-width: 900px) {
   .ka-ribbon-btn { width: 64px; }

@@ -375,6 +375,29 @@ def test_migration_disabled_keeps_initial_assignment(tmp_path: Path) -> None:
     }
 
 
+def test_middle_migrates_to_singleton_seed(tmp_path: Path) -> None:
+    """A singleton seed is a valid migration target (oracle fx300 case).
+
+    Oracle evidence: docs/behavior/clustering.md §5.2.  The lowest-id phrase
+    ``a`` claims ``b`` in the base pass; ``c`` stays a singleton seed.  The
+    oracle then moves ``b`` to ``c`` because 7 shared URLs beat 3, and drops
+    ``a``.  Dropping singleton seeds before migration loses that move.
+    """
+    phrases = {
+        "a": [f"https://a.example/{index}" for index in range(1, 5)],
+        "b": [f"https://b.example/{index}" for index in range(1, 8)]
+        + [f"https://a.example/{index}" for index in range(1, 4)],
+        "c": [f"https://b.example/{index}" for index in range(1, 8)]
+        + [f"https://c.example/{index}" for index in range(1, 4)],
+    }
+    with _engine(tmp_path, phrases) as (engine, ids):
+        results = engine.cluster(
+            list(ids.values()), mode="middle", strength=3, migration=True
+        )
+    assert _groups(results) == {frozenset({ids["b"], ids["c"]})}
+    assert next(result for result in results).top_phrase == ids["c"]
+
+
 def test_hard_migration_merges_components(tmp_path: Path) -> None:
     phrases = {
         "c1": [f"https://one.example/{index}" for index in range(1, 7)],

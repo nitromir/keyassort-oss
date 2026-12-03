@@ -13,9 +13,10 @@ Implements the three algorithms documented for KeyAssort 3.2.5
     One central phrase per group.  A phrase joins when it shares at least
     ``strength`` URLs with that central phrase.  The original KeyAssort 3.2.5
     seeds the central phrases in ascending phrase id and claims every
-    still-unassigned phrase at the threshold; see
-    ``docs/behavior/clustering.md`` §1.4 for the oracle evidence.  Groups with
-    fewer than two members are dropped.
+    still-unassigned phrase at the threshold.  Singleton seeds stay in the
+    intermediate list because they are valid migration targets; the run drops
+    them only after migration.  See ``docs/behavior/clustering.md`` §5.2 for
+    the oracle evidence.
 ``hard``
     Common intersection.  A phrase joins only while the intersection of every
     member's URL set stays at or above ``strength``.  The original KeyAssort
@@ -52,14 +53,15 @@ listed in ``docs/dotnet-api.md`` §4.2.
 Migration (CLU-04)
 ------------------
 With ``migration=True`` the engine runs up to three post-assignment passes.
-A phrase is considered for a move to another group when its link to that
-group is strictly stronger than its link to the current one.  The link is
-the overlap with the target group's top phrase in ``middle`` mode, and the
-minimum pairwise overlap with every target member in ``hard`` mode (the
-phrase must remain clique-compatible).  Ties keep the current group, tops
-never move, and a group that loses all members is dropped.  ``soft`` mode
-ignores migration because connected components already represent the maximal
-transitive grouping.
+A phrase is considered for a move to another group when its overlap with that
+group's top is strictly stronger than its overlap with the current top.
+Middle only moves to tops that already exist; singleton seeds from the base
+pass are such tops, so the strongest partner can still become the new top
+without inventing a group.  Hard merges every pair of groups connected by an
+edge, which makes each connected component one cluster.  Ties keep the current
+group, tops never move, and a group that loses all members is dropped.
+``soft`` mode ignores migration because connected components already represent
+the maximal transitive grouping.
 
 Markers (CLU-06)
 ----------------
@@ -87,14 +89,16 @@ Divergence from the reference (calibration pending)
 The original bodies are IL-protected (``docs/audit/approach.md`` §1.3), so
 this is a specification implementation, not a port.  The write policy
 (visible scope, additive clusters, ``SortOrder=0``, sentinel, encrypted top
-phrase) is oracle-verified.  Middle now follows the original's id-order star
-partition: on a 300-phrase oracle fixture it reproduces 39 of 40 clusters and
-all 90 grouped phrases.  Known risks:
+phrase) is oracle-verified.  Middle follows the original's id-order star
+partition with singleton seeds retained as migration targets: on the full
+13,889-phrase clean fixture it reproduces 2,149 of 2,156 oracle clusters
+exactly (Jaccard 0.9987), and on the 300-phrase fixture 40 of 40.  The six
+residual groups are dense beauty/photography niches where the oracle's tie
+order is still unproven.  Known risks:
 
-* On the full 13,889-phrase fixture the id-order rule produces 1,937 clusters
-  against the oracle's 2,156.  The oracle prefers the strongest-overlap seed
-  in at least one controlled case; the exact seed-selection rule is still
-  open.  ``docs/behavior/clustering.md`` §1.4 records the counts.
+* The full 13,889-phrase fixture leaves six dense-niche groups where the
+  oracle's tie order differs; every other oracle cluster is reproduced
+  exactly.  ``docs/behavior/clustering.md`` §5.2 records the counts.
 * ``hard`` uses the common-intersection rule, verified on the designed
   fixture (pairwise 3-overlaps with a 2-URL core are rejected).
 * CLU-17 (synonyms, transliteration, close spellings) is not implemented.
@@ -837,9 +841,12 @@ class ClusterEngine:
                 if marker_ids and other in marker_ids:
                     continue
                 members.append(other)
-            if len(members) < 2 and seed not in marker_ids:
-                continue
             assigned.update(members)
+            # Oracle evidence (docs/behavior/clustering.md §5.2): singleton
+            # seeds are kept here on purpose.  They are valid migration
+            # targets; the run drops them only after migration, when they
+            # still have no member.  Dropping them earlier loses the
+            # strongest-partner promotion the oracle performs.
             groups.append(
                 _Group(
                     members=sorted(members),
@@ -954,10 +961,14 @@ class ClusterEngine:
         marker_ids: set[int],
         url_sets: dict[int, set[int]],
     ) -> None:
-        # Oracle evidence (docs/behavior/clustering.md §5.4):
-        # - Middle with migration promotes the strongest partner of a member
-        #   to a new group top and moves the member there; the old top is
-        #   dropped when it loses all members (fixture "conf"/"mig").
+        # Oracle evidence (docs/behavior/clustering.md §5.2, full clean
+        # project): Middle migration only moves a member to an *existing*
+        # group top with a strictly stronger link.  It never promotes a plain
+        # member to a new top; singleton seeds from the base pass are already
+        # in the list and serve as the promotion targets.  With that rule the
+        # 13,889-phrase oracle fixture reproduces 2,149 of 2,156 clusters
+        # exactly (Jaccard 0.9987).  Promoting arbitrary partners instead
+        # over-merges and drops the match to Jaccard 0.75.
         # - Hard with migration merges every pair of groups connected by an
         #   edge, which makes each connected component one cluster.
         if mode == "hard":
@@ -978,28 +989,18 @@ class ClusterEngine:
                 current = groups[current_index]
                 current_link = weights.get(_pair_key(phrase_id, current.top), 0)
                 best_link = current_link
-                best_partner: int | None = None
+                best_top: int | None = None
                 for count, other in adjacency.get(phrase_id, ()):
-                    if count > best_link or (
-                        count == best_link
-                        and best_partner is not None
-                        and other < best_partner
-                    ):
-                        best_link = count
-                        best_partner = other
-                if best_partner is None or best_link <= current_link:
-                    continue
-                if best_partner in assignment:
-                    target = groups[assignment[best_partner]]
-                    if target is current:
+                    if other not in group_by_top:
                         continue
-                else:
-                    # The stronger partner was unassigned: promote it to a top.
-                    target = _Group(members=[best_partner], top=best_partner, links={})
-                    groups.append(target)
-                    group_by_top[best_partner] = len(groups) - 1
-                    tops.add(best_partner)
-                    assignment[best_partner] = len(groups) - 1
+                    if count > best_link:
+                        best_link = count
+                        best_top = other
+                if best_top is None:
+                    continue
+                target = groups[group_by_top[best_top]]
+                if target is current:
+                    continue
                 current.members.remove(phrase_id)
                 current.links.pop(phrase_id, None)
                 target.members.append(phrase_id)

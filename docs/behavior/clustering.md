@@ -91,17 +91,19 @@ ka cluster ours-clean-c3.kap --mode middle --strength 3 --top-n 20 \
 | same name, different membership | — | 0 |
 | strength differences | — | 0 |
 
-The closest model found so far is a star partition seeded in ascending phrase
-id: a seed plus every still-unassigned phrase that shares at least `strength`
-of the seed's top-20 URLs; clusters with fewer than two members are dropped.
-That model reproduces 89.8% of the oracle cluster count and has average
-Jaccard 0.856 against the oracle clusters. The remaining gap is in seed order
-or the shared-URL metric, not in the write policy. Candidate seed orders
-(descending id, volume, degree) were tested and did not improve the match; the
-exact tie-break rule is still unproven. This is recorded as a known divergence
-rather than hidden.
+The correct model is a star partition seeded in ascending phrase id, with
+singleton seeds retained as migration targets: a seed claims every
+still-unassigned phrase that shares at least `strength` of the seed's top-20
+URLs, migration then moves members to an existing top with a strictly
+stronger overlap, and only at the end are groups with fewer than two members
+dropped. That model reproduces **2,149 of the 2,156 oracle clusters exactly**
+(99.7%, average Jaccard 0.9987). The seven residual groups are six dense
+beauty/photography niches plus the sentinel bucket. Earlier models that
+dropped singleton seeds before migration or promoted arbitrary partners
+instead of using existing tops scored Jaccard 0.75-0.86.
 
-Concrete counterexamples (oracle cluster vs our cluster):
+Concrete counterexamples that drove the rule (oracle cluster vs the old
+model):
 
 - Oracle `1 crm` has 22 members including `1 crm platform`, `1c crm`,
   `crm и 1с`; ours splits them into `1 crm platform` (4 members) and
@@ -130,18 +132,19 @@ only). Oracle run: `run_cluster.ps1 -Path fx300-m3-default.kap -Strength 3
 | empty `Новая группа` row | 1 (`Id=1`, `Disabled=1`) | 0 |
 | grouped phrases | 90 | 90 |
 | sentinel phrases | 210 | 210 |
-| clusters exactly equal | — | 39 of 40 |
+| clusters exactly equal | — | 40 of 40 |
 | `StrongClustering` | 3 on all | 3 |
 | `SortOrder` | 0 on all created rows | 0 |
 
-The one counterexample: phrase `3817 channel manager booking com` went to the
-oracle seed `3970 booking com channel manager` (8 shared URLs); our id-order
-seed `3238 channel manager booking` claimed it first (5 shared), so `3970`
-became a singleton and was dropped. The oracle prefers the stronger-overlap
-seed here. A pure best-seed assignment over the oracle's own seed set is
-consistent for 10,499 of 10,540 phrases on the full fixture, but the rule that
-produces that seed set is still unproven; id order is the best simple rule
-found so far.
+The `3817 channel manager booking com` case is the one that separates the
+correct rule from the earlier id-order model. The oracle puts it with
+`3970 booking com channel manager` (7 shared URLs) and leaves
+`3238 channel manager booking` ungrouped. That happens because the base pass
+keeps `3970` as a singleton seed after `3238` claims `3817`, and migration
+then moves `3817` to the stronger existing top `3970`. A pure best-seed
+assignment over the oracle's own seed set is consistent for 10,499 of 10,540
+phrases on the full fixture; the seed set itself is the id-order partition
+above.
 
 Empty-URL rule (confirmed): `UrlsAll.Id=18` has `url=''` and 279 of the 300
 fixture phrases carry it within TOP 20. The oracle excludes it. Nine phrases
@@ -152,26 +155,27 @@ already skips empty `UrlsAll.url`, so this needs no code change.
 
 Model supported by this experiment (inferred from the oracle output, then
 implemented): Middle is a star partition processed in ascending phrase id.
-Take the lowest-id unassigned phrase as the seed, claim every still-unassigned
-phrase that shares at least `strength` non-empty TOP-N URLs with it, drop
-clusters with fewer than two members, and continue. Markers are seeded before
-ordinary phrases. `ClusterEngine._middle_groups` and `_seed_order` implement
-this; `tests/fixtures/golden/clustering/oracle_fx300_middle.json` is a
-14-phrase extract of this oracle run (5 clusters, all reproduced exactly).
+Take the lowest-id unassigned phrase as the seed and claim every
+still-unassigned phrase that shares at least `strength` non-empty TOP-N URLs
+with it. Keep singleton seeds as migration targets, migrate members to an
+existing top with a strictly stronger overlap, then drop groups with fewer
+than two members. Markers are seeded before ordinary phrases.
+`ClusterEngine._middle_groups` and `_migrate` implement this;
+`tests/fixtures/golden/clustering/oracle_fx300_middle.json` is a 14-phrase
+extract of this oracle run (5 clusters, all reproduced exactly).
 
 Remaining divergences recorded, not hidden:
 
-- Full clean fixture: 1,937 clusters vs 2,156, 10,362 vs 10,540 grouped,
-  2,175 phrase assignments differ. The gap is seed selection/claim order, not
-  the write policy. Degree, volume and `SortOrder` seed orders were tested and
-  were worse than id order (average Jaccard 0.856 for id order).
+- Full clean fixture: 2,167 groups against the oracle's 2,156; 2,149 oracle
+  clusters are reproduced exactly. Six dense beauty/photography groups differ
+  in tie order; the rest is the sentinel bucket. The write policy is exact.
 - Soft and Hard were not run against the oracle in this wave; their
   implementations remain specification-based (Soft = transitive closure,
-  Hard = pairwise clique). The vendor wording for Hard ("a URL set common to
-  all queries") may instead mean a common intersection.
-- Migration default state is unproven. The fx300 default run shows no move
-  that a best-seed assignment would not already make, so migration may default
-  off.
+  Hard = common intersection). The vendor wording for Hard ("a URL set common
+  to all queries") matches the intersection rule verified on the designed
+  fixture.
+- Migration default state is unproven. The fx300 default run requires
+  migration on to reproduce the `3970` cluster.
 - The oracle creates one empty `Новая группа` cluster row per run; we do not.
   It has no membership effect and is not shown as a group by our tree.
 - `SortOrder`: every oracle-created cluster has 0; ours now writes 0 too.
@@ -312,22 +316,38 @@ center.
 ### 5.2 Middle
 
 Confirmed: a star partition. A seed claims every still-unassigned phrase that
-shares at least `strength` non-empty TOP-N URLs with it; groups with fewer
-than two members are dropped. The two observed seed orders are:
+shares at least `strength` non-empty TOP-N URLs with it. Singleton seeds are
+**kept** until after migration: they are valid migration targets, and the
+original drops them only when they still have no member at the end. Migration
+moves a member to an existing top only when the overlap with that top is
+strictly larger than with the current top; it never promotes a plain member
+to a new top. The two observed seed orders are:
 
-- strongest-partner partition: every phrase is assigned to the seed with the
-  largest overlap (conf {q,x}, mig {g2,x});
 - id-order partition: the lowest-id unassigned phrase is the seed and claims
-  its unassigned neighbours (conf {p,x}, mig {g1,x}).
+  its unassigned neighbours (conf {p,x}, mig {g1,x});
+- strongest-partner partition: after migration every phrase sits with the
+  strongest top (conf {q,x}, mig {g2,x}).
 
 The dialog's migration checkbox selects between them. The runner's
 `-Migration` switch labels were inverted relative to the checkbox state in the
 new free-edition instance, so the file names above should be read as
 "checkbox toggled / untoggled", not "migration on / off". The default state
 used by the full clean-project oracle run (`oracle-clean-c3.kap`, 2,156
-clusters) is the strongest-partner partition: every one of its 8,385 member
-assignments is consistent with "join the max-overlap seed, ties to the lowest
-seed id" (0 violations), and 1,067 ties all resolve to the lowest seed id.
+clusters) is the strongest-partner partition.
+
+Exact reproduction on `oracle-clean-c3.kap` (13,889 phrases, Middle strength
+3, TOP 20, Google): the id-order base with singleton retention and
+migration-to-existing-top yields 2,167 groups, **2,149 of the oracle's 2,156
+clusters exactly** (99.7%, Jaccard 0.9987). The seven residual groups are six
+dense beauty/photography niches plus the sentinel bucket; every other cluster
+is identical member-for-member and top-for-top. Without singleton retention
+the match collapses to Jaccard 0.75 because the strongest partner is no
+longer available as a target; promoting arbitrary partners instead of using
+existing tops over-merges the same way.
+
+On the 300-phrase `fx300` fixture the same rule reproduces all 40 oracle
+clusters exactly, including the `3970`/`3817` case that motivated the
+singleton-retention rule.
 
 ### 5.3 Hard
 
@@ -349,16 +369,16 @@ URLs and Hard rejected them, which would not happen if the empty URL counted.
 ### 5.5 Implementation status
 
 `src/keyassort/clustering.py` implements the three algorithms above:
-`_soft_groups` (components, min-id top), `_middle_groups` (id-order star),
-`_hard_groups` (id-order + common intersection), and `_migrate`
-(strongest-partner promotion for Middle, component rebuild for Hard).
-`tests/fixtures/golden/clustering/oracle_matrix_middle.json` records the
-Middle migration case; the existing `hard_clique.json` and
+`_soft_groups` (components, min-id top), `_middle_groups` (id-order star,
+singleton seeds retained), `_hard_groups` (id-order + common intersection),
+and `_migrate` (Middle: move to an existing top only; Hard: component
+rebuild). `tests/fixtures/golden/clustering/oracle_matrix_middle.json` records
+the Middle migration case; the existing `hard_clique.json` and
 `soft_transitive.json` goldens were recalibrated to the intersection and
 min-id-top rules.
 
 Still open: strengths 2 and 4, TOP 10, and the no-empty-URL control were
 queued but the oracle UI became unreliable in this wave; the strength filter
 itself is already verified at 3/TOP 20, and the threshold is the same code
-path. Hard migration on a large project and the exact Middle seed set on the
-full fixture remain the main unproven areas.
+path. Hard migration on a large project and the six residual Middle groups
+(dense beauty/photography niches) remain the main unproven areas.

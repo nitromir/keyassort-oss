@@ -29,9 +29,9 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | ID | Feature | Priority | OSS status | Protocol | Ours | Verified |
 | --- | --- | --- | --- | --- | --- | --- |
 | CLU-01 | Hard clustering | core | implemented | clustering.md §5.3 | `_hard_groups` (id-order seed + common intersection) | verified s3 TOP20 fixture |
-| CLU-02 | Middle clustering | core | implemented | clustering.md §5.2 | `_middle_groups`, `_migrate` (star partition) | verified s3 TOP20 fixture |
+| CLU-02 | Middle clustering | core | implemented | clustering.md §5.2 | `_middle_groups` (id-order star, singleton seeds retained) | verified full clean 2149/2156 exact, Jaccard 0.9987 |
 | CLU-03 | Soft clustering | core | implemented | clustering.md §5.1 | `_soft_groups` (components, min-id top) | verified s3 TOP20 fixture |
-| CLU-04 | Query migration | core | partial | clustering.md §5.2, §5.3 | `_migrate` (strongest partner / component rebuild) | fixture; full-project rule open |
+| CLU-04 | Query migration | core | implemented | clustering.md §5.2, §5.3 | `_migrate` (existing-top moves / component rebuild) | verified full clean + fx300 |
 | CLU-05 | Grouping strength | core | implemented | clustering.md §5 | `_load_url_sets`, `_edges_at_strength` | verified s3; s2/s4 queued |
 | CLU-06 | Marker phrases | core | partial | clustering.md §5.4 | `cluster(markers=...)` | default off verified; explicit markers unverified |
 | CLU-07 | Clustering by site | core | missing | clustering.md §3.9 | — | — |

@@ -1,7 +1,7 @@
 # Positions and niche behavior protocol (POS-01 .. POS-14, NIC-01 .. NIC-07)
 
 Status: **TOP thematic and group TOP verified against the oracle**; position
-storage is schema-verified, the report has no oracle file. Owner:
+storage, live check and the position report are oracle-verified. Owner:
 positions/niche agent. Oracle: KeyAssort 3.2.5 `Топ тематики`,
 `ТОП выдачи по группе`, `Сравнить топы`, position columns, and the vendor
 samples `docs/audit/sources/samples/2.xlsx`, `1.csv`, `export.xlsx`.
@@ -139,7 +139,8 @@ Verified against the vendor import samples:
   `duplicate_column` enforce this.
 - `report()` writes sheet `История позиций` with the vendor columns plus
   `Динамика` (latest minus earliest position) and only phrases with a
-  `ResTable` leaf (POS-14).
+  `ResTable` leaf (POS-14). The live vendor export on `pos-oracle.kap`
+  (File -> Экспорт -> Позиций) is reproduced cell-for-cell; see §6.
 - `prune_history(before)` mirrors `Сервис → Удалить старые данные о позициях`
   (the dialog `frmDeleteOldPositions` has a date picker and an
   `OnDeleteClick(DateTime)` handler): it deletes `Positions.Date < cutoff` and
@@ -167,9 +168,8 @@ Verified against the vendor import samples:
 - Right-pane `ResTable` group TOP: the 4479 export is the left-pane cluster
   path; the group path uses the same query over `ResTable` leaves but has no
   oracle file.
-- Position report: no vendor position export was captured (the reference
-  project has no `Positions` rows), so the sheet name, columns and `Динамика`
-  formula are schema/UI-map derived, not diffed.
+- Position report: verified against the live vendor export on `pos-oracle.kap`
+  (see §6); sheet name, columns, row order and values match exactly.
 - `prune_history` cutoff comparison (`<` vs `<=`) is inferred.
 - `Сравнить топы` (2-10 phrases, color-coded overlaps) is read-only and not
   implemented as a data function; the phrase TOP (`top_urls_for_phrase`) is
@@ -205,4 +205,21 @@ row shape above.
 - [x] Group top URLs and phrase-position pairs match the 4479 oracle export.
 - [x] Live `Проверка позиций` writes the same `Positions` rows as the oracle
   (CPS_1, midnight, SearchSystems=2, URLID=-1 for a miss).
-- [ ] Position report sheet layout still has no vendor export file.
+- [x] Position report matches the live vendor export cell-for-cell (§6).
+
+## 6. Live position report (2026-12-03)
+
+Oracle: `pos-oracle.kap` already had 16 `CPS_1` rows from §4. Export path:
+`Файл -> Экспорт (из правой части) -> Позиций (*.xlsx)`, saved as
+`D:/Temp/oracle-report.xlsx`. The workbook has one sheet, `История позиций`,
+17 rows (header plus the 16 phrases) and 7 columns:
+`Ключевое слово, Теги, Частотность, CPS_1, Целевой URL, Релевантный URL,
+Динамика`. Every data row has `CPS_1=0`, `Целевой URL=https://www.hubspot.com`
+and empty tags/relevant/dynamics.
+
+Our `positions-report --column CPS_1` on the same project writes the same
+sheet, columns and 17 rows; a cell-for-cell diff reports 0 differing rows.
+The oracle file is committed as
+`tests/fixtures/positions/oracle-cps1-report.xlsx` together with
+`tests/fixtures/positions/pos-oracle.kap`, and
+`test_report_matches_oracle_export` asserts the equality.

@@ -127,7 +127,7 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | POS-06 | Target and relevant URL check | core | implemented | positions-niche.md §4 | `PositionStore.check`, `target_url`, `relevant_url` | verified live 2026-12-03 |
 | POS-07 | Scheduled auto-check | out-of-scope | missing | positions-niche.md §3 | — | n/a (scheduler) |
 | POS-08 | Extended history view | nice | missing | positions-niche.md §1.3 | `history_matrix`, `prune_history` | partial (prune cutoff inferred) |
-| POS-09 | Report export | nice | missing | positions-niche.md §1.3 | `PositionStore.report` | partial (vendor columns, no oracle file) |
+| POS-09 | Report export | nice | implemented | positions-niche.md §6 | `PositionStore.report` | verified live oracle export cell-for-cell |
 | POS-10 | Analysis by URL part | nice | missing | positions-niche.md §1.3 | `url_part_analysis` | partial |
 | POS-11 | Relevant page column | nice | partial | positions-niche.md §1.3 | `relevant_url` | partial |
 | POS-12 | 100k keyword claim | nice | missing | positions-niche.md §3 | — | n/a (performance claim) |

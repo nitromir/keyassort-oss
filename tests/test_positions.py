@@ -537,3 +537,24 @@ def test_check_writes_oracle_position_rows(project: KapProject) -> None:
         "ORDER BY id DESC LIMIT 1"
     ).fetchone()
     assert tuple(missing) == (0, -1)
+
+
+def test_report_matches_oracle_export(tmp_path: Path) -> None:
+    """The vendor's «Позиций (*.xlsx)» export is reproduced cell-for-cell.
+
+    Fixture: ``pos-oracle.kap`` with 16 ``CPS_1`` rows produced by the
+    KeyAssort 3.2.5 position check; ``oracle-cps1-report.xlsx`` is the file the
+    vendor exported from that project (File -> Экспорт -> Позиций).
+    """
+    openpyxl = pytest.importorskip("openpyxl")
+    fixture = Path(__file__).parent / "fixtures" / "positions"
+    with KapProject(fixture / "pos-oracle.kap") as project:
+        output = tmp_path / "report.xlsx"
+        assert PositionStore(project).report(output, ["CPS_1"]) == 16
+
+    def rows(path: Path) -> list[tuple[object, ...]]:
+        workbook = openpyxl.load_workbook(path, data_only=True)
+        sheet = workbook["История позиций"]
+        return [tuple(row) for row in sheet.iter_rows(values_only=True)]
+
+    assert rows(output) == rows(fixture / "oracle-cps1-report.xlsx")

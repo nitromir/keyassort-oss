@@ -643,11 +643,49 @@ def test_settings_save(client: TestClient, project_path: Path) -> None:
         "OSS.ClusteringStrength": "5",
         "OSS.TopN": "25",
         "OSS.Migration": "1",
+        "OSS.ClusteringSite": "0",
+        "OSS.ClusteringExtendSemantic": "0",
+        "OSS.ClusteringMarkers": "0",
+        "OSS.ClusteringExcludeYandexServices": "0",
+        "OSS.ClusteringExcludeMainPages": "0",
+        "OSS.ClusteringExcludeNPS": "0",
+        "OSS.ClusteringExcludeSpectr": "0",
+        "OSS.ClusteringExcludeNewResults": "0",
+        "OSS.ClusteringExcludeListUrls": "0",
+        "OSS.ClusteringCustomUrls": "",
     }
     page = client.get("/settings").text
     assert 'value="5"' in page
     assert 'value="25"' in page
     assert "checked" in page
+
+
+def test_settings_save_preserves_clustering_extras(
+    client: TestClient, project_path: Path
+) -> None:
+    client.post(
+        "/api/workspace/settings",
+        data={
+            "mode": "middle",
+            "strength": "3",
+            "top_n": "10",
+            "migration": "1",
+            "site_clustering": "1",
+            "use_markers": "1",
+            "custom_urls": "keep.example",
+        },
+    )
+    client.post(
+        "/settings",
+        data={"mode": "soft", "strength": "4", "top_n": "30", "migration": ""},
+        follow_redirects=True,
+    )
+    props = _properties(project_path)
+    assert props["OSS.ClusteringMode"] == "soft"
+    assert props["OSS.ClusteringStrength"] == "4"
+    assert props["OSS.ClusteringSite"] == "1"
+    assert props["OSS.ClusteringMarkers"] == "1"
+    assert props["OSS.ClusteringCustomUrls"] == "keep.example"
 
 
 def test_settings_rejects_invalid(client: TestClient, project_path: Path) -> None:
@@ -1065,6 +1103,77 @@ def test_workspace_settings_json(client: TestClient, project_path: Path) -> None
     read = client.get("/api/workspace/settings").json()
     assert read["clustering"]["mode"] == "hard"
     assert read["properties"]["URLRelevantPage"] == "example.com"
+
+
+def test_workspace_settings_clustering_extras(
+    client: TestClient, project_path: Path
+) -> None:
+    response = client.post(
+        "/api/workspace/settings",
+        data={
+            "mode": "middle",
+            "strength": "3",
+            "top_n": "10",
+            "migration": "1",
+            "site_clustering": "1",
+            "extend_semantic": "1",
+            "use_markers": "1",
+            "exclude_yandex_services": "1",
+            "exclude_main_pages": "1",
+            "exclude_nps": "1",
+            "exclude_spectr": "1",
+            "exclude_new_results": "1",
+            "exclude_list_urls": "1",
+            "custom_urls": "example.com\n# comment\n\nshop.example/sale\n",
+        },
+    )
+    assert response.status_code == 200, response.text
+    props = _properties(project_path)
+    assert props["OSS.ClusteringSite"] == "1"
+    assert props["OSS.ClusteringExtendSemantic"] == "1"
+    assert props["OSS.ClusteringMarkers"] == "1"
+    assert props["OSS.ClusteringExcludeYandexServices"] == "1"
+    assert props["OSS.ClusteringExcludeMainPages"] == "1"
+    assert props["OSS.ClusteringExcludeNPS"] == "1"
+    assert props["OSS.ClusteringExcludeSpectr"] == "1"
+    assert props["OSS.ClusteringExcludeNewResults"] == "1"
+    assert props["OSS.ClusteringExcludeListUrls"] == "1"
+    assert props["OSS.ClusteringCustomUrls"] == "example.com\n# comment\nshop.example/sale"
+
+    read = client.get("/api/workspace/settings").json()["clustering"]
+    assert read["site_clustering"] is True
+    assert read["extend_semantic"] is True
+    assert read["use_markers"] is True
+    assert read["exclude_list_urls"] is True
+    assert read["custom_urls"] == "example.com\n# comment\nshop.example/sale"
+
+
+def test_workspace_marker_toggle(client: TestClient, project_path: Path) -> None:
+    with KapProject(str(project_path), readonly=True) as project:
+        phrase_id = int(
+            project.connection.execute("SELECT Id FROM Phrases LIMIT 1").fetchone()[0]
+        )
+    first = client.post("/api/workspace/marker", data={"phrase_id": str(phrase_id)})
+    assert first.status_code == 200, first.text
+    assert first.json()["marker"] is True
+    with KapProject(str(project_path), readonly=True) as project:
+        assert (
+            project.connection.execute(
+                "SELECT Marker FROM Phrases WHERE Id = ?", (phrase_id,)
+            ).fetchone()[0]
+            == 1
+        )
+    second = client.post(
+        "/api/workspace/marker",
+        data={"phrase_id": str(phrase_id), "value": "0"},
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["marker"] is False
+
+
+def test_workspace_marker_unknown_phrase(client: TestClient) -> None:
+    response = client.post("/api/workspace/marker", data={"phrase_id": "999999999"})
+    assert response.status_code == 404
 
 
 def test_workspace_find_and_replace(client: TestClient, project_path: Path) -> None:

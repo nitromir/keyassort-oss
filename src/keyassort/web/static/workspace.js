@@ -38,6 +38,16 @@
     clusterMode: "hard",
     clusterTop: 20,
     clusterMigration: true,
+    clusterSite: false,
+    clusterExtendSemantic: false,
+    clusterMarkers: false,
+    excludeYandexServices: false,
+    excludeMainPages: false,
+    excludeNps: false,
+    excludeSpectr: false,
+    excludeNewResults: false,
+    excludeListUrls: false,
+    customUrls: "",
     autoCollect: false,
     autoCollectTime: "00:00",
     weekdays: []
@@ -564,6 +574,23 @@
     return row;
   }
 
+  async function toggleMarker(phrase, input) {
+    try {
+      var result = await api("/api/workspace/marker", {
+        method: "POST",
+        body: formData({
+          phrase_id: phrase.phrase_id,
+          value: input.checked ? "1" : "0"
+        })
+      });
+      phrase.marker = !!result.marker;
+      input.checked = phrase.marker;
+    } catch (err) {
+      input.checked = !input.checked;
+      setStatus("Ошибка: " + err.message, true);
+    }
+  }
+
   function buildPhraseRow(tab, phrase, depth) {
     var row = el("div", "ka-row phrase ka-" + tab);
     row.dataset.kind = "phrase";
@@ -585,6 +612,18 @@
     spacer.tabIndex = -1;
     name.appendChild(spacer);
     name.appendChild(el("span", "ka-ico"));
+    if (tab === "clusters" && state.settings.clusterMarkers && phrase.phrase_id) {
+      var marker = document.createElement("input");
+      marker.type = "checkbox";
+      marker.className = "ka-marker";
+      marker.checked = !!phrase.marker;
+      marker.title = "Маркерная фраза (верх группы)";
+      marker.addEventListener("click", function (event) {
+        event.stopPropagation();
+        toggleMarker(phrase, marker);
+      });
+      name.appendChild(marker);
+    }
     var label = el("span", "ka-label", phrase.text || "");
     label.title = phrase.text || "";
     name.appendChild(label);

@@ -242,16 +242,22 @@ proven; **open** means no oracle evidence yet.
    The fx300 sentinel cases only make sense at exactly this threshold.
 5. **TOP N** — confirmed: `SprUrls.npp <= N`, engine `SearchSystem=2` for the
    Google tab. TOP 10 was not re-run; the filter is the same column.
-6. **Exclusions** — confirmed for empty URLs (`UrlsAll.url=''`). The default
-   state of `notMainPage`, `notYandexServ`, `notNPS`, `notSpectr`,
-   `notNewRes`, `prListUrls` is open; all `SprUrls` flags are 0 in the
-   reference project, and `ListUrls` only contains the empty URL, so the
-   tested runs cannot distinguish them.
+6. **Exclusions** — confirmed for empty URLs (`UrlsAll.url=''`). The
+   `notMainPage`, `notYandexServ`, `notNPS`, `notSpectr`, `notNewRes`,
+   `prListUrls` predicates are now implemented as the `@main-pages`,
+   `@yandex-services`, `@nps`, `@spectr`, `@new-results`, `@list-urls`
+   tokens; the vendor semantics are inferred from the
+   `ClusteringQuery.not*Where` names and the `SprUrls` flag columns, not yet
+   from a differential oracle run (the reference project has all flags 0).
 7. **Migration** — open: implemented as a bounded post-pass; no observable
    move in the fx300 default run.
-8. **Markers** — inferred: markers are seeded first and become tops; no
-   oracle marker run yet.
-9. **Site clustering** — open: not implemented (`idUrlSite` stays -1).
+8. **Markers** — inferred: markers are seeded first and become tops. The
+   settings checkbox is wired (`OSS.ClusteringMarkers` → `Phrases.Marker=1`
+   visible ids), but no oracle marker run exists yet.
+9. **Site clustering** — implemented: group phrases by the best-ranked URL
+   of the target site; `Clusters.idUrlSite` records that URL. The metadata
+   (`LoadForClusterizationSite`, `StCluster.IdUrlSite`) proves the output
+   shape; the target-site source is inferred (see §6).
 10. **Synonyms/transliteration** — open: CLU-17 not implemented; matching is
     pure URL-id overlap.
 11. **Ordering** — confirmed: new rows have `ParentID=0`, `SortOrder=0`,
@@ -395,3 +401,95 @@ previous clusters `Disabled = 1`, clears their members and keeps the rows;
 it does not delete them. `apply_clusters(replace=True)` now does the same.
 The new expectations are committed as
 `tests/fixtures/golden/clustering/oracle_matrix_{middle_s2,middle_s4,middle_top10,soft_s2}.json`.
+
+## 6. Settings panel and feature mapping (2026-12-03)
+
+The original «Настройки программы → Кластеризация» panel (screenshot 1069)
+contains controls that the first OSS build did not have. The port maps them
+to the vendor `SettingsDB` keys and to our project properties:
+
+| Original control | Vendor key | OSS property | Implementation |
+| --- | --- | --- | --- |
+| Сила группировки по SERP | `StrongCluster` | `OSS.ClusteringStrength` | `ClusterEngine.cluster(strength=)` |
+| Вид кластеризации Hard/Middle/Soft | `TypeCluster` | `OSS.ClusteringMode` | `mode=` |
+| Кластеризовать по TOP N | `ClusterTOP` | `OSS.TopN` | `top_n=` |
+| Кластеризация по сайту | `prSiteClustering` | `OSS.ClusteringSite` | `ClusterEngine.cluster_by_site` |
+| Миграция запросов | `Migration` | `OSS.Migration` | `migration=` |
+| Расширение семантики | `prExtendSemantic` | `OSS.ClusteringExtendSemantic` | `_expand_semantics` → `ClusterEngine.expand` |
+| Использовать маркерные фразы | `PrMarkers` | `OSS.ClusteringMarkers` | `Phrases.Marker=1` ids → `markers=` |
+| Не учитывать: Сервисы Яндекса | `notYndServ` | `OSS.ClusteringExcludeYandexServices` | `@yandex-services` |
+| Не учитывать: Главные страницы | `notMainPage` | `OSS.ClusteringExcludeMainPages` | `@main-pages` |
+| Не учитывать: НПС | `notNPS` | `OSS.ClusteringExcludeNPS` | `@nps` |
+| Не учитывать: Спектральная примесь | `notSpectr` | `OSS.ClusteringExcludeSpectr` | `@spectr` |
+| Не учитывать: Свежие результаты | `notNewRes` | `OSS.ClusteringExcludeNewResults` | `@new-results` |
+| Не учитывать: Свой список URL | `prListUrls` | `OSS.ClusteringExcludeListUrls` | `@list-urls` + `ListUrls` |
+| Свой список URL (textarea) | — | `OSS.ClusteringCustomUrls` | host/path/URL exclusion rules |
+
+«Свой список URL» is the vendor's `ListUrls` table toggle; the textarea is
+our extension for ad-hoc host/path rules. The textarea is stored verbatim
+(one rule per line, `#` comments ignored by the engine).
+
+### 6.1 Site clustering
+
+The metadata exposes `Clustering.UrlSiteCluster`,
+`LoadForClusterizationSite(clusterID, ResultPhraseClaster, ResultClasterUrl)`
+and `StCluster.IdUrlSite`. The observable output is a phrase→cluster map plus
+a cluster→URL map, so the implemented rule is: for each phrase, take the
+best-ranked URL that belongs to the target site (host or host+path prefix,
+subdomains included); group phrases sharing that URL; `idUrlSite` is the URL
+id. Groups with fewer than two phrases are dropped.
+
+**Uncertainty:** the settings dialog has no site text field. The target site
+must come from somewhere else; our caller uses the project's
+«Релевантная страница» (`URLRelevantPage`). The alternative is the URL union
+of the selected right-pane group. No oracle site-clustering run has been
+recorded yet, so this choice is inferred, not proven.
+
+The CLI exposes the same mode as `ka cluster PROJECT --site HOST_OR_PREFIX`
+(dry-run and JSON supported).
+
+### 6.2 Semantic expansion
+
+`_expand_semantics` reads the right-pane groups from `ResTable`
+(`isGroup=1`, `idTab=2`), calls `ClusterEngine.expand` with the visible
+phrase ids that are not already members, and appends each assignment to the
+matched group. `ClusterEngine.expand` matches a phrase to the group whose URL
+union has the largest overlap at or above `strength`.
+
+**Uncertainty:** the vendor `ExtendSemantic` overloads may use a different
+threshold (for example, any overlap, or a ratio) and may only consider the
+right-pane group selected in the UI. Our threshold reuses the clustering
+strength, which is the most conservative reading of the metadata. No
+differential oracle run exists for this feature yet.
+
+### 6.3 Markers
+
+The marker checkbox in the left pane writes `Phrases.Marker` through
+`POST /api/workspace/marker`; the cluster endpoint reads
+`Phrases.Marker=1 AND Visible=1` when «Использовать маркерные фразы» is on.
+The engine seeds markers first and prefers them as tops. The matrix fixture
+could not distinguish marker seeding because the default marker setting is
+off; the behavior is inferred from the `PrMarkers` name and the cleaning
+module's use of the same column.
+
+### 6.4 Exclusions
+
+The six checkboxes map to the engine's documented tokens. `@yandex-services`
+covers `yandex`-labelled hosts plus `ya.ru` and `yandex.ru`; `@main-pages`
+covers empty and `/` paths; `@nps`, `@spectr`, `@new-results` read the
+`SprUrls` flags; `@list-urls` reads `ListUrls`. The reference project has all
+flags 0 and only the empty URL in `ListUrls`, so the predicates are
+implemented from metadata and unit tests, not from a differential run.
+
+### 6.5 UI verification
+
+Browser-use run on a copy of `bozzone.kap` (`.tmp-ui/ui-test.kap`, never the
+source): the «Настройки программы → Кластеризация» panel renders all
+controls, saving writes the `OSS.Clustering*` properties, the marker column
+appears when the setting is on, clicking a marker persists
+`Phrases.Marker=1`, and a Hard run completes (`кластеров 203, фраз 624`).
+The same run found and fixed a keyword collision in `_expand_semantics`
+(`engine=` vs the positional engine object). Site clustering through the
+API with `URLRelevantPage=www.youtube.com` produced 37 clusters and 37
+non-default `idUrlSite` values.
+

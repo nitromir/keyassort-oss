@@ -239,6 +239,7 @@ class ClusterResult:
     strength: int
     evidence: dict[int, list[int]] = field(default_factory=dict)
     max_shared: int = 0
+    site_url_id: int = -1
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable representation."""
@@ -248,6 +249,7 @@ class ClusterResult:
             "top_phrase": self.top_phrase,
             "strength": self.strength,
             "max_shared": self.max_shared,
+            "site_url_id": self.site_url_id,
             "evidence": {
                 str(phrase_id): list(url_ids)
                 for phrase_id, url_ids in sorted(self.evidence.items())
@@ -403,6 +405,124 @@ class ClusterEngine:
         assigned = sum(len(result.phrase_ids) for result in results)
         self.last_stats["groups"] = len(results)
         self.last_stats["unassigned"] = max(0, len(ids) - assigned)
+        return results
+
+    def cluster_by_site(
+        self,
+        phrase_ids: Iterable[int],
+        site: str,
+        *,
+        strength: int = 3,
+        top_n: int = 10,
+        exclusions: set[str] | None = None,
+        engine: str | int | None = None,
+    ) -> list[ClusterResult]:
+        """Group phrases by the page of ``site`` that ranks for them (CLU-07).
+
+        This is the «Кластеризация по сайту» mode.  The vendor signature
+        ``LoadForClusterizationSite(clusterID, ResultPhraseClaster,
+        ResultClasterUrl)`` writes a phrase→cluster map plus a
+        cluster→URL map, and ``StCluster.IdUrlSite`` stores that URL, so the
+        observable algorithm is: for every phrase take the best-ranked URL
+        that belongs to the target site and group phrases that share that
+        URL.  The cluster top is the phrase with the best position for the
+        page; ``site_url_id`` is written to ``Clusters.idUrlSite``.
+
+        Phrases whose TOP-N URLs contain no page of the target site are
+        unassigned.  Groups with fewer than two phrases are dropped, matching
+        the other modes.
+
+        Args:
+            phrase_ids: Phrases to cluster.
+            site: Target host (``example.com``) or URL prefix
+                (``https://example.com/section``).  A bare host also matches
+                its subdomains.
+            strength: Recorded in ``StrongClustering``; site grouping itself
+                does not need a shared-URL threshold.
+            top_n: Only the first N URLs per phrase take part.
+            exclusions: URL exclusion rules; see the module docstring.
+            engine: Optional ``SearchSystem`` filter.
+
+        Returns:
+            One :class:`ClusterResult` per site page with at least two
+            phrases, each carrying ``site_url_id``.
+
+        Note:
+            The target-site source is inferred from the metadata: the vendor
+            keeps it in ``Clustering.UrlSiteCluster`` but the settings dialog
+            has no text field, so the reference likely takes it from the
+            selected right-pane group.  Our caller passes the project's
+            «Релевантная страница» value; see ``docs/behavior/clustering.md``.
+        """
+        target = (site or "").strip()
+        if not target:
+            raise ValueError("site must not be empty")
+        if "://" not in target:
+            target = "https://" + target
+        parsed_site = urlsplit(target)
+        site_host = (parsed_site.hostname or "").lower()
+        if not site_host:
+            raise ValueError(f"cannot parse site {site!r}")
+        site_path = parsed_site.path if parsed_site.path not in ("", "/") else ""
+
+        strength = _validate_strength(strength)
+        top_n = _validate_top_n(top_n)
+        engine_code = _engine_code(engine)
+        ids = sorted({int(phrase_id) for phrase_id in phrase_ids})
+        rules, list_urls = self._parse_exclusions(exclusions)
+        url_sets = self._load_url_sets(ids, top_n, rules, list_urls, engine_code)
+
+        def belongs(url: str) -> bool:
+            parts = urlsplit(url)
+            host = (parts.hostname or "").lower()
+            if host != site_host and not host.endswith("." + site_host):
+                return False
+            return not site_path or parts.path.startswith(site_path)
+
+        positions: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for row in self._serp_rows(ids, engine_code):
+            phrase_id = int(row["pid"])
+            url_id = int(row["url_id"])
+            if url_id not in url_sets.get(phrase_id, ()):
+                continue
+            if not belongs(str(row["url"] or "")):
+                continue
+            positions[phrase_id].append((int(row["npp"] or 0), url_id))
+
+        buckets: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for phrase_id, hits in positions.items():
+            npp, url_id = min(hits)
+            buckets[url_id].append((npp, phrase_id))
+
+        results: list[ClusterResult] = []
+        for url_id, members in sorted(buckets.items()):
+            if len(members) < 2:
+                continue
+            members.sort()
+            top_phrase = members[0][1]
+            results.append(
+                ClusterResult(
+                    mode="site",
+                    phrase_ids=sorted(phrase_id for _, phrase_id in members),
+                    top_phrase=top_phrase,
+                    strength=strength,
+                    evidence={
+                        phrase_id: [url_id]
+                        for _, phrase_id in members
+                        if phrase_id != top_phrase
+                    },
+                    max_shared=1,
+                    site_url_id=url_id,
+                )
+            )
+        self.last_stats = {
+            "phrases_requested": len(ids),
+            "phrases_with_urls": len(url_sets),
+            "site_pages": len(buckets),
+            "groups": len(results),
+            "unassigned": len(ids)
+            - sum(len(result.phrase_ids) for result in results),
+        }
         return results
 
     def compare_tops(
@@ -1219,10 +1339,10 @@ def apply_clusters(
             conn.execute(
                 "INSERT INTO Clusters (Id, ParentID, Name, Visible, BackColor, "
                 "PhraseID, Disabled, idUrlSite, idTab, StrongClustering, SortOrder) "
-                "VALUES (?, 0, ?, 1, -1, 0, 0, -1, 1, ?, ?)",
+                "VALUES (?, 0, ?, 1, -1, 0, 0, ?, 1, ?, ?)",
                 # Oracle evidence: every cluster created by a run has
                 # SortOrder=0; only the sentinel row has SortOrder=1.
-                (cluster_id, name, int(result.strength), 0),
+                (cluster_id, name, int(result.site_url_id), int(result.strength), 0),
             )
             inserted += 1
             for chunk in _chunks(phrase_ids, _IN_CHUNK):

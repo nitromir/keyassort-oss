@@ -351,6 +351,7 @@
 .ka-row.group .ka-num { color: #1d1d1d; }
 .ka-row .ka-name { display: flex; align-items: center; gap: 3px; padding-left: calc(var(--depth, 0) * 14px); }
 .ka-row .ka-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ka-row .ka-marker { margin: 0 2px; cursor: pointer; }
 .ka-toggle {
   width: 13px;
   height: 13px;

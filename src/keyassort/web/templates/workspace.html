@@ -506,7 +506,11 @@
                 <option value="hard">Hard</option>
               </select>
             </label>
-            <label>Кластеризовать по
+            <label class="ka-check"><input type="checkbox" data-setting="clusterSite"> Кластеризация по сайту</label>
+            <label class="ka-check"><input type="checkbox" data-setting="clusterMigration" checked> Миграция запросов</label>
+            <label class="ka-check"><input type="checkbox" data-setting="clusterExtendSemantic"> Расширение семантики</label>
+            <label class="ka-check"><input type="checkbox" data-setting="clusterMarkers"> Использовать маркерные фразы</label>
+            <label>Кластеризовать по TOP
               <select data-setting="clusterTop">
                 <option value="10">TOP 10</option>
                 <option value="20">TOP 20</option>
@@ -514,8 +518,17 @@
                 <option value="50">TOP 50</option>
               </select>
             </label>
-            <label class="ka-check"><input type="checkbox" data-setting="clusterMigration" checked> Миграция запросов</label>
-            <p class="ka-hint">Значения сохраняются в Properties проекта (OSS.Clustering*).</p>
+            <div class="ka-setting-row">Не учитывать:</div>
+            <label class="ka-check"><input type="checkbox" data-setting="excludeYandexServices"> Сервисы Яндекса</label>
+            <label class="ka-check"><input type="checkbox" data-setting="excludeMainPages"> Главные страницы</label>
+            <label class="ka-check"><input type="checkbox" data-setting="excludeNps"> НПС</label>
+            <label class="ka-check"><input type="checkbox" data-setting="excludeSpectr"> Спектральная примесь</label>
+            <label class="ka-check"><input type="checkbox" data-setting="excludeNewResults"> Свежие результаты</label>
+            <label class="ka-check"><input type="checkbox" data-setting="excludeListUrls"> Свой список URL</label>
+            <label>Свой список URL (по одному в строке)
+              <textarea data-setting="customUrls" rows="4" placeholder="example.com&#10;https://example.com/section"></textarea>
+            </label>
+            <p class="ka-hint">Значения сохраняются в Properties проекта (OSS.Clustering*). Сайт для «Кластеризации по сайту» берётся из «Релевантной страницы».</p>
           </section>
           <section data-settings-panel="autocheck" hidden>
             <label class="ka-check"><input type="checkbox" data-setting="autoCollect"> Включить автопроверку позиций</label>

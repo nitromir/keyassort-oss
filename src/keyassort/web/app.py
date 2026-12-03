@@ -70,13 +70,38 @@ SETTINGS_KEYS = {
     "strength": "OSS.ClusteringStrength",
     "top_n": "OSS.TopN",
     "migration": "OSS.Migration",
+    "site_clustering": "OSS.ClusteringSite",
+    "extend_semantic": "OSS.ClusteringExtendSemantic",
+    "use_markers": "OSS.ClusteringMarkers",
+    "exclude_yandex_services": "OSS.ClusteringExcludeYandexServices",
+    "exclude_main_pages": "OSS.ClusteringExcludeMainPages",
+    "exclude_nps": "OSS.ClusteringExcludeNPS",
+    "exclude_spectr": "OSS.ClusteringExcludeSpectr",
+    "exclude_new_results": "OSS.ClusteringExcludeNewResults",
+    "exclude_list_urls": "OSS.ClusteringExcludeListUrls",
+    "custom_urls": "OSS.ClusteringCustomUrls",
 }
 SETTINGS_DEFAULTS: dict[str, Any] = {
     "mode": "hard",
     "strength": 2,
     "top_n": 20,
     "migration": True,
+    "site_clustering": False,
+    "extend_semantic": False,
+    "use_markers": False,
+    "exclude_yandex_services": False,
+    "exclude_main_pages": False,
+    "exclude_nps": False,
+    "exclude_spectr": False,
+    "exclude_new_results": False,
+    "exclude_list_urls": False,
+    "custom_urls": "",
 }
+SETTINGS_BOOL_KEYS = tuple(
+    key
+    for key in SETTINGS_KEYS
+    if key not in ("mode", "strength", "top_n", "custom_urls")
+)
 
 
 # ---------------------------------------------------------------------------
@@ -784,8 +809,20 @@ def _workspace_phrase_rows(
                 "market": params_map.get("P_S2"),
                 "language": params_map.get("P_S3") or "",
                 "vertical": params_map.get("P_S4") or "",
+                "marker": False,
             }
         )
+    ids = [phrase["phrase_id"] for phrase in phrases if phrase["phrase_id"]]
+    if ids:
+        marks = ",".join("?" for _ in ids)
+        markers = {
+            int(row[0]): bool(row[1])
+            for row in conn.execute(
+                f"SELECT Id, Marker FROM Phrases WHERE Id IN ({marks})", ids
+            )
+        }
+        for phrase in phrases:
+            phrase["marker"] = markers.get(phrase["phrase_id"], False)
     return phrases, total
 
 
@@ -994,7 +1031,9 @@ def _read_settings(project: KapProject) -> dict[str, Any]:
     values = dict(SETTINGS_DEFAULTS)
     try:
         rows = project.connection.execute(
-            "SELECT PropertyName, PropertyValue FROM Properties WHERE PropertyName IN (?, ?, ?, ?)",
+            "SELECT PropertyName, PropertyValue FROM Properties WHERE PropertyName IN ({})".format(
+                ",".join("?" for _ in SETTINGS_KEYS)
+            ),
             tuple(SETTINGS_KEYS.values()),
         ).fetchall()
     except sqlite3.Error:
@@ -1007,22 +1046,97 @@ def _read_settings(project: KapProject) -> dict[str, Any]:
         number = _as_int(stored.get(SETTINGS_KEYS[field]), 0)
         if number >= 1:
             values[field] = number
-    migration = stored.get(SETTINGS_KEYS["migration"], "").strip().lower()
-    if migration in ("0", "1", "true", "false", "yes", "no"):
-        values["migration"] = migration in ("1", "true", "yes")
+    for field in SETTINGS_BOOL_KEYS:
+        text = stored.get(SETTINGS_KEYS[field], "").strip().lower()
+        if text in ("0", "1", "true", "false", "yes", "no"):
+            values[field] = text in ("1", "true", "yes")
+    values["custom_urls"] = stored.get(SETTINGS_KEYS["custom_urls"], "")
     return values
 
 
 def _write_settings(project: KapProject, values: Mapping[str, Any]) -> None:
     conn = project.connection
     for field, key in SETTINGS_KEYS.items():
-        value = values[field]
+        value = values.get(field, SETTINGS_DEFAULTS[field])
         text = "1" if value is True else "0" if value is False else str(value)
         conn.execute(
             "INSERT OR REPLACE INTO Properties (PropertyName, PropertyValue) VALUES (?, ?)",
             (key, text),
         )
     conn.commit()
+
+
+def _settings_exclusions(settings: Mapping[str, Any]) -> set[str]:
+    """Translate the «Не учитывать» checkboxes into engine exclusion rules."""
+    mapping = {
+        "exclude_yandex_services": "@yandex-services",
+        "exclude_main_pages": "@main-pages",
+        "exclude_nps": "@nps",
+        "exclude_spectr": "@spectr",
+        "exclude_new_results": "@new-results",
+        "exclude_list_urls": "@list-urls",
+    }
+    rules = {token for field, token in mapping.items() if settings.get(field)}
+    for line in str(settings.get("custom_urls") or "").splitlines():
+        clean = line.strip()
+        if clean and not clean.startswith("#"):
+            rules.add(clean)
+    return rules
+
+
+def _expand_semantics(
+    project: KapProject,
+    engine: ClusterEngine,
+    phrase_ids: Sequence[int],
+    *,
+    strength: int,
+    top_n: int,
+    exclusions: set[str],
+    engine_name: str | None,
+) -> int:
+    """Attach new left-pane phrases to existing right-pane groups (CLU-08).
+
+    The vendor's «Расширение семантики» is the ``ExtendSemantic`` pipeline:
+    right-pane groups are matched against left-pane phrases by URL overlap.
+    We read the right-pane group membership from ``ResTable`` and reuse
+    :meth:`ClusterEngine.expand`, then add the phrase to the matched group.
+    """
+    conn = project.connection
+    groups: dict[int, list[int]] = {}
+    for row in conn.execute("SELECT id FROM ResTable WHERE isGroup = 1 AND idTab = 2"):
+        group_id = int(row[0])
+        members = [
+            int(member[0])
+            for member in conn.execute(
+                "SELECT PhraseID FROM ResTable WHERE isGroup = 0 AND parentID = ?",
+                (group_id,),
+            )
+            if member[0]
+        ]
+        if members:
+            groups[group_id] = members
+    if not groups:
+        return 0
+    existing = {phrase_id for members in groups.values() for phrase_id in members}
+    candidates = [phrase_id for phrase_id in phrase_ids if phrase_id not in existing]
+    if not candidates:
+        return 0
+    data = engine.expand(
+        candidates,
+        groups,
+        strength=strength,
+        top_n=top_n,
+        exclusions=exclusions,
+        engine=engine_name,
+    )
+    texts = {phrase.phrase_id: phrase.text for phrase in project.phrases(limit=0)}
+    added = 0
+    for phrase_id, group_id in data["assignments"].items():
+        text = texts.get(int(phrase_id), "")
+        if text:
+            project.add_phrases(int(group_id), [text])
+            added += 1
+    return added
 
 
 # ---------------------------------------------------------------------------
@@ -1465,6 +1579,31 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             conn.commit()
         return {"ok": True, "kind": kind, "id": int(id), "visible": new_value}
 
+    @app.post("/api/workspace/marker", dependencies=writable)
+    def workspace_marker(
+        request: Request,
+        phrase_id: int = Form(...),
+        value: str = Form(""),
+    ):
+        """Set or flip ``Phrases.Marker`` for the marker-phrase column."""
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            row = conn.execute(
+                "SELECT Marker FROM Phrases WHERE Id = ?", (int(phrase_id),)
+            ).fetchone()
+            if row is None:
+                raise WebError(f"Фраза {phrase_id} не найдена", 404)
+            if value.strip() == "":
+                new_value = not bool(row[0])
+            else:
+                new_value = value.strip().lower() in ("1", "true", "on", "yes")
+            conn.execute(
+                "UPDATE Phrases SET Marker = ? WHERE Id = ?",
+                (1 if new_value else 0, int(phrase_id)),
+            )
+            conn.commit()
+        return {"ok": True, "phrase_id": int(phrase_id), "marker": new_value}
+
     @app.post("/api/workspace/color", dependencies=writable)
     def workspace_color(
         request: Request,
@@ -1817,22 +1956,68 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             ]
             if not ids:
                 return {"clusters": 0, "phrases": 0, "stats": _workspace_stats(project, "clusters")}
-            results = ClusterEngine(project).cluster(
-                ids,
-                mode=mode,
-                strength=max(1, int(strength)),
-                top_n=max(1, int(top_n)),
-                migration=str(migration).strip().lower() not in ("0", "false", "no", "off"),
-                engine=engine if engine in ("yandex", "google") else None,
-            )
+            settings = _read_settings(project)
+            exclusions = _settings_exclusions(settings)
+            markers: set[int] = set()
+            if settings.get("use_markers"):
+                markers = {
+                    int(row[0])
+                    for row in project.connection.execute(
+                        "SELECT Id FROM Phrases WHERE Marker = 1 AND Visible = 1"
+                    )
+                }
+            engine_name = engine if engine in ("yandex", "google") else None
+            strength_value = max(1, int(strength))
+            top_value = max(1, int(top_n))
+            engine_obj = ClusterEngine(project)
+            site = ""
+            if settings.get("site_clustering"):
+                row = project.connection.execute(
+                    "SELECT PropertyValue FROM Properties WHERE PropertyName = 'URLRelevantPage'"
+                ).fetchone()
+                site = str(row[0]).strip() if row else ""
+            if site:
+                results = engine_obj.cluster_by_site(
+                    ids,
+                    site,
+                    strength=strength_value,
+                    top_n=top_value,
+                    exclusions=exclusions,
+                    engine=engine_name,
+                )
+            else:
+                results = engine_obj.cluster(
+                    ids,
+                    mode=mode,
+                    strength=strength_value,
+                    top_n=top_value,
+                    migration=str(migration).strip().lower()
+                    not in ("0", "false", "no", "off"),
+                    markers=markers or None,
+                    exclusions=exclusions,
+                    engine=engine_name,
+                )
             written = apply_clusters(project, results, visible_scope=True)
+            expanded = 0
+            if settings.get("extend_semantic"):
+                expanded = _expand_semantics(
+                    project,
+                    engine_obj,
+                    ids,
+                    strength=strength_value,
+                    top_n=top_value,
+                    exclusions=exclusions,
+                    engine_name=engine_name,
+                )
             stats = _workspace_stats(project, "clusters")
             stats["groups"] = int(
                 project.connection.execute("SELECT count(*) FROM Clusters").fetchone()[0]
             )
+            stats["expanded"] = expanded
         return {
             "clusters": written["clusters"],
             "phrases": written["phrases"],
+            "expanded": expanded,
             "stats": stats,
         }
 
@@ -2336,6 +2521,16 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         strength: str = Form(""),
         top_n: str = Form(""),
         migration: str = Form(""),
+        site_clustering: str = Form(""),
+        extend_semantic: str = Form(""),
+        use_markers: str = Form(""),
+        exclude_yandex_services: str = Form(""),
+        exclude_main_pages: str = Form(""),
+        exclude_nps: str = Form(""),
+        exclude_spectr: str = Form(""),
+        exclude_new_results: str = Form(""),
+        exclude_list_urls: str = Form(""),
+        custom_urls: str | None = Form(None),
         relevant_page: str | None = Form(None),
         xmlriver_url: str | None = Form(None),
         auto_collect: str | None = Form(None),
@@ -2353,6 +2548,10 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 top_value = _as_int(top_n, 0)
                 if strength_value < 1 or top_value < 1:
                     raise WebError("Сила и TOP N должны быть целыми числами не меньше 1", 400)
+
+                def flag(value: str) -> bool:
+                    return value.strip().lower() in ("1", "on", "true", "yes")
+
                 _call(
                     _write_settings,
                     project,
@@ -2360,7 +2559,21 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                         "mode": mode,
                         "strength": strength_value,
                         "top_n": top_value,
-                        "migration": migration.strip().lower() in ("1", "on", "true", "yes"),
+                        "migration": flag(migration),
+                        "site_clustering": flag(site_clustering),
+                        "extend_semantic": flag(extend_semantic),
+                        "use_markers": flag(use_markers),
+                        "exclude_yandex_services": flag(exclude_yandex_services),
+                        "exclude_main_pages": flag(exclude_main_pages),
+                        "exclude_nps": flag(exclude_nps),
+                        "exclude_spectr": flag(exclude_spectr),
+                        "exclude_new_results": flag(exclude_new_results),
+                        "exclude_list_urls": flag(exclude_list_urls),
+                        "custom_urls": "\n".join(
+                            line.strip()
+                            for line in (custom_urls or "").splitlines()
+                            if line.strip()
+                        ),
                     },
                 )
             properties: dict[str, str] = {}
@@ -2424,14 +2637,19 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 "error",
                 "Сила кластеризации и TOP N должны быть целыми числами не меньше 1",
             )
-        values = {
-            "mode": mode,
-            "strength": strength_value,
-            "top_n": top_value,
-            "migration": migration.strip().lower() in ("1", "on", "true", "yes"),
-        }
         try:
             with _open(request.app.state.kap_path, readonly=False) as project:
+                # Keep the fields this simple form does not expose.
+                values = _read_settings(project)
+                values.update(
+                    {
+                        "mode": mode,
+                        "strength": strength_value,
+                        "top_n": top_value,
+                        "migration": migration.strip().lower()
+                        in ("1", "on", "true", "yes"),
+                    }
+                )
                 _call(_write_settings, project, values)
         except WebError as exc:
             return _redirect("/settings", "error", exc.message)

@@ -533,6 +533,56 @@ def test_top_n_includes_early_shared_urls(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# site clustering (CLU-07)
+# ---------------------------------------------------------------------------
+def test_cluster_by_site_groups_by_target_page(tmp_path: Path) -> None:
+    phrases = {
+        "a": ["https://shop.example/catalog/1", "https://other.example/x"],
+        "b": ["https://shop.example/catalog/1", "https://other.example/y"],
+        "c": ["https://shop.example/catalog/1", "https://other.example/z"],
+        "d": ["https://shop.example/catalog/2"],
+        "e": ["https://other.example/only"],
+    }
+    with _engine(tmp_path, phrases) as (engine, ids):
+        results = engine.cluster_by_site(
+            [ids["a"], ids["b"], ids["c"], ids["d"], ids["e"]], "shop.example"
+        )
+    assert len(results) == 1
+    assert results[0].phrase_ids == [ids["a"], ids["b"], ids["c"]]
+    assert results[0].site_url_id > 0
+    assert results[0].mode == "site"
+
+
+def test_cluster_by_site_path_prefix_and_subdomains(tmp_path: Path) -> None:
+    phrases = {
+        "a": ["https://shop.example/shop/1", "https://shop.example/blog/1"],
+        "b": ["https://shop.example/shop/1"],
+        "c": ["https://shop.example/blog/1"],
+        "d": ["https://shop.example/blog/1"],
+        "e": ["https://cdn.shop.example/blog/1"],
+        "f": ["https://cdn.shop.example/blog/1"],
+    }
+    with _engine(tmp_path, phrases) as (engine, ids):
+        scoped = engine.cluster_by_site(
+            list(ids.values()), "https://shop.example/shop"
+        )
+        host = engine.cluster_by_site(list(ids.values()), "shop.example")
+    assert [result.phrase_ids for result in scoped] == [[ids["a"], ids["b"]]]
+    assert _groups(host) == {
+        frozenset({ids["a"], ids["b"]}),
+        frozenset({ids["c"], ids["d"]}),
+        frozenset({ids["e"], ids["f"]}),
+    }
+
+
+def test_cluster_by_site_drops_singletons(tmp_path: Path) -> None:
+    phrases = {"a": ["https://shop.example/1"], "b": ["https://shop.example/2"]}
+    with _engine(tmp_path, phrases) as (engine, ids):
+        results = engine.cluster_by_site([ids["a"], ids["b"]], "shop.example")
+    assert results == []
+
+
+# ---------------------------------------------------------------------------
 # exclusions
 # ---------------------------------------------------------------------------
 def _shared(host: str) -> dict[str, list[str]]:

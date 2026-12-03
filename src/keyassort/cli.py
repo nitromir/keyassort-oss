@@ -535,20 +535,30 @@ def cmd_cluster(args: argparse.Namespace) -> int:
             print("no phrases with SERP data")
             return 0
         engine = ClusterEngine(project)
-        results = engine.cluster(
-            phrase_ids,
-            mode=args.mode,
-            strength=args.strength,
-            migration=not args.no_migration,
-            markers=set(args.marker),
-            top_n=args.top_n,
-            exclusions=set(args.exclude),
-            engine=args.engine,
-        )
+        if args.site:
+            results = engine.cluster_by_site(
+                phrase_ids,
+                args.site,
+                strength=args.strength,
+                top_n=args.top_n,
+                exclusions=set(args.exclude),
+                engine=args.engine,
+            )
+        else:
+            results = engine.cluster(
+                phrase_ids,
+                mode=args.mode,
+                strength=args.strength,
+                migration=not args.no_migration,
+                markers=set(args.marker),
+                top_n=args.top_n,
+                exclusions=set(args.exclude),
+                engine=args.engine,
+            )
         assigned = sum(len(result.phrase_ids) for result in results)
         if args.json:
             payload = {
-                "mode": args.mode,
+                "mode": "site" if args.site else args.mode,
                 "strength": args.strength,
                 "clusters": len(results),
                 "assigned": assigned,
@@ -1446,6 +1456,11 @@ def build_parser() -> argparse.ArgumentParser:
     cluster.add_argument("--group", type=int, default=None)
     cluster.add_argument("--marker", action="append", type=int, default=[])
     cluster.add_argument("--exclude", action="append", default=[])
+    cluster.add_argument(
+        "--site",
+        default=None,
+        help="cluster by the best-ranked URL of this host or host/path prefix",
+    )
     cluster.add_argument("--no-migration", action="store_true")
     cluster.add_argument("--append", action="store_true")
     cluster.add_argument(

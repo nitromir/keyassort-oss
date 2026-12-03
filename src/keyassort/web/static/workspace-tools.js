@@ -337,6 +337,16 @@
       state.settings.clusterStrength = clustering.strength || state.settings.clusterStrength;
       state.settings.clusterTop = clustering.top_n || state.settings.clusterTop;
       state.settings.clusterMigration = clustering.migration !== false;
+      state.settings.clusterSite = !!clustering.site_clustering;
+      state.settings.clusterExtendSemantic = !!clustering.extend_semantic;
+      state.settings.clusterMarkers = !!clustering.use_markers;
+      state.settings.excludeYandexServices = !!clustering.exclude_yandex_services;
+      state.settings.excludeMainPages = !!clustering.exclude_main_pages;
+      state.settings.excludeNps = !!clustering.exclude_nps;
+      state.settings.excludeSpectr = !!clustering.exclude_spectr;
+      state.settings.excludeNewResults = !!clustering.exclude_new_results;
+      state.settings.excludeListUrls = !!clustering.exclude_list_urls;
+      state.settings.customUrls = clustering.custom_urls || "";
       // The ribbon spinner is the «сила по умолчанию»; keep it in sync with
       // the stored project value so the clustering dialog opens with it.
       var spinner = qs("[data-strength-spinner]");
@@ -385,6 +395,16 @@
           strength: state.settings.clusterStrength,
           top_n: state.settings.clusterTop,
           migration: state.settings.clusterMigration ? "1" : "0",
+          site_clustering: state.settings.clusterSite ? "1" : "0",
+          extend_semantic: state.settings.clusterExtendSemantic ? "1" : "0",
+          use_markers: state.settings.clusterMarkers ? "1" : "0",
+          exclude_yandex_services: state.settings.excludeYandexServices ? "1" : "0",
+          exclude_main_pages: state.settings.excludeMainPages ? "1" : "0",
+          exclude_nps: state.settings.excludeNps ? "1" : "0",
+          exclude_spectr: state.settings.excludeSpectr ? "1" : "0",
+          exclude_new_results: state.settings.excludeNewResults ? "1" : "0",
+          exclude_list_urls: state.settings.excludeListUrls ? "1" : "0",
+          custom_urls: state.settings.customUrls || "",
           relevant_page: state.settings.relevantPage || "",
           xmlriver_url: state.settings.xmlriverUrl || "",
           auto_collect: state.settings.autoCollect ? "1" : "0",

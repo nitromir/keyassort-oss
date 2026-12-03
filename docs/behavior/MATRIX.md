@@ -68,7 +68,7 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | COL-14 | Concurrent collections | out-of-scope | implemented | impl | `threads=` on SERP/Wordstat | fixture |
 | COL-15 | Delayed Yandex API mode | out-of-scope | implemented | impl | `/yandex/xml` submit + `req_id` poll + base64 | fixture |
 | COL-16 | Captcha handling | out-of-scope | partial | impl | `<captcha>` raises retryable `CollectError`; no solver service | fixture |
-| COL-17 | Wordstat grouping during collection | out-of-scope | implemented | impl | `collect_wordstat_with_edges` + `write_wordstat_edges`; CLI/web wiring | fixture |
+| COL-17 | Wordstat grouping during collection | out-of-scope | implemented | impl | `collect_wordstat_with_edges` + `write_wordstat_edges`; CLI/web wiring | oracle depth-0 shape verified 2026-12-03 |
 | COL-18 | Import from SEO services | core | partial | todo | generic CSV/XLSX import, no per-service presets | `test_import_export.py` |
 
 ## IO

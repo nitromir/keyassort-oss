@@ -252,6 +252,16 @@ the previous rows of phrases it did not reach.
 `SearchSystem` is `1 = Yandex`, `2 = Google` (`serp.ENGINE_IDS`). New phrases
 created by a collection are `Visible = 1`, `Cluster = -1`.
 
+Oracle DB fill observed on `D:/Temp/ka-ui-test/pos-oracle.kap` (project written
+by KeyAssort 3.2.5): `PhrasesWordstat` has 150 rows, all with `Id = ParentId`
+(150 roots, 0 refinement edges), and every `Id`/`ParentId` resolves to a
+`Phrases` row. That is exactly the depth-0 shape our
+`CollectionWriter.write_wordstat_edges(seed, [])` writes: one self-row per
+collected seed. The vendor's SERP write policy was verified separately: it
+skips phrases that already have `SprUrls` rows for that engine, while
+`--recollect` replaces them. The position check on the same project wrote the
+16 `Positions` rows documented in `positions-niche.md` §4.
+
 ## Implementation map
 
 | ID | Behavior | Status |
@@ -290,13 +300,15 @@ No test uses the network.
 
 ## Divergences and open questions
 
-1. **Oracle DB diff is partial.** The first controlled run proved a real
-   vendor behavior: the original skips phrases that already have SERP rows
-   (`SprUrls` byte-identical after the run), while our CLI replaces them. A
-   clean oracle run needs either fresh phrases without SERP rows or the
-   vendor's re-collect option. The v3.0 window used for the second attempt
-   reported an empty Google URL despite `SettingsDB` containing it, so the URL
-   fields must be re-entered in `Настройки программы` before the next run.
+1. **Oracle DB diff is partial.** The controlled vendor runs proved two write
+   behaviors: the original skips phrases that already have SERP rows
+   (`SprUrls` byte-identical after the run) while our CLI replaces them unless
+   `--recollect` is passed, and the depth-0 `PhrasesWordstat` fill is one
+   self-row per seed (150/150 on `pos-oracle.kap`), matching our writer. A
+   full Wordstat/suggestions/questions side-by-side run on the same fresh
+   phrases is still open: the v3.0 window used for the second attempt reported
+   an empty Google URL despite `SettingsDB` containing it, so the URL fields
+   must be re-entered in `Настройки программы` before the next run.
 2. **Live SERP is non-deterministic.** Back-to-back calls return 7–10
    documents per page; compare row structure/counts and the `npp` range, not
    the exact URL list. TOP 20 = 2 pages was confirmed live.

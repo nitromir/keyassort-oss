@@ -1,0 +1,11 @@
+{
+  "popular": [
+    {"isAssociations": false, "value": "283812", "text": "crm"},
+    {"isAssociations": false, "value": "9823", "text": "crm система"},
+    {"isAssociations": false, "value": "120", "text": "crm для агентства"}
+  ],
+  "associations": [
+    {"isAssociations": true, "value": "9823", "text": "амосрм"},
+    {"isAssociations": true, "value": "5400", "text": "crm software"}
+  ]
+}

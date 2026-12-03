@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -45,9 +47,10 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Protocol
 
-from . import db
+from . import crypto, db
 from .db import KapError, transaction
 from .serp import SerpRepository
 
@@ -267,19 +270,43 @@ def _parse_serp(xml: str, limit: int) -> list[str]:
 def _parse_wordstat_payload(
     payload: str, column: str = "left"
 ) -> tuple[list[tuple[str, int]], bool]:
-    """Return ``([(phrase, frequency)], has_next_page)`` for one Wordstat page."""
+    """Return ``([(phrase, frequency)], has_next_page)`` for one Wordstat page.
+
+    Two response schemas exist:
+
+    * legacy/``/wordstat/json``: ``content.includingPhrases.items`` with
+      ``number``/``phrase`` and an explicit ``hasNextPage``;
+    * current ``/wordstat/new/json``: top-level ``popular`` (left column) and
+      ``associations`` (right column) with ``value``/``text`` and no paging
+      flag.  For that schema the next page is requested while a page returns a
+      full 50-phrase chunk (the Wordstat page size in the manual).
+    """
     container_name = _COLUMN_PREFIX.get(column, "includingPhrases")
     text = payload.lstrip()
     if text.startswith("{"):
         data = _loads(payload)
-        content = data.get("content") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            raise CollectError("unexpected Wordstat JSON")
+        if "popular" in data or "associations" in data:
+            key = "popular" if column == "left" else "associations"
+            items = data.get(key) or []
+            rows: list[tuple[str, int]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                phrase = str(item.get("text") or "").strip()
+                frequency = _to_int(item.get("value"))
+                if phrase and frequency is not None:
+                    rows.append((phrase, frequency))
+            return rows, len(rows) >= 50
+        content = data.get("content")
         if isinstance(content, list):
             content = content[0] if content else {}
         if not isinstance(content, dict):
-            content = data if isinstance(data, dict) else {}
+            content = data
         container = content.get(container_name) or {}
         items = container.get("items") if isinstance(container, dict) else []
-        rows: list[tuple[str, int]] = []
+        rows = []
         for item in items or []:
             if not isinstance(item, dict):
                 continue
@@ -544,6 +571,15 @@ class XmlRiverCollector:
         return dict(self._run(todo, worker, threads, progress))
 
     def collect_wordstat(
+        self, phrases: Iterable[str], *args: Any, **kwargs: Any
+    ) -> dict[str, int]:
+        """Return ``{phrase: frequency}`` from Wordstat.
+
+        See :meth:`collect_wordstat_with_edges` for the options.
+        """
+        return self.collect_wordstat_with_edges(phrases, *args, **kwargs)[0]
+
+    def collect_wordstat_with_edges(
         self,
         phrases: Iterable[str],
         *,
@@ -558,16 +594,18 @@ class XmlRiverCollector:
         threads: int = 1,
         skip: set[str] | None = None,
         progress: Callable[[int, int, str], None] | None = None,
-    ) -> dict[str, int]:
-        """Return ``{phrase: frequency}`` from Wordstat.
+    ) -> tuple[dict[str, int], dict[str, list[str]]]:
+        """Return ``({phrase: frequency}, {seed: [refinement, ...]})``.
 
         Depth 0 collects ``pages`` pages for each seed.  Depth 1 first collects
         all refinements of the seed and then ``pages`` pages for every
         refinement (the manual's 40 pages x 50 phrases example).  ``freq_min``
         and ``freq_max`` drop refinements outside the requested range; the
         explicitly requested seeds are always kept.  ``column`` selects the
-        left (``includingPhrases``) or right (``phrasesAssociations``) Wordstat
-        column.
+        left (``includingPhrases``/``popular``) or right
+        (``phrasesAssociations``/``associations``) Wordstat column.  The second
+        mapping is the seed -> refinement tree used for ``PhrasesWordstat``
+        (COL-17).
         """
         column_name = str(column).strip().lower()
         if column_name not in _COLUMN_PREFIX:
@@ -577,6 +615,7 @@ class XmlRiverCollector:
         todo = [phrase for phrase in seeds if phrase not in skipped]
         stops = [word for word in stop_words if word]
         result: dict[str, int] = {}
+        edges: dict[str, list[str]] = {}
         seen = set(todo)
         frontier = todo
         for _level in range(max(0, int(depth)) + 1):
@@ -585,6 +624,7 @@ class XmlRiverCollector:
 
             def worker(phrase: str) -> list[tuple[str, int]]:
                 rows: list[tuple[str, int]] = []
+                seen_rows: set[str] = set()
                 for page in range(1, max(1, int(pages)) + 1):
                     if self._cancelled.is_set():
                         break
@@ -595,26 +635,36 @@ class XmlRiverCollector:
                     page_rows, has_next = _parse_wordstat_payload(
                         payload, column_name
                     )
-                    rows.extend(page_rows)
-                    if not has_next:
+                    fresh = [
+                        item for item in page_rows if item[0] not in seen_rows
+                    ]
+                    rows.extend(fresh)
+                    seen_rows.update(item[0] for item in fresh)
+                    # The current endpoint has no hasNextPage flag and may
+                    # repeat the same page; stop when a page adds nothing.
+                    if not fresh or not has_next:
                         break
                 return rows
 
             collected = self._run(frontier, worker, threads, progress)
             next_frontier: list[str] = []
             for seed, rows in collected:
+                children: list[str] = []
                 for phrase, frequency in rows:
                     if phrase != seed:
                         if _stopped(phrase, stops):
                             continue
                         if not _in_range(frequency, freq_min, freq_max):
                             continue
+                        children.append(phrase)
                     result.setdefault(phrase, frequency)
                     if phrase not in seen:
                         seen.add(phrase)
                         next_frontier.append(phrase)
+                if children:
+                    edges[seed] = list(dict.fromkeys(children))
             frontier = next_frontier
-        return result
+        return result, edges
 
     def collect_wordstat_frequencies(
         self,
@@ -810,7 +860,7 @@ class XmlRiverCollector:
         country: str | int | None,
         device: str | None,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"query": phrase, "engine": engine, **self._auth()}
+        params: dict[str, Any] = {"query": phrase, **self._auth()}
         if region not in (None, ""):
             params["loc" if engine == "google" else "lr"] = region
         if domain:
@@ -954,6 +1004,8 @@ class XmlRiverCollector:
         if kind == "balance":
             return self._derive(_DEFAULT_ENDPOINTS["balance"])
         if kind == "wordstat":
+            if self.base_url and "wordstat" in urllib.parse.urlsplit(self.base_url).path:
+                return self.base_url
             return self._derive(_DEFAULT_ENDPOINTS["wordstat"])
         if kind == "delayed":
             return self._derive(_DEFAULT_ENDPOINTS["delayed"])
@@ -981,6 +1033,15 @@ class XmlRiverCollector:
         )
 
 
+#: Global KeyAssort settings database.  The vendor keeps the collector
+#: credentials and Wordstat defaults here, not in the project file.
+DEFAULT_SETTINGS_DB = Path(
+    os.environ.get(
+        "KEYASSORT_SETTINGS_DB",
+        Path.home() / "AppData/Local/KeyAssort/Settings/SettingsDB.db",
+    )
+)
+
 _SETTING_PROPERTIES: dict[str, tuple[str, type]] = {
     "CntTOP": ("top", int),
     "GoogleXMLDomen": ("google_domain", str),
@@ -994,12 +1055,105 @@ _SETTING_PROPERTIES: dict[str, tuple[str, type]] = {
 }
 
 
+def _top_value(value: str) -> int:
+    match = re.search(r"\d+", value or "")
+    if match is None:
+        raise ValueError(value)
+    return int(match.group(0))
+
+
+def _device_value(value: Any) -> str:
+    names = {0: "desktop", 1: "tablet", 2: "mobile"}
+    text = str(value).strip()
+    if text.isdigit():
+        return names.get(int(text), "desktop")
+    return text or "desktop"
+
+
+#: ``SettingsDB.Params`` keys written by the original settings dialog.
+_SETTING_DB: dict[str, tuple[str, Callable[[str], Any]]] = {
+    "GoogleXMLUrl": ("google_url", str),
+    "ydxXMLRiverURL": ("yandex_url", str),
+    "WordstatRiverUrl": ("wordstat_url", str),
+    "_YxmlUrl": ("delayed_url", str),
+    "GoogleXMLTop": ("google_top", _top_value),
+    "YdxTOPRiver": ("yandex_top", _top_value),
+    "WSPages": ("ws_pages", int),
+    "WSDeep": ("ws_depth", int),
+    "WSFreqMin": ("ws_freq_min", int),
+    "WSFreqMax": ("ws_freq_max", int),
+    "WRegionRiver": ("wordstat_region", str),
+    "WDevice": ("wordstat_device", str),
+    "GoogleXMLCountry": ("google_country", str),
+    "GoogleXMLDomen": ("google_domain", str),
+    "GoogleXMLLang": ("google_lang", str),
+    "GoogleXMLUULE": ("google_uule", str),
+    "ydxRegionRiver": ("yandex_region_river", str),
+    "ydxRegion": ("yandex_region", str),
+    "GoogleXMLThreads": ("threads", int),
+    "cntYdxRiverThreads": ("threads", int),
+    "SearchSystem": ("search_system", int),
+    "DevicesGoogleRiver": ("google_device", _device_value),
+    "DeviceYandexRiver": ("yandex_device", _device_value),
+}
+
+
+def _property_values(conn: Any) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    if not db.table_exists(conn, "Properties"):
+        return values
+    marks = ",".join("?" * len(_SETTING_PROPERTIES))
+    for row in conn.execute(
+        f"SELECT PropertyName, PropertyValue FROM Properties "
+        f"WHERE PropertyName IN ({marks})",
+        list(_SETTING_PROPERTIES),
+    ):
+        field, caster = _SETTING_PROPERTIES.get(str(row[0]), ("", str))
+        if not field:
+            continue
+        try:
+            values[field] = caster(row[1])
+        except (TypeError, ValueError):
+            continue
+    return values
+
+
+def _settings_db_values(settings_db: str | Path | None = None) -> dict[str, Any]:
+    path = Path(settings_db) if settings_db is not None else DEFAULT_SETTINGS_DB
+    if not path.is_file():
+        return {}
+    try:
+        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return {}
+    values: dict[str, Any] = {}
+    try:
+        rows = conn.execute("SELECT ParamName, ParamValue FROM Params").fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+    for name, raw in rows:
+        field, caster = _SETTING_DB.get(str(name), ("", str))
+        if not field:
+            continue
+        try:
+            text = crypto.decrypt_text(str(raw))
+            values[field] = caster(text)
+        except (TypeError, ValueError):
+            continue
+    return values
+
+
 @dataclass
 class CollectionSettings:
-    """Collector defaults stored in the project ``Properties`` table.
+    """Collector defaults, with the vendor's precedence.
 
-    The key names are the ones KeyAssort 3.2.5 writes in the reference project;
-    the URL itself is account state and is not stored in the project.
+    KeyAssort reads the collector credentials and Wordstat defaults from the
+    global ``SettingsDB`` (``Params`` table), while the project ``Properties``
+    only mirror a subset (TOP, domain, region, device).  :meth:`load` therefore
+    applies ``SettingsDB`` over the project properties; explicit CLI arguments
+    override both.  ``from_properties`` remains available for project-only use.
     """
 
     top: int = 20
@@ -1012,29 +1166,48 @@ class CollectionSettings:
     wordstat_region: str = ""
     wordstat_device: str = "all"
     threads: int = 10
+    google_url: str = ""
+    yandex_url: str = ""
+    wordstat_url: str = ""
+    delayed_url: str = ""
+    google_top: int = 20
+    yandex_top: int = 10
+    google_device: str = "desktop"
+    yandex_device: str = "desktop"
+    ws_pages: int = 45
+    ws_depth: int = 0
+    ws_freq_min: int = 0
+    ws_freq_max: int = 999999999
+    search_system: int = 2
 
     @classmethod
     def from_properties(cls, conn: Any) -> "CollectionSettings":
+        return cls(**_property_values(conn))
+
+    @classmethod
+    def from_settings_db(
+        cls, settings_db: str | Path | None = None
+    ) -> "CollectionSettings":
+        return cls(**_settings_db_values(settings_db))
+
+    @classmethod
+    def load(
+        cls, conn: Any | None = None, settings_db: str | Path | None = None
+    ) -> "CollectionSettings":
+        """Load settings with the vendor precedence.
+
+        Project ``Properties`` are the base; the global ``SettingsDB``
+        overrides them because that is the file the original settings dialog
+        edits.  Callers pass explicit arguments on top of this object.
+        """
         values: dict[str, Any] = {}
-        if db.table_exists(conn, "Properties"):
-            marks = ",".join("?" * len(_SETTING_PROPERTIES))
-            for row in conn.execute(
-                f"SELECT PropertyName, PropertyValue FROM Properties "
-                f"WHERE PropertyName IN ({marks})",
-                list(_SETTING_PROPERTIES),
-            ):
-                key = str(row[0])
-                field, caster = _SETTING_PROPERTIES.get(key, ("", str))
-                if not field:
-                    continue
-                try:
-                    values[field] = caster(row[1])
-                except (TypeError, ValueError):
-                    continue
+        if conn is not None:
+            values.update(_property_values(conn))
+        values.update(_settings_db_values(settings_db))
         return cls(**values)
 
     def save(self, conn: Any) -> None:
-        """Persist the known keys; other ``Properties`` rows are untouched."""
+        """Persist the project-visible keys; other ``Properties`` rows are untouched."""
         if getattr(conn, "in_transaction", False):
             self._write(conn)
             return
@@ -1097,7 +1270,7 @@ class CollectionWriter:
         """
         mapping = dict(columns or DEFAULT_FREQUENCY_COLUMNS)
         assignments: list[tuple[str, float, str, str]] = []
-        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        stamp = datetime.now().strftime("%Y-%m-%d 00:00:00")
         for kind, value in values.items():
             column = mapping.get(kind)
             if not column or not re.fullmatch(r"P_N(?:10|[1-9])", column):

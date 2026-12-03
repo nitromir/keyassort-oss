@@ -10,7 +10,7 @@ public class Win32 {
 }
 "@
 [Win32]::SetProcessDPIAware() | Out-Null
-$p = Get-Process -Id 26812
+$p = Get-Process -Id 26812 -ErrorAction SilentlyContinue; if (-not $p) { $p = Get-Process KeyAssort | Select-Object -First 1 }
 [Win32]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
 Start-Sleep -Milliseconds 300
 [Win32]::SetCursorPos($X, $Y) | Out-Null

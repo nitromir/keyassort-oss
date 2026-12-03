@@ -5,12 +5,12 @@ are read-only or disabled with an explicit reason**. Owner: UI agent.
 Oracle: KeyAssort 3.2.5 window; ours: `src/keyassort/web/**`.
 
 Evidence for this revision: browser scenarios on
-`http://127.0.0.1:8766/` against a copy of the reference project
-(`D:/Temp/ka-ui-test/bozzone.kap`) on 2026-12-02, plus `tests/test_web.py`
-(64 tests). The reference project itself gives 1,643 visible phrases / 203
-visible clusters and 12,246/462 on the right; the scratch copy used for the
-browser run had 1,615 visible clusters after the clustering agent re-ran, so
-the group number differs there while the phrase counters match the oracle.
+`http://127.0.0.1:8765/` against `D:/Temp/ka-ui-test/ui-check2.kap` on
+2026-12-03, plus `tests/test_web.py` (67 tests). The reference project itself
+gives 1,643 visible phrases / 203 visible clusters and 12,246/462 on the
+right; the scratch copy used for the browser run had 976 visible clusters
+after several clustering runs, so the group number differs there while the
+phrase counters match the oracle.
 
 ## Visible-scope rule (falsification closed)
 
@@ -39,9 +39,11 @@ Implemented in `src/keyassort/web/app.py`:
   `ResTable` leaves of the active tab.
 - `POST /api/workspace/visibility` flips `Phrases.Visible` / `Clusters.Visible`
   (the eye button). The sentinel `-1` stays visible.
-- `POST /api/workspace/cluster` clusters only `Phrases.Visible = 1` phrases;
-  it still calls `apply_clusters(..., replace=True)` until the clustering
-  agent lands the visible-scope append semantics.
+- `POST /api/workspace/cluster` clusters only `Phrases.Visible = 1` phrases
+  and writes them with `apply_clusters(..., visible_scope=True)` (additive
+  visible-scope run). The request carries `mode`, `strength`, `top_n`,
+  `engine` and `migration`; the dialog's «Миграция запросов» checkbox is
+  honoured instead of being decorative.
 
 Moving a phrase from the left pane into a right-pane group goes through
 `add_phrase`, which sets `Phrases.Visible = 0` (see `KapProject._ensure_phrase`);
@@ -163,8 +165,26 @@ persists the selection. The colour palette writes `BackColor` 1..8 on
 6. **Collection requires XMLRiver credentials** (`XMLRIVER_URL` /
    `XMLRIVER_USER` / `XMLRIVER_KEY` or `OSS.XmlRiverUrl`). Without them the
    flyout dialogs show the exact error instead of doing nothing.
-7. **Cluster write policy** still uses `apply_clusters(..., replace=True)`;
-   the clustering agent owns the visible-scope append change.
+7. **Cluster write policy** is the additive visible-scope run
+   (`apply_clusters(..., visible_scope=True)`); empty old cluster rows stay
+   visible after a re-run, so the list can grow until the clustering agent
+   changes the prune policy.
+
+## Verification (browser run, 2026-12-03, 1536x864)
+
+| Scenario | Result |
+| --- | --- |
+| Clustering dialog: Hard/Middle/Soft, strength, TOP 10/20, engine | payload `mode/strength/top_n/engine/migration`; hard run wrote 181 clusters / 451 phrases to the DB |
+| Clustering «Миграция запросов» | sent as `migration=1/0`; `migration=0` accepted by the endpoint (regression test) |
+| SERP flyout Google/Yandex/Проверка позиций | items open the collect dialog with `engine=google/yandex`; TOP/region/domain/device come from settings |
+| XMLRiver not configured | 400 with the readable message in the dialog and the status bar |
+| Suggestions/questions/Wordstat dialogs | titles, selection-based seed hidden, `ids` payload, start/cancel button, error path |
+| Positions report | a project with a position column returns name/url/TOP/region and the row count (was an `AttributeError`) |
+| Settings sections and persistence | 5 sections; `OSS.Clustering*` written to `Properties`, UI options to `localStorage`, reopen restores |
+| Columns manager | compact checklist (CSS regression test), apply persists `ColumnsSettingsByTabs` |
+| Tabs/eye/filter/context menu | create/rename/delete tab, eye hide/restore, contains/not-contains + chip + reset, menu closes after an item |
+| Assets/console | no favicon 404; no JS errors during the scenarios |
+| Layout 1536x864 / 1920x1080 | no overflow; ribbon and panes fit |
 
 ## Acceptance
 
@@ -173,7 +193,9 @@ persists the selection. The colour palette writes `BackColor` 1..8 on
   the tree), tab create/switch/rename/delete, column dropdown toggle,
   column manager (14 checks), palette colour, row context menu, flyout items,
   settings sections, compare of two phrases, export list, log, delete/move
-  dialogs, collect error path.
+  dialogs, collect error path, collect cancel, positions report.
 - `PYTHONPATH=src python -m pytest tests/test_web.py -o addopts="" -q` →
-  64 passed.
+  67 passed.
+- `node --check src/keyassort/web/static/workspace.js` and
+  `node --check src/keyassort/web/static/workspace-tools.js` → clean.
 - `ruff check src/keyassort/web/app.py tests/test_web.py` → clean.

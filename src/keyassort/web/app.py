@@ -39,7 +39,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from keyassort import crypto
 from keyassort.cleaning import CleaningTools
 from keyassort.clustering import ClusterEngine, apply_clusters
-from keyassort.collect import XmlRiverCollector
+from keyassort.collect import CollectionWriter, XmlRiverCollector
 from keyassort.kap import KapProject
 from keyassort.niche import NicheAnalysis
 from keyassort.positions import PositionStore
@@ -1527,7 +1527,14 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 total = 0
         return {
             "columns": [
-                {"name": column.name, "engine": column.engine, "created": column.created}
+                {
+                    "name": column.name,
+                    "url": column.url or column.google_domain,
+                    "top": column.top,
+                    "region": column.region_id,
+                    "language": column.language,
+                    "device": column.device,
+                }
                 for column in columns
             ],
             "total": total,
@@ -1736,24 +1743,26 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                     )
                 payload["suggestions"] = list(dict.fromkeys(suggestions))[:500]
             elif kind == "wordstat":
-                frequencies = collector.collect_wordstat(texts[0][1] if len(texts) == 1 else [t for _i, t in texts], **options)
+                frequencies, edges = collector.collect_wordstat_with_edges(
+                    texts[0][1] if len(texts) == 1 else [t for _i, t in texts],
+                    **options,
+                )
                 conn = project.connection
+                writer = CollectionWriter(project)
                 updated = 0
                 for phrase_id, phrase_text in texts:
                     if phrase_text not in frequencies:
                         continue
-                    conn.execute(
-                        "INSERT OR IGNORE INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
-                        (phrase_id, crypto.encrypt(phrase_text)),
-                    )
-                    conn.execute(
-                        "UPDATE ParValueImp SET P_N1 = ? WHERE ID = ?",
-                        (int(frequencies[phrase_text]), phrase_id),
+                    writer.write_frequencies(
+                        phrase_text, {"base": frequencies[phrase_text]}
                     )
                     updated += 1
+                for seed, children in edges.items():
+                    writer.write_wordstat_edges(seed, children)
                 conn.commit()
                 payload["updated"] = updated
                 payload["frequencies"] = frequencies
+                payload["edges"] = {seed: len(items) for seed, items in edges.items()}
             else:
                 engine_name = engine if engine in ("google", "yandex") else "google"
                 serp = collector.collect_serp(
@@ -1781,6 +1790,7 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         strength: int = Form(3),
         top_n: int = Form(10),
         engine: str = Form("google"),
+        migration: str = Form("1"),
     ):
         if mode not in ("soft", "middle", "hard"):
             raise WebError(f"Неизвестный режим кластеризации: {mode}", 400)
@@ -1801,6 +1811,7 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 mode=mode,
                 strength=max(1, int(strength)),
                 top_n=max(1, int(top_n)),
+                migration=str(migration).strip().lower() not in ("0", "false", "no", "off"),
                 engine=engine if engine in ("yandex", "google") else None,
             )
             written = apply_clusters(project, results, visible_scope=True)

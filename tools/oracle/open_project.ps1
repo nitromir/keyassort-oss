@@ -24,7 +24,7 @@ $callback = [Win32+EnumWindowsProc]{
     $sb = New-Object System.Text.StringBuilder 512
     [Win32]::GetWindowText($h, $sb, 512) | Out-Null
     $title = $sb.ToString()
-    if ($title -like "KeyAssort v 3.2.5*") { $script:hwnd = $h; return $false }
+    if ($title -like "KeyAssort v 3.*") { $script:hwnd = $h; return $false }
     return $true
 }
 [Win32]::EnumWindows($callback, [IntPtr]::Zero) | Out-Null

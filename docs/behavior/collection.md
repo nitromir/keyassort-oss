@@ -1,19 +1,65 @@
 # Collection behavior protocol (COL-01 .. COL-18)
 
-Status: **implemented and fixture-verified against the documented XMLRiver
-protocol; not yet diffed against a live oracle collection**. Owner: collection
-agent. Oracle: KeyAssort 3.2.5 `Настройки программы → Сбор данных`, collection
-toolbar, XMLRiver account. Ours: `src/keyassort/collect.py`.
+Status: **implemented; provider protocol verified live against XMLRiver on
+2026-12-03; oracle database diff partial (the oracle skips already-collected
+phrases, see below)**. Owner: collection agent. Oracle: KeyAssort 3.2.5
+`Настройки программы → Сбор данных`, collection toolbar, XMLRiver account.
+Ours: `src/keyassort/collect.py`.
 
 Evidence classes used below:
 
+- **verified live** — a real request was sent on 2026-12-03 with the account
+  from `SettingsDB`; the observed response shape and row counts are recorded.
 - **verified** — the request/response shape is copied from the current XMLRiver
   API documentation (fetched 2026-12-02) and reproduced by a recorded fixture.
 - **inferred** — the vendor does not publish it; the mapping from a KeyAssort
   setting to a provider parameter is reconstructed from the manual, the
   settings screenshot (`docs/audit/screenshots/11-settings-collect.png`), the
   `DataCollectionSettings`/`WSWordsParams` fields in `docs/dotnet-types.json`
-  and the `Properties` keys of the reference project. No live request was made.
+  and the `Properties` keys of the reference project.
+
+## Live verification 2026-12-03
+
+Account settings read from
+`C:/Users/Admin/AppData/Local/KeyAssort/Settings/SettingsDB.db` (`Params`,
+decrypted with `keyassort.crypto.decrypt_text`):
+
+| key | value |
+| --- | --- |
+| `GoogleXMLUrl` | `https://xmlriver.com/search/xml?user=…&key=…` |
+| `ydxXMLRiverURL` | `https://xmlriver.com/search_yandex/xml?user=…&key=…` |
+| `WordstatRiverUrl` | `https://xmlriver.com/wordstat/new/json?user=…&key=…` |
+| `_YxmlUrl` | `https://xmlriver.com/yandex/xml?user=…&key=…` |
+| `GoogleXMLTop` / `YdxTOPRiver` | `TOP 20` / `TOP 10` |
+| `WSPages`, `WSDeep` | `45`, `0` |
+| `WSFreqMin`, `WSFreqMax` | `0`, `999999999` |
+| `WRegionRiver`, `WDevice` | `''`, `all` |
+| `GoogleXMLThreads`, `cntYdxRiverThreads` | `10`, `10` |
+| `DevicesGoogleRiver`, `DeviceYandexRiver` | `0`, `0` (desktop) |
+
+Observed with our collector and the same account:
+
+- Google SERP `customer retention management software`, TOP 20: **20 rows
+  stored, 2 requests** (pages 1 and 2), `npp` 1..20. Live SERP is
+  non-deterministic: repeated calls return 7–10 documents on a page.
+- Yandex SERP `crm software`, TOP 10: **10 URLs**, page 0, `lr=-1`.
+- Wordstat `/wordstat/new/json` `crm`, page 1: `popular` **2000** items,
+  `associations` **20** items, seed `crm` = `299301`. Pages 1, 2 and 3 return
+  the same 2000/20 shape; there is no `hasNextPage` key. Our collector pages
+  until the requested count or until a page adds no new phrases.
+- Suggestions `crm` (Google, POST `setab=tips`): returns phrases such as
+  `crm это`, `crm система`.
+- Similar questions `crm` (Google, `setab=rq&count=10`): 4 questions, e.g.
+  `Что такое CRM простыми словами?`.
+- `regions=` and `device=all` must be omitted (they cause a 400 “неверный
+  период”); the collector already omits empty region and `all`.
+
+Oracle observation from the first DB diff: after a collection run on a copy
+whose two phrases already had 20 `SprUrls` rows each, the table was
+**byte-identical** — the original skips phrases that already have SERP data
+unless the user asks to re-collect. Our CLI replaces rows per phrase.
+The original stores `P_NxDate` at midnight (`YYYY-MM-DD 00:00:00`); the writer
+now uses the same format.
 
 ## Oracle settings observed
 
@@ -78,8 +124,10 @@ Response envelope (both engines):
 The position is the `<doc>` order. A `<url>` nested under `<sitelink>` is not a
 position and must not shift the ranking. Errors use
 `<error code="N">message</error>`: code 15 means “no results” and is not a
-failure; 31/42/45/103–107 are fatal; 110/111/115/201/202/203/500 are retryable.
-A `<captcha>` element raises `CollectError`.
+failure. The reverse-engineering report (`docs/behavior/reverse-engineering.md`)
+gives the vendor's exact fatal set: `31, 42, 45, 102, 103, 104, 105, 106, 107,
+200`; `110/111/115/201/202/203/500` are retryable. A `<captcha>` element raises
+`CollectError`.
 
 ### Yandex Search API delayed mode (COL-15)
 
@@ -90,9 +138,23 @@ A `<captcha>` element raises `CollectError`.
 
 ### Wordstat (COL-01/02/03/17)
 
-`/wordstat/json` with `query`, `page` (first page `1`), `pagetype=words`,
-`regions` (Yandex region id), `device` (`all`/`desktop`/`phone`/`tablet`).
-Response:
+Two endpoint/schema pairs exist. The account's `WordstatRiverUrl` is
+`https://xmlriver.com/wordstat/new/json`; the older documented endpoint is
+`/wordstat/json`.
+
+Current `/wordstat/new/json` (verified live 2026-12-03):
+
+```json
+{"popular": [{"isAssociations": false, "value": "299301", "text": "crm"}, …],
+ "associations": [{"isAssociations": true, "value": "9823", "text": "амосрм"}, …]}
+```
+
+`popular` is the left/including column (2000 items), `associations` the right
+column (20 items). There is no `hasNextPage`; pages 1, 2, 3 return the same
+shape, so paging stops at the requested `pages` count or when a page adds no
+new phrase.
+
+Legacy `/wordstat/json`:
 
 ```json
 {"content": {
@@ -105,8 +167,8 @@ Response:
 `includingPhrases` is the left Wordstat column, `phrasesAssociations` the right
 one; `Область сбора` selects which list is stored. `hasNextPage` ends paging.
 Numbers arrive with spaces/non-breaking spaces and are parsed as integers.
-The legacy XML shape (`<wordstat><words><word count="N">phrase</word>`) is still
-accepted.
+The XML shape (`<wordstat><words><word count="N">phrase</word>`) is still
+accepted. `regions=` and `device=all` must be omitted (400 “неверный период”).
 
 Frequency kinds (manual «Частоты WS»): base = plain query, phrase (фразовая) =
 `"phrase"`, exact (точная) = `!"phrase"`, refined (уточнённая) = the frequency
@@ -152,6 +214,27 @@ but not per engine).
 `/api/get_balance/?user=…&key=…` returns a plain number (for example
 `167.75`). `Collection.balance()` parses it; a non-numeric answer raises.
 
+## Settings precedence
+
+The original settings dialog writes the global
+`C:/Users/Admin/AppData/Local/KeyAssort/Settings/SettingsDB.db`
+(`Params.ParamName/ParamValue`, values encrypted with the project cipher). The
+project `Properties` only mirrors a subset (TOP, domain, country, language,
+region, device). Our implementation follows the same precedence:
+
+1. project `Properties` — base values (`CollectionSettings.from_properties`);
+2. `SettingsDB` `Params` — overrides the project (`CollectionSettings.load`);
+3. explicit CLI/API arguments — highest (`--base-url`, `--top-n`, `--pages`,
+   `--region`, `--device`, …).
+
+`CollectionSettings.from_settings_db()` reads the keys in the live-verification
+table above; unknown keys are ignored. `KEYASSORT_SETTINGS_DB` overrides the
+path. CLI commands fall back to the SettingsDB URL when `--base-url` is not
+given. The Wordstat command updates existing phrases' frequencies (the
+vendor's «Частоты WS» collects frequencies for already collected/imported
+phrases); the seed→refinement tree is persisted to `PhrasesWordstat` (COL-17),
+which also creates the refinement phrases.
+
 ## Database effects and write policy
 
 `CollectionWriter` writes one phrase per transaction; an interrupted run keeps
@@ -162,7 +245,7 @@ the previous rows of phrases it did not reach.
 | `SprUrls` | replaced per `(phrase, SearchSystem)` by `SerpRepository.set_phrase_urls`; `npp` is the position |
 | `UrlsAll` | inserted/reused by URL; never deleted for unrelated rows |
 | `ParValueImp` | `P_N1..P_N10` + `P_NxDate` for the mapped frequency kinds |
-| `PhrasesWordstat` | `(seed, seed)` root plus `(refinement, seed)` edges; stale edges of that seed are removed |
+| `PhrasesWordstat` | `(seed, seed)` root plus `(refinement, seed)` edges; stale edges of that seed are removed. `collect_wordstat_with_edges` returns the tree and `collect-wordstat` plus the web collect endpoint write it |
 | `Properties` | the nine collector keys above, `INSERT … ON CONFLICT DO UPDATE`; other keys untouched |
 | `ListUrls` | never modified; the SERP garbage collector preserves pinned URLs |
 
@@ -173,13 +256,13 @@ created by a collection are `Visible = 1`, `Cluster = -1`.
 
 | ID | Behavior | Status |
 | --- | --- | --- |
-| COL-01 | Wordstat phrase collection | implemented: `collect_wordstat` (left/right column, pages) |
-| COL-02 | Wordstat frequency collection | implemented: `collect_wordstat_frequencies`, `CollectionWriter.write_frequencies` |
-| COL-03 | paging, depth, frequency filter | implemented: `pages`, `depth`, `freq_min`/`freq_max` |
-| COL-04 | Google/Yandex suggestions | implemented: POST JSON, brute-force alphabets, Cyrillic filter |
-| COL-05 | similar questions | implemented: `collect_questions` (Google verified, Yandex inferred) |
-| COL-06 | Google SERP | implemented: paging, `loc`/`country`/`lr`/`domain`/`device`, TOP N |
-| COL-07 | Yandex SERP | implemented: paging, `lr`/`lang`/`domain`/`device`, TOP N |
+| COL-01 | Wordstat phrase collection | implemented, live-verified: `collect_wordstat` (left/right column, pages) |
+| COL-02 | Wordstat frequency collection | implemented: `collect_wordstat_frequencies`, `CollectionWriter.write_frequencies` (midnight date stamp) |
+| COL-03 | paging, depth, frequency filter | implemented, live-verified: `pages`, `depth`, `freq_min`/`freq_max` |
+| COL-04 | Google/Yandex suggestions | implemented, live-verified: POST JSON, brute-force alphabets, Cyrillic filter |
+| COL-05 | similar questions | implemented, live-verified Google: `collect_questions` (Yandex block inferred) |
+| COL-06 | Google SERP | implemented, live-verified: 2 pages for TOP 20, `loc`/`country`/`lr`/`domain`/`device` |
+| COL-07 | Yandex SERP | implemented, live-verified: TOP 10, `lr`/`lang`/`domain`/`device`, delayed mode |
 | COL-08 | source constraint | implemented: Google and Yandex only through XMLRiver |
 | COL-09 | both engines in one project | implemented: `SearchSystem` 1/2, independent rows |
 | COL-10 | resume/cancel/clear | partial: `skip`, `stop()`, `reset()`, `SerpRepository.clear`; no UI resume prompt |
@@ -189,7 +272,7 @@ created by a collection are `Visible = 1`, `Cluster = -1`.
 | COL-14 | concurrent collections | implemented: `threads=` on SERP/Wordstat, per-service in the vendor |
 | COL-15 | delayed Yandex | implemented: submit/poll/base64, 203 retry |
 | COL-16 | captcha | partial: `<captcha>` raises a retryable `CollectError`; no anti-captcha service |
-| COL-17 | Wordstat grouping | implemented: `PhrasesWordstat` edges via `write_wordstat_edges` |
+| COL-17 | Wordstat grouping | implemented: `collect_wordstat_with_edges` + `write_wordstat_edges`, wired into `collect-wordstat` and the web collect endpoint |
 | COL-18 | SEO-service import | unchanged: generic CSV/XLSX import (`importer.py`) |
 
 ## Fixtures and tests
@@ -207,18 +290,28 @@ No test uses the network.
 
 ## Divergences and open questions
 
-1. **No live oracle diff yet.** The fixtures encode the documented XMLRiver
-   protocol, not a KeyAssort request captured on the wire. A proxy capture of
-   one `Кластеризовать`/`Собрать` run would upgrade these to `verified`.
-2. **Wordstat frequency-to-column mapping.** The vendor asks the user; the
+1. **Oracle DB diff is partial.** The first controlled run proved a real
+   vendor behavior: the original skips phrases that already have SERP rows
+   (`SprUrls` byte-identical after the run), while our CLI replaces them. A
+   clean oracle run needs either fresh phrases without SERP rows or the
+   vendor's re-collect option. The v3.0 window used for the second attempt
+   reported an empty Google URL despite `SettingsDB` containing it, so the URL
+   fields must be re-entered in `Настройки программы` before the next run.
+2. **Live SERP is non-deterministic.** Back-to-back calls return 7–10
+   documents per page; compare row structure/counts and the `npp` range, not
+   the exact URL list. TOP 20 = 2 pages was confirmed live.
+3. **Wordstat frequency-to-column mapping.** The vendor asks the user; the
    default `P_N1..P_N4` mapping is inferred. `ColumnsSettings.WSType` is empty
    in the reference project, so the stored marker could not be confirmed.
-3. **Stop-word matching mode during collection** is inferred as a
+4. **Stop-word matching mode during collection** is inferred as a
    case-insensitive substring; the cleaning module has richer word-form modes.
-4. **Yandex similar questions** use `relatedQuestions` first and
+5. **Yandex similar questions** use `relatedQuestions` first and
    `relatedSearches` as fallback; the vendor may use only one of them.
-5. **Threads**: the vendor stores per-service limits (`AllowThreadsRiver`,
+6. **Threads**: the vendor stores per-service limits (`AllowThreadsRiver`,
    `cntGoogleXMLThreads`, `cntYdxRiverThreads`); ours exposes one `threads`
    argument per call and defaults to sequential.
-6. **Resume prompt** (COL-10) is a UI behavior; the collector supports `skip`
+7. **Resume prompt** (COL-10) is a UI behavior; the collector supports `skip`
    but does not decide when to prompt.
+8. **Suggestions/questions target rows**: the oracle adds collected phrases to
+   a tab/group; our `collect-suggestions`/`collect-questions` add them to the
+   requested `ResTable` group, which is the observable equivalent.

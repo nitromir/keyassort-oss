@@ -21,13 +21,13 @@ from typing import Any, Iterable, Sequence
 from . import __version__, crypto, formats, languages
 from .cleaning import CleaningTools
 from .clustering import ClusterEngine, apply_clusters
-from .collect import XmlRiverCollector
+from .collect import CollectionSettings, CollectionWriter, XmlRiverCollector
 from .db import CLUSTER_TAB, RESULT_TAB, KapError
 from .kap import KapProject
 from .models import Group
 from .niche import NicheAnalysis
 from .positions import PositionStore
-from .serp import SerpRepository
+from .serp import ENGINE_IDS, SerpRepository
 
 __all__ = ["build_parser", "main"]
 
@@ -117,7 +117,11 @@ def _resolve_phrase_id(
     for phrase in project.search_phrases(text, limit=20):
         if phrase.text == text:
             return phrase.phrase_id
-    return None
+    # Projects without a built FTS index still have the encrypted master row.
+    row = conn.execute(
+        "SELECT Id FROM Phrases WHERE Phrase = ? LIMIT 1", (crypto.encrypt(text),)
+    ).fetchone()
+    return int(row[0]) if row is not None else None
 
 
 # ----------------------------------------------------------------------
@@ -917,8 +921,15 @@ def cmd_export_serp_vendor(args: argparse.Namespace) -> int:
 
 
 def cmd_collect_serp(args: argparse.Namespace) -> int:
+    settings = CollectionSettings.from_settings_db()
+    base_url = args.base_url or (
+        settings.google_url if args.engine == "google" else settings.yandex_url
+    )
+    top_n = args.top_n or (
+        settings.google_top if args.engine == "google" else settings.yandex_top
+    )
     collector = XmlRiverCollector(
-        args.base_url,
+        base_url,
         user=args.user,
         key=args.key,
         proxy=args.proxy,
@@ -926,7 +937,7 @@ def cmd_collect_serp(args: argparse.Namespace) -> int:
     data = collector.collect_serp(
         args.phrase,
         args.engine,
-        args.top_n,
+        top_n,
         region=args.region,
         domain=args.domain,
         language=args.language,
@@ -936,6 +947,7 @@ def cmd_collect_serp(args: argparse.Namespace) -> int:
     skipped: list[str] = []
     with _open(args, readonly=args.dry_run) as project:
         repo = SerpRepository(project)
+        conn = project.connection
         resolve_group = None if args.dry_run else args.group
         for text, urls in data.items():
             phrase_id = _resolve_phrase_id(project, text, resolve_group)
@@ -943,6 +955,17 @@ def cmd_collect_serp(args: argparse.Namespace) -> int:
                 skipped.append(text)
                 continue
             if not args.dry_run:
+                # Oracle evidence: the vendor skips phrases that already have
+                # SERP rows for the engine unless "re-collect" is requested.
+                if not args.recollect:
+                    existing = conn.execute(
+                        "SELECT 1 FROM SprUrls WHERE id_phrase = ? AND "
+                        "SearchSystem = ? LIMIT 1",
+                        (phrase_id, ENGINE_IDS[args.engine]),
+                    ).fetchone()
+                    if existing is not None:
+                        skipped.append(text)
+                        continue
                 stored += repo.set_phrase_urls(phrase_id, args.engine, urls, args.top_n)
     print(
         f"collected {len(data)} phrases, stored {stored} SERP rows, "
@@ -954,14 +977,21 @@ def cmd_collect_serp(args: argparse.Namespace) -> int:
 
 
 def cmd_collect_wordstat(args: argparse.Namespace) -> int:
+    settings = CollectionSettings.from_settings_db()
     collector = XmlRiverCollector(
-        args.base_url,
+        args.base_url or settings.wordstat_url,
         user=args.user,
         key=args.key,
         proxy=args.proxy,
     )
-    data = collector.collect_wordstat(
-        args.phrase, region=args.region, pages=args.pages
+    data, edges = collector.collect_wordstat_with_edges(
+        args.phrase,
+        region=args.region if args.region is not None else settings.wordstat_region or None,
+        pages=args.pages or settings.ws_pages,
+        depth=args.depth if args.depth is not None else settings.ws_depth,
+        column=args.column_side,
+        freq_min=args.freq_min if args.freq_min is not None else settings.ws_freq_min,
+        freq_max=args.freq_max if args.freq_max is not None else settings.ws_freq_max,
     )
     updated = 0
     skipped: list[str] = []
@@ -973,18 +1003,24 @@ def cmd_collect_wordstat(args: argparse.Namespace) -> int:
         if args.column not in columns:
             raise KapError(f"ParValueImp has no column {args.column!r}")
         resolve_group = None if args.dry_run else args.group
+        writer = CollectionWriter(project)
         for text, frequency in data.items():
             phrase_id = _resolve_phrase_id(project, text, resolve_group)
             if phrase_id is None:
                 skipped.append(text)
                 continue
             if not args.dry_run:
-                conn.execute(
-                    f"UPDATE ParValueImp SET {args.column} = ? WHERE ID = ?",
-                    (frequency, phrase_id),
+                # Route through the writer so P_NxDate is stamped like the
+                # original does; a raw UPDATE leaves the old measurement date.
+                writer.write_frequencies(
+                    text, {"base": frequency}, columns={"base": args.column}
                 )
             updated += 1
         if not args.dry_run:
+            # COL-17: persist the seed -> refinement tree as PhrasesWordstat
+            # edges; the writer keeps the seed root and replaces stale edges.
+            for seed, children in edges.items():
+                writer.write_wordstat_edges(seed, children)
             conn.commit()
     print(
         f"collected {len(data)} frequencies, updated {updated}, "
@@ -996,8 +1032,12 @@ def cmd_collect_wordstat(args: argparse.Namespace) -> int:
 
 
 def cmd_collect_suggestions(args: argparse.Namespace) -> int:
+    settings = CollectionSettings.from_settings_db()
+    base_url = args.base_url or (
+        settings.google_url if args.engine == "google" else settings.yandex_url
+    )
     collector = XmlRiverCollector(
-        args.base_url,
+        base_url,
         user=args.user,
         key=args.key,
         proxy=args.proxy,
@@ -1017,6 +1057,44 @@ def cmd_collect_suggestions(args: argparse.Namespace) -> int:
                 project.add_phrase(args.group, text)
                 added += 1
     print(f"collected {len(suggestions)} suggestions, added {added}")
+    return 0
+
+
+def cmd_collect_questions(args: argparse.Namespace) -> int:
+    settings = CollectionSettings.from_settings_db()
+    base_url = args.base_url or (
+        settings.google_url if args.engine == "google" else settings.yandex_url
+    )
+    collector = XmlRiverCollector(
+        base_url,
+        user=args.user,
+        key=args.key,
+        proxy=args.proxy,
+    )
+    data = collector.collect_questions(
+        args.phrase,
+        args.engine,
+        region=args.region,
+        language=args.language,
+        domain=args.domain,
+        count=args.count,
+    )
+    added = 0
+    skipped: list[str] = []
+    with _open(args, readonly=args.dry_run) as project:
+        for phrase, questions in data.items():
+            phrase_id = _resolve_phrase_id(project, phrase, args.group)
+            if phrase_id is None:
+                skipped.append(phrase)
+                continue
+            if not args.dry_run:
+                for question in questions:
+                    project.add_phrase(args.group, question)
+                    added += 1
+    print(
+        f"collected {sum(len(items) for items in data.values())} questions "
+        f"for {len(data)} phrases, added {added}, skipped {len(skipped)}"
+    )
     return 0
 
 
@@ -1525,6 +1603,11 @@ def build_parser() -> argparse.ArgumentParser:
     collect_serp.add_argument("--domain", default=None)
     collect_serp.add_argument("--language", default=None)
     collect_serp.add_argument("--device", default=None)
+    collect_serp.add_argument(
+        "--recollect",
+        action="store_true",
+        help="overwrite phrases that already have SERP rows (vendor default: skip)",
+    )
     collect_serp.add_argument("--dry-run", action="store_true")
     _add_collect_common(collect_serp)
     collect_serp.set_defaults(func=cmd_collect_serp)
@@ -1536,7 +1619,15 @@ def build_parser() -> argparse.ArgumentParser:
     collect_wordstat.add_argument("--phrase", action="append", required=True)
     collect_wordstat.add_argument("--group", type=int, default=None)
     collect_wordstat.add_argument("--region", default=None)
-    collect_wordstat.add_argument("--pages", type=int, default=1)
+    collect_wordstat.add_argument(
+        "--pages", type=int, default=None, help="pages per phrase (default: SettingsDB)"
+    )
+    collect_wordstat.add_argument("--depth", type=int, default=None)
+    collect_wordstat.add_argument(
+        "--column-side", choices=("left", "right"), default="left"
+    )
+    collect_wordstat.add_argument("--freq-min", type=int, default=None)
+    collect_wordstat.add_argument("--freq-max", type=int, default=None)
     collect_wordstat.add_argument("--column", default="P_N1")
     collect_wordstat.add_argument("--dry-run", action="store_true")
     _add_collect_common(collect_wordstat)
@@ -1557,6 +1648,23 @@ def build_parser() -> argparse.ArgumentParser:
     collect_suggestions.add_argument("--dry-run", action="store_true")
     _add_collect_common(collect_suggestions)
     collect_suggestions.set_defaults(func=cmd_collect_suggestions)
+
+    collect_questions = subparsers.add_parser(
+        "collect-questions", help="collect similar questions through XMLRiver"
+    )
+    collect_questions.add_argument("project")
+    collect_questions.add_argument("--phrase", action="append", required=True)
+    collect_questions.add_argument(
+        "--engine", choices=("yandex", "google"), required=True
+    )
+    collect_questions.add_argument("--group", type=int, required=True)
+    collect_questions.add_argument("--region", default=None)
+    collect_questions.add_argument("--language", default=None)
+    collect_questions.add_argument("--domain", default=None)
+    collect_questions.add_argument("--count", type=int, default=20)
+    collect_questions.add_argument("--dry-run", action="store_true")
+    _add_collect_common(collect_questions)
+    collect_questions.set_defaults(func=cmd_collect_questions)
 
     return parser
 

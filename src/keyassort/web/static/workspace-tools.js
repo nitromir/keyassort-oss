@@ -337,6 +337,10 @@
       state.settings.clusterStrength = clustering.strength || state.settings.clusterStrength;
       state.settings.clusterTop = clustering.top_n || state.settings.clusterTop;
       state.settings.clusterMigration = clustering.migration !== false;
+      // The ribbon spinner is the «сила по умолчанию»; keep it in sync with
+      // the stored project value so the clustering dialog opens with it.
+      var spinner = qs("[data-strength-spinner]");
+      if (spinner) spinner.value = String(state.settings.clusterStrength);
       var props = payload.properties || {};
       state.settings.relevantPage = props.URLRelevantPage || state.settings.relevantPage;
       state.settings.xmlriverUrl = props["OSS.XmlRiverUrl"] || state.settings.xmlriverUrl;
@@ -371,6 +375,8 @@
     Object.assign(state.settings, values);
     KA.saveSettings();
     KA.applyTooltips();
+    var spinner = qs("[data-strength-spinner]");
+    if (spinner) spinner.value = String(state.settings.clusterStrength);
     try {
       await api("/api/workspace/settings", {
         method: "POST",
@@ -396,6 +402,11 @@
   /* --- collect / geo / compare / log / positions ---------------------- */
 
   var collectContext = { kind: "suggestions", engine: "google" };
+  var collectController = null;
+
+  function cancelCollect() {
+    if (collectController) collectController.abort();
+  }
 
   function selectedPhraseIds() {
     return KA.selectedEntries("phrase").map(function (entry) {
@@ -424,14 +435,20 @@
   }
 
   async function runCollect() {
+    if (collectController) return;
     var ids = selectedPhraseIds();
     var seed = qs("[data-collect-seed]").value.trim();
     var button = qs('[data-confirm="collect"]');
+    var cancel = qs('[data-cancel="collect"]');
+    collectController = new AbortController();
     button.disabled = true;
     button.textContent = "Сбор…";
+    if (cancel) cancel.hidden = false;
+    qs("[data-collect-result]").textContent = "Сбор выполняется…";
     try {
       var payload = await api("/api/workspace/collect", {
         method: "POST",
+        signal: collectController.signal,
         body: formData({
           kind: collectContext.kind,
           ids: ids.join(","),
@@ -470,9 +487,17 @@
         await KA.reloadBothTabs();
       }
     } catch (err) {
-      setStatus("Ошибка сбора: " + err.message, true);
-      qs("[data-collect-result]").textContent = err.message;
+      var box = qs("[data-collect-result]");
+      if (err && err.name === "AbortError") {
+        box.textContent = "Сбор отменён.";
+        setStatus("Сбор отменён");
+      } else {
+        setStatus("Ошибка сбора: " + err.message, true);
+        box.textContent = err.message;
+      }
     } finally {
+      collectController = null;
+      if (cancel) cancel.hidden = true;
       button.disabled = false;
       button.textContent = "Собрать";
     }
@@ -593,13 +618,14 @@
       if ((payload.columns || []).length) {
         var grid = el("table", "");
         var head = el("tr", "");
-        ["Столбец", "Поисковая система", "Создан"].forEach(function (label) { head.appendChild(el("th", "", label)); });
+        ["Столбец", "URL", "TOP", "Регион"].forEach(function (label) { head.appendChild(el("th", "", label)); });
         grid.appendChild(head);
         payload.columns.forEach(function (column) {
           var tr = el("tr", "");
           tr.appendChild(el("td", "", column.name));
-          tr.appendChild(el("td", "", column.engine));
-          tr.appendChild(el("td", "", column.created));
+          tr.appendChild(el("td", "", column.url || ""));
+          tr.appendChild(el("td", "", column.top ? fmt(column.top) : ""));
+          tr.appendChild(el("td", "", column.region ? fmt(column.region) : ""));
           grid.appendChild(tr);
         });
         table.appendChild(grid);
@@ -831,6 +857,9 @@
     qsa('[data-confirm="collect"]').forEach(function (button) {
       button.addEventListener("click", runCollect);
     });
+    qsa('[data-cancel="collect"]').forEach(function (button) {
+      button.addEventListener("click", cancelCollect);
+    });
     qsa('[data-confirm="find"]').forEach(function (button) {
       button.addEventListener("click", runFind);
     });
@@ -851,6 +880,9 @@
     bindFlyouts();
     bindDialogs();
     registerToolActions();
+    // Project-stored defaults (strength/mode/TOP/migration) feed the ribbon
+    // spinner and the clustering dialog, so load them with the workspace.
+    loadServerSettings();
     // Column dropdowns are filled after the first tree load.
     var timer = setInterval(function () {
       if (state.tabs.clusters.columns.length && state.tabs.results.columns.length) {

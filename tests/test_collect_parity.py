@@ -8,12 +8,14 @@ these fixtures encode is documented in ``docs/behavior/collection.md``.
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
 
 from keyassort.collect import (
+    CollectionSettings,
     CollectionWriter,
     CollectError,
     XmlRiverCollector,
@@ -198,6 +200,61 @@ def test_wordstat_depth_collects_refinements() -> None:
     assert "слон цена" in refinement_queries
 
 
+def test_wordstat_new_endpoint_schema_left_and_right() -> None:
+    transport = ScriptedTransport(
+        lambda url, params, body: fixture("wordstat_new_page1.json")
+    )
+    collector = XmlRiverCollector(
+        "https://xmlriver.com/wordstat/new/json?user=1&key=k", transport=transport
+    )
+    left = collector.collect_wordstat(["crm"])
+    assert left == {
+        "crm": 283812,
+        "crm система": 9823,
+        "crm для агентства": 120,
+    }
+    assert urlsplit(transport.calls[0][1]).path == "/wordstat/new/json"
+    assert transport.calls[0][2]["page"] == 1
+
+    right = collector.collect_wordstat(["crm"], column="right")
+    assert right == {"амосрм": 9823, "crm software": 5400}
+
+
+def test_wordstat_with_edges_writes_phrases_wordstat(project) -> None:  # type: ignore[no-untyped-def]
+    transport = ScriptedTransport(
+        lambda url, params, body: fixture("wordstat_page1.json")
+    )
+    collector = XmlRiverCollector(transport=transport)
+    frequencies, edges = collector.collect_wordstat_with_edges(["купить слона"])
+    assert frequencies["купить слона"] == 12345
+    assert edges == {
+        "купить слона": [
+            "купить слона недорого",
+            "слон цена",
+            "купить слона в москве",
+        ]
+    }
+
+    project.connection.execute(
+        "CREATE TABLE IF NOT EXISTS PhrasesWordstat "
+        "(Id INTEGER PRIMARY KEY, ParentId INTEGER NOT NULL)"
+    )
+    project.connection.commit()
+    writer = CollectionWriter(project)
+    for seed, children in edges.items():
+        writer.write_wordstat_edges(seed, children)
+
+    seed_id = writer.phrase_id("купить слона")
+    rows = project.connection.execute(
+        "SELECT Id, ParentId FROM PhrasesWordstat ORDER BY Id"
+    ).fetchall()
+    assert (seed_id, seed_id) in [tuple(row) for row in rows]
+    child_ids = {
+        writer.phrase_id(text) for text in edges["купить слона"]
+    }
+    assert child_ids <= {int(row[0]) for row in rows if int(row[1]) == seed_id}
+
+
 def test_wordstat_legacy_xml_still_parses() -> None:
     transport = ScriptedTransport(lambda url, params, body: fixture("wordstat_legacy.xml"))
     collector = XmlRiverCollector(transport=transport)
@@ -306,7 +363,7 @@ def test_suggestion_variants_space_and_start() -> None:
 
 def test_similar_questions_google_and_yandex() -> None:
     def handler(url: str, params: dict[str, object], body: str | None) -> str:
-        if params.get("engine") == "yandex":
+        if urlsplit(url).path == "/search_yandex/xml":
             return fixture("questions_yandex.xml")
         return fixture("questions_google.xml")
 
@@ -361,6 +418,50 @@ def test_collection_settings_roundtrip(project) -> None:  # type: ignore[no-unty
     assert row is None or row[0] == "16"
 
 
+def test_collection_settings_precedence_settings_db_over_project(
+    tmp_path: Path, project
+) -> None:  # type: ignore[no-untyped-def]
+    settings_db = tmp_path / "SettingsDB.db"
+    conn = sqlite3.connect(settings_db)
+    conn.execute("CREATE TABLE Params (ParamName TEXT, ParamValue TEXT)")
+    conn.executemany(
+        "INSERT INTO Params VALUES (?, ?)",
+        [
+            ("GoogleXMLUrl", "https://xmlriver.com/search/xml?user=1&key=k"),
+            ("ydxXMLRiverURL", "https://xmlriver.com/search_yandex/xml?user=1&key=k"),
+            ("WordstatRiverUrl", "https://xmlriver.com/wordstat/new/json?user=1&key=k"),
+            ("GoogleXMLTop", "TOP 20"),
+            ("YdxTOPRiver", "TOP 10"),
+            ("WSPages", "45"),
+            ("WSDeep", "1"),
+            ("WSFreqMin", "10"),
+            ("WSFreqMax", "5000"),
+            ("WRegionRiver", "213"),
+            ("WDevice", "desktop"),
+            ("DevicesGoogleRiver", "1"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    settings = CollectionSettings.load(project.connection, settings_db=settings_db)
+    assert settings.google_url.endswith("search/xml?user=1&key=k")
+    assert settings.yandex_url.endswith("search_yandex/xml?user=1&key=k")
+    assert settings.wordstat_url.endswith("wordstat/new/json?user=1&key=k")
+    assert (settings.google_top, settings.yandex_top) == (20, 10)
+    assert (settings.ws_pages, settings.ws_depth) == (45, 1)
+    assert (settings.ws_freq_min, settings.ws_freq_max) == (10, 5000)
+    assert settings.wordstat_region == "213"
+    assert settings.wordstat_device == "desktop"
+    assert settings.google_device == "tablet"
+
+    project_only = CollectionSettings.load(
+        project.connection, settings_db=tmp_path / "missing.db"
+    )
+    assert project_only.top == 20
+    assert project_only.google_url == ""
+
+
 def test_writer_serp_replaces_rows_and_keeps_other_phrases(project) -> None:  # type: ignore[no-untyped-def]
     writer = CollectionWriter(project)
     phrase_id = writer.phrase_id("crm pricing")
@@ -396,6 +497,8 @@ def test_writer_frequencies_map_to_pn_columns(project) -> None:  # type: ignore[
     ).fetchone()
     assert (row[0], row[1], row[2], row[3]) == (100.0, 50.0, 10.0, 0.0)
     assert row[4] != "1900-01-01 00:00:00"
+    # The vendor stores the collection date at midnight, not the wall clock.
+    assert row[4].endswith("00:00:00")
 
     writer.write_frequencies(
         "crm pricing", {"base": 7}, columns={"base": "P_N10"}

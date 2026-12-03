@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
 
+from keyassort import cli
 from keyassort.cli import build_parser, main
 
 
@@ -187,3 +189,49 @@ def test_web_command_reports_missing_package(
         pytest.skip("web package is installed; the web agent owns that test")
     assert main(["web", str(kap_path)]) == 2
     assert "web UI is not available" in capsys.readouterr().err
+
+
+def test_collect_wordstat_writes_phrases_wordstat_edges(
+    kap_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """COL-17: the CLI persists the seed -> refinement tree, not just P_N1."""
+    conn = sqlite3.connect(kap_path)
+    conn.execute(
+        "CREATE TABLE PhrasesWordstat (Id INTEGER PRIMARY KEY, ParentId INTEGER NOT NULL)"
+    )
+    conn.commit()
+    conn.close()
+
+    class FakeCollector:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def collect_wordstat_with_edges(self, *args: object, **kwargs: object):
+            return (
+                {"crm pricing": 100, "crm demo": 5},
+                {"crm pricing": ["crm demo"]},
+            )
+
+    monkeypatch.setattr(cli, "XmlRiverCollector", FakeCollector)
+    assert main(["collect-wordstat", str(kap_path), "--phrase", "crm pricing"]) == 0
+
+    from keyassort import crypto
+    from keyassort.kap import KapProject
+
+    with KapProject(kap_path, readonly=True) as project:
+        def pid(text: str) -> int:
+            row = project.connection.execute(
+                "SELECT Id FROM Phrases WHERE Phrase = ?", (crypto.encrypt(text),)
+            ).fetchone()
+            return int(row[0])
+
+        seed_id = pid("crm pricing")
+        child_id = pid("crm demo")
+        rows = {
+            tuple(row)
+            for row in project.connection.execute(
+                "SELECT Id, ParentId FROM PhrasesWordstat"
+            )
+        }
+    assert (seed_id, seed_id) in rows
+    assert (child_id, seed_id) in rows

@@ -193,7 +193,13 @@ def test_workspace_phrases_api(client: TestClient, project_path: Path) -> None:
 def test_workspace_cluster_api(client: TestClient) -> None:
     response = client.post(
         "/api/workspace/cluster",
-        data={"mode": "middle", "strength": "3", "top_n": "10", "engine": "google"},
+        data={
+            "mode": "middle",
+            "strength": "3",
+            "top_n": "10",
+            "engine": "google",
+            "migration": "0",
+        },
     )
     assert response.status_code == 200, response.text
     payload = response.json()
@@ -1141,3 +1147,53 @@ def test_workspace_new_endpoints_readonly(readonly_client: TestClient) -> None:
     assert readonly_client.post(
         "/api/workspace/tabs", data={"pane": "clusters"}
     ).status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# workspace regression checks (dialogs and static assets)
+# ---------------------------------------------------------------------------
+
+
+def test_workspace_positions_api_reports_columns(
+    client: TestClient, project_path: Path
+) -> None:
+    """A project with position columns must not crash the report endpoint."""
+    from keyassort.positions import PositionColumn, PositionStore
+
+    with KapProject(str(project_path), readonly=False) as project:
+        PositionStore(project).add_column(
+            PositionColumn(
+                name="Импорт позиций",
+                top=10,
+                region_id=213,
+                url="google.ru",
+                language="ru",
+            )
+        )
+    response = client.get("/api/workspace/positions")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["columns"] == [
+        {
+            "name": "Импорт позиций",
+            "url": "google.ru",
+            "top": 10,
+            "region": 213,
+            "language": "ru",
+            "device": 0,
+        }
+    ]
+    assert payload["total"] == 0
+
+
+def test_workspace_collect_dialog_has_cancel_and_favicon(client: TestClient) -> None:
+    body = client.get("/").text
+    assert 'data-cancel="collect"' in body
+    assert '<link rel="icon" href="data:,">' in body
+
+
+def test_workspace_columns_manager_css_is_compact() -> None:
+    css = (PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.css").read_text(
+        encoding="utf-8"
+    )
+    assert ".ka-columns-list label { display: flex; flex-direction: row;" in css

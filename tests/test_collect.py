@@ -71,7 +71,7 @@ def test_collect_serp_parses_urls_and_passes_options() -> None:
     url, params = transport.calls[0]
     assert url == "https://xmlriver.example/search"
     assert params["query"] == "купить слона"
-    assert params["engine"] == "yandex"
+    assert "engine" not in params
     assert params["lr"] == 213
     assert params["user"] == "u"
     assert params["key"] == "k"

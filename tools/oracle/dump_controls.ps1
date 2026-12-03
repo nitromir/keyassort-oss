@@ -1,6 +1,12 @@
+param([int]$ProcessId = 0)
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-$p = Get-Process -Id 26812
+if ($ProcessId -gt 0) {
+    $p = Get-Process -Id $ProcessId
+} else {
+    $p = Get-Process | Where-Object { $_.ProcessName -eq 'KeyAssort' -and $_.MainWindowHandle -ne 0 } |
+        Sort-Object StartTime -Descending | Select-Object -First 1
+}
 $w = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
 $all = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
 $i = 0

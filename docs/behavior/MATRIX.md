@@ -52,13 +52,13 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 
 | ID | Feature | Priority | OSS status | Protocol | Ours | Verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| COL-01 | Wordstat phrase collection | out-of-scope | implemented | impl | `collect_wordstat` (left/right column, paging) | fixture |
-| COL-02 | Wordstat frequency collection | out-of-scope | implemented | impl | `collect_wordstat_frequencies`; `write_frequencies` P_N1..P_N4 | fixture |
-| COL-03 | Wordstat paging, depth and frequency filter | out-of-scope | implemented | impl | `pages`, `depth`, `freq_min`/`freq_max` | fixture |
-| COL-04 | Search suggestions Google/Yandex | out-of-scope | implemented | impl | POST `setab=tips`, brute-force alphabets, Cyrillic filter | fixture |
-| COL-05 | Similar-question parsing | out-of-scope | implemented | impl | `collect_questions`; Google verified, Yandex inferred | fixture |
-| COL-06 | Google SERP collection | out-of-scope | implemented | impl | `collect_serp`; 10 docs/page, `loc`/`country`/`lr`/`domain`/`device` | fixture |
-| COL-07 | Yandex SERP collection | out-of-scope | implemented | impl | `collect_serp`; `lr`/`lang`/`domain`/`device`, delayed mode | fixture |
+| COL-01 | Wordstat phrase collection | out-of-scope | implemented | impl | `collect_wordstat`; live `/wordstat/new/json` popular/associations | live 2026-12-03 |
+| COL-02 | Wordstat frequency collection | out-of-scope | implemented | impl | `collect_wordstat_frequencies`; `write_frequencies` P_N1..P_N4, midnight date | fixture |
+| COL-03 | Wordstat paging, depth and frequency filter | out-of-scope | implemented | impl | `pages`, `depth`, `freq_min`/`freq_max` | live 2026-12-03 |
+| COL-04 | Search suggestions Google/Yandex | out-of-scope | implemented | impl | POST `setab=tips`, brute-force alphabets, Cyrillic filter | live 2026-12-03 |
+| COL-05 | Similar-question parsing | out-of-scope | implemented | impl | `collect_questions`; Google live, Yandex inferred | live 2026-12-03 |
+| COL-06 | Google SERP collection | out-of-scope | implemented | impl | `collect_serp`; TOP 20 = 2 pages, `loc`/`country`/`lr`/`domain`/`device` | live 2026-12-03; oracle skips existing rows |
+| COL-07 | Yandex SERP collection | out-of-scope | implemented | impl | `collect_serp`; TOP 10 live, `lr`/`lang`/`domain`/`device`, delayed | live 2026-12-03 |
 | COL-08 | Collection source constraint | out-of-scope | implemented | impl | XMLRiver only; no direct scraping | fixture |
 | COL-09 | Both search engines in one project | core | implemented | impl | `SearchSystem` 1/2 rows are independent | `test_serp.py` |
 | COL-10 | Resume, restart, cancel, clear | out-of-scope | partial | impl | `skip`, `stop()`, `reset()`, `SerpRepository.clear`; no UI prompt | fixture |
@@ -68,7 +68,7 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | COL-14 | Concurrent collections | out-of-scope | implemented | impl | `threads=` on SERP/Wordstat | fixture |
 | COL-15 | Delayed Yandex API mode | out-of-scope | implemented | impl | `/yandex/xml` submit + `req_id` poll + base64 | fixture |
 | COL-16 | Captcha handling | out-of-scope | partial | impl | `<captcha>` raises retryable `CollectError`; no solver service | fixture |
-| COL-17 | Wordstat grouping during collection | out-of-scope | implemented | impl | `write_wordstat_edges` → `PhrasesWordstat` | fixture |
+| COL-17 | Wordstat grouping during collection | out-of-scope | implemented | impl | `collect_wordstat_with_edges` + `write_wordstat_edges`; CLI/web wiring | fixture |
 | COL-18 | Import from SEO services | core | partial | todo | generic CSV/XLSX import, no per-service presets | `test_import_export.py` |
 
 ## IO

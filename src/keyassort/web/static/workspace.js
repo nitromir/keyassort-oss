@@ -436,6 +436,8 @@
   }
   function filterNodes(nodes, tab) {
     var out = [];
+    var active = (state.tabs[tab].filter || "").trim() || state.tabs[tab].words;
+    var matchGroupNames = state.settings.filterGroups !== false;
     nodes.forEach(function (node) {
       var children = filterNodes(node.children || [], tab);
       var bucket = state.tabs[tab].phrases.get(Number(node.id));
@@ -443,6 +445,7 @@
         ? bucket.items.filter(function (phrase) { return matchesFilter(tab, phrase.text); })
         : [];
       var self = matchesFilter(tab, node.name || "");
+      if (active && !matchGroupNames) self = false;
       if (!self && !children.length && !phraseHits.length) return;
       var copy = Object.assign({}, node, { children: children });
       copy._auto = !self && (children.length > 0 || phraseHits.length > 0);
@@ -496,6 +499,12 @@
     }
     var needle = (data.filter || "").trim().toLowerCase();
     var nodes = (needle || data.words) ? filterNodes(data.nodes, tab) : data.nodes;
+    if (tab === "clusters") {
+      // The oracle pins the virtual «НЕ СГРУППИРОВАНО» bucket above all
+      // clusters; the stored SortOrder of the sentinel is not authoritative.
+      var bucket = nodes.filter(function (node) { return Number(node.id) === -1; });
+      nodes = bucket.concat(nodes.filter(function (node) { return Number(node.id) !== -1; }));
+    }
     if (!nodes.length) {
       table.appendChild(el("div", "ka-empty", (needle || data.words) ? "Ничего не найдено." : "Нет данных."));
       return;
@@ -1181,7 +1190,7 @@
     }
   }
 
-  function openClusterDialog() {
+  function syncClusterDialog() {
     var overlay = qs('[data-modal="cluster"]');
     var settings = state.settings;
     var spinner = qs("[data-strength-spinner]");
@@ -1190,6 +1199,10 @@
     qs('select[name="top_n"]', overlay).value = String(settings.clusterTop || 20);
     qs('input[name="migration"]', overlay).checked = settings.clusterMigration !== false;
     qs('select[name="engine"]', overlay).value = state.engine;
+  }
+
+  function openClusterDialog() {
+    syncClusterDialog();
     openModal("cluster");
   }
 
@@ -1200,6 +1213,7 @@
     var strength = qs('input[name="strength"]', overlay).value;
     var topN = qs('select[name="top_n"]', overlay).value;
     var engine = qs('select[name="engine"]', overlay).value;
+    var migration = qs('input[name="migration"]', overlay).checked;
     var button = qs('[data-confirm="cluster"]', overlay);
     state.busy = true;
     button.disabled = true;
@@ -1208,11 +1222,20 @@
     try {
       var result = await api("/api/workspace/cluster", {
         method: "POST",
-        body: formData({ mode: mode, strength: strength, top_n: topN, engine: engine })
+        body: formData({
+          mode: mode,
+          strength: strength,
+          top_n: topN,
+          engine: engine,
+          migration: migration ? "1" : "0"
+        })
       });
       state.settings.clusterMode = mode;
       state.settings.clusterStrength = Number(strength);
       state.settings.clusterTop = Number(topN);
+      state.settings.clusterMigration = migration;
+      var spinner = qs("[data-strength-spinner]");
+      if (spinner) spinner.value = String(strength);
       saveSettings();
       overlay.hidden = true;
       setStatus("Готово: кластеров " + fmt(result.clusters || 0) + ", фраз " + fmt(result.phrases || 0));
@@ -1433,7 +1456,12 @@
 
     document.addEventListener("click", function (event) {
       var actionButton = event.target.closest("[data-action]");
-      if (actionButton && !actionButton.disabled) runAction(actionButton.dataset.action, actionButton);
+      if (actionButton && !actionButton.disabled) {
+        runAction(actionButton.dataset.action, actionButton);
+        // A menu item runs its action and closes the owning menu, like the
+        // reference; keeping it open left the dropdown over the next dialog.
+        qsa(".ka-menu").forEach(function (menu) { menu.classList.remove("open"); });
+      }
       if (!event.target.closest(".ka-menu")) {
         qsa(".ka-menu").forEach(function (menu) { menu.classList.remove("open"); });
       }
@@ -1567,7 +1595,14 @@
       applyFilter(tab);
     });
     registerAction("filter-reset", function (source) { resetFilter(source.dataset.pane); });
-    registerAction("cluster", function () { openClusterDialog(); });
+    registerAction("cluster", function () {
+      if (state.settings.askCluster === false) {
+        syncClusterDialog();
+        runCluster();
+      } else {
+        openClusterDialog();
+      }
+    });
     registerAction("about", function () { openModal("about"); });
     registerAction("help", function () { openModal("help"); });
     registerAction("collapse-ribbon", function (source) {

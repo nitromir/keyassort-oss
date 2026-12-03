@@ -1135,7 +1135,8 @@ def apply_clusters(
     after a clustering run:
 
     * the sentinel ``Clusters.Id = -1`` («НЕ СГРУППИРОВАНО») is ensured;
-    * with ``replace=True`` all other clusters are deleted and every phrase is
+    * with ``replace=True`` all other clusters are marked ``Disabled = 1``
+      (the rows stay in the table, matching the vendor) and every phrase is
       reset to ``Cluster = -1``;
     * one flat cluster row is inserted per result, with the encrypted top
       phrase in ``Name`` and the applied strength in ``StrongClustering``;
@@ -1156,7 +1157,8 @@ def apply_clusters(
             is ignored when this flag is set.
 
     Returns:
-        ``{"clusters": inserted, "phrases": assigned, "deleted": old_clusters}``.
+        ``{"clusters": inserted, "phrases": assigned, "deleted": retired}``.
+        ``deleted`` counts the previously active clusters that were disabled.
     """
     if getattr(project, "readonly", False):
         raise db.KapError(f"{project.path.name} is opened read-only")
@@ -1184,10 +1186,17 @@ def apply_clusters(
             # (cluster-test.kap: 564 -> 784 rows, 203 -> 423 visible).
             conn.execute("UPDATE Phrases SET Cluster = -1 WHERE Visible = 1")
         elif replace:
+            # Oracle evidence (matrix.kap, repeated runs 2026-12-03): the
+            # vendor does not delete old cluster rows.  It marks them
+            # Disabled = 1 and clears their members; new clusters get the next
+            # ids.  The rows stay in the table, so a later diff sees the
+            # history instead of a shrinking table.
             deleted = int(
-                conn.execute("SELECT count(*) FROM Clusters WHERE Id <> -1").fetchone()[0]
+                conn.execute(
+                    "SELECT count(*) FROM Clusters WHERE Id <> -1 AND Disabled = 0"
+                ).fetchone()[0]
             )
-            conn.execute("DELETE FROM Clusters WHERE Id <> -1")
+            conn.execute("UPDATE Clusters SET Disabled = 1 WHERE Id <> -1")
             conn.execute("UPDATE Phrases SET Cluster = -1 WHERE Cluster <> -1")
 
         next_id = max(

@@ -1,0 +1,254 @@
+{
+  "name": "oracle_matrix_soft_s2",
+  "source": "KeyAssort 3.0 manifest 3.2.5 matrix fixture, live run 2026-12-03",
+  "calibration": "Soft transitive closure at strength 2: seven connected components.",
+  "mode": "soft",
+  "strength": 2,
+  "migration": false,
+  "top_n": 20,
+  "markers": [],
+  "exclusions": [],
+  "phrases": {
+    "chain a": [
+      "https://u1.example/p",
+      "https://u2.example/p",
+      "https://u3.example/p"
+    ],
+    "chain b": [
+      "https://u1.example/p",
+      "https://u2.example/p",
+      "https://u3.example/p",
+      "https://u4.example/p",
+      "https://u5.example/p",
+      "https://u6.example/p"
+    ],
+    "chain c": [
+      "https://u4.example/p",
+      "https://u5.example/p",
+      "https://u6.example/p",
+      "https://u7.example/p",
+      "https://u8.example/p"
+    ],
+    "star s": [
+      "https://u10.example/p",
+      "https://u11.example/p",
+      "https://u12.example/p",
+      "https://u13.example/p",
+      "https://u14.example/p",
+      "https://u15.example/p"
+    ],
+    "star l1": [
+      "https://u10.example/p",
+      "https://u11.example/p",
+      "https://u12.example/p"
+    ],
+    "star l2": [
+      "https://u10.example/p",
+      "https://u11.example/p",
+      "https://u13.example/p"
+    ],
+    "star l3": [
+      "https://u10.example/p",
+      "https://u11.example/p",
+      "https://u14.example/p"
+    ],
+    "star l4": [
+      "https://u10.example/p",
+      "https://u11.example/p",
+      "https://u15.example/p"
+    ],
+    "hi a": [
+      "https://u20.example/p",
+      "https://u21.example/p",
+      "https://u22.example/p",
+      "https://u23.example/p"
+    ],
+    "hi b": [
+      "https://u20.example/p",
+      "https://u21.example/p",
+      "https://u22.example/p",
+      "https://u24.example/p"
+    ],
+    "hi c": [
+      "https://u20.example/p",
+      "https://u21.example/p",
+      "https://u23.example/p",
+      "https://u24.example/p"
+    ],
+    "conf p": [
+      "https://u30.example/p",
+      "https://u31.example/p",
+      "https://u32.example/p",
+      "https://u33.example/p",
+      "https://u34.example/p"
+    ],
+    "conf q": [
+      "https://u35.example/p",
+      "https://u36.example/p",
+      "https://u37.example/p",
+      "https://u38.example/p",
+      "https://u39.example/p",
+      "https://u40.example/p",
+      "https://u41.example/p",
+      "https://u42.example/p",
+      "https://u43.example/p"
+    ],
+    "conf x": [
+      "https://u30.example/p",
+      "https://u31.example/p",
+      "https://u32.example/p",
+      "https://u33.example/p",
+      "https://u34.example/p",
+      "https://u35.example/p",
+      "https://u36.example/p",
+      "https://u37.example/p",
+      "https://u38.example/p",
+      "https://u39.example/p",
+      "https://u40.example/p",
+      "https://u41.example/p",
+      "https://u42.example/p",
+      "https://u43.example/p",
+      "https://u44.example/p",
+      "https://u45.example/p",
+      "https://u46.example/p",
+      "https://u47.example/p"
+    ],
+    "mark a": [
+      "https://u50.example/p",
+      "https://u51.example/p",
+      "https://u52.example/p",
+      "https://u53.example/p",
+      "https://u54.example/p",
+      "https://u55.example/p"
+    ],
+    "mark b": [
+      "https://u53.example/p",
+      "https://u54.example/p",
+      "https://u55.example/p",
+      "https://u56.example/p",
+      "https://u57.example/p"
+    ],
+    "mark m": [
+      "https://u50.example/p",
+      "https://u51.example/p",
+      "https://u52.example/p"
+    ],
+    "mig g1": [
+      "https://u60.example/p",
+      "https://u61.example/p",
+      "https://u62.example/p",
+      "https://u63.example/p",
+      "https://u64.example/p"
+    ],
+    "mig x": [
+      "https://u60.example/p",
+      "https://u61.example/p",
+      "https://u62.example/p",
+      "https://u70.example/p",
+      "https://u71.example/p",
+      "https://u72.example/p",
+      "https://u73.example/p",
+      "https://u74.example/p"
+    ],
+    "mig g2": [
+      "https://u70.example/p",
+      "https://u71.example/p",
+      "https://u72.example/p",
+      "https://u73.example/p",
+      "https://u74.example/p",
+      "https://u75.example/p"
+    ],
+    "soft s1": [
+      "https://u80.example/p",
+      "https://u81.example/p",
+      "https://u82.example/p"
+    ],
+    "soft s2": [
+      "https://u80.example/p",
+      "https://u81.example/p",
+      "https://u82.example/p",
+      "https://u83.example/p",
+      "https://u84.example/p",
+      "https://u85.example/p"
+    ],
+    "soft s3": [
+      "https://u83.example/p",
+      "https://u84.example/p",
+      "https://u85.example/p",
+      "https://u86.example/p",
+      "https://u87.example/p",
+      "https://u88.example/p"
+    ],
+    "soft s4": [
+      "https://u86.example/p",
+      "https://u87.example/p",
+      "https://u88.example/p",
+      "https://u89.example/p",
+      "https://u90.example/p"
+    ]
+  },
+  "expected": {
+    "groups": [
+      {
+        "phrases": [
+          "chain a",
+          "chain b",
+          "chain c"
+        ],
+        "top": "chain a"
+      },
+      {
+        "phrases": [
+          "star l1",
+          "star l2",
+          "star l3",
+          "star l4",
+          "star s"
+        ],
+        "top": "star s"
+      },
+      {
+        "phrases": [
+          "hi a",
+          "hi b",
+          "hi c"
+        ],
+        "top": "hi a"
+      },
+      {
+        "phrases": [
+          "conf p",
+          "conf q",
+          "conf x"
+        ],
+        "top": "conf p"
+      },
+      {
+        "phrases": [
+          "mark a",
+          "mark b",
+          "mark m"
+        ],
+        "top": "mark a"
+      },
+      {
+        "phrases": [
+          "mig g1",
+          "mig g2",
+          "mig x"
+        ],
+        "top": "mig g1"
+      },
+      {
+        "phrases": [
+          "soft s1",
+          "soft s2",
+          "soft s3",
+          "soft s4"
+        ],
+        "top": "soft s1"
+      }
+    ],
+    "unassigned": []
+  }
+}

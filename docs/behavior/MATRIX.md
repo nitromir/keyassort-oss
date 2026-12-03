@@ -32,11 +32,11 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | CLU-02 | Middle clustering | core | implemented | clustering.md §5.2 | `_middle_groups` (id-order star, singleton seeds retained) | verified full clean 2149/2156 exact, Jaccard 0.9987 |
 | CLU-03 | Soft clustering | core | implemented | clustering.md §5.1 | `_soft_groups` (components, min-id top) | verified s3 TOP20 fixture |
 | CLU-04 | Query migration | core | implemented | clustering.md §5.2, §5.3 | `_migrate` (existing-top moves / component rebuild) | verified full clean + fx300 |
-| CLU-05 | Grouping strength | core | implemented | clustering.md §5 | `_load_url_sets`, `_edges_at_strength` | verified s3; s2/s4 queued |
+| CLU-05 | Grouping strength | core | implemented | clustering.md §5 | `_load_url_sets`, `_edges_at_strength` | verified s2/s3/s4 matrix |
 | CLU-06 | Marker phrases | core | partial | clustering.md §5.4 | `cluster(markers=...)` | default off verified; explicit markers unverified |
 | CLU-07 | Clustering by site | core | missing | clustering.md §3.9 | — | — |
 | CLU-08 | Semantic expansion | core | partial | clustering.md §3 | `ClusterEngine.expand` | spec (no oracle run) |
-| CLU-09 | Cluster by TOP N | core | implemented | clustering.md §5 | `_load_url_sets(top_n)` | verified TOP 20 |
+| CLU-09 | Cluster by TOP N | core | implemented | clustering.md §5 | `_load_url_sets(top_n)` | verified TOP 10/20 |
 | CLU-10 | URL exclusions | core | partial | clustering.md §5.4 | `_parse_exclusions`, `_is_excluded` | empty URL verified; default flags open |
 | CLU-11 | Re-cluster a subset | core | partial | clustering.md §1.2 | `apply_clusters(visible_scope=True)` | partial run (cluster-test.kap) |
 | CLU-12 | Strength preview | nice | missing | todo | — | — |

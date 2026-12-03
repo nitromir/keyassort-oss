@@ -257,7 +257,7 @@ def test_apply_clusters_writes_left_tree_only(tmp_path: Path) -> None:
         clusters = [
             dict(row)
             for row in conn.execute(
-                "SELECT * FROM Clusters WHERE Id <> -1 ORDER BY Id"
+                "SELECT * FROM Clusters WHERE Id <> -1 AND Disabled = 0 ORDER BY Id"
             )
         ]
         assert len(clusters) == 2
@@ -288,6 +288,15 @@ def test_apply_clusters_writes_left_tree_only(tmp_path: Path) -> None:
 
         again = apply_clusters(engine.project, results)
         assert again == {"clusters": 2, "phrases": 4, "deleted": 2}
+        # The vendor keeps retired rows and disables them instead of deleting.
+        retired = conn.execute(
+            "SELECT count(*) FROM Clusters WHERE Id <> -1 AND Disabled = 1"
+        ).fetchone()[0]
+        assert retired == 2
+        active = conn.execute(
+            "SELECT count(*) FROM Clusters WHERE Id <> -1 AND Disabled = 0"
+        ).fetchone()[0]
+        assert active == 2
 
 
 def test_apply_clusters_visible_scope_is_additive(tmp_path: Path) -> None:

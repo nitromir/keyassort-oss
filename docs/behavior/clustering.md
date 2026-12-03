@@ -66,7 +66,8 @@ PYTHONPATH=src python -m keyassort.cli cluster ours-partial2.kap \
 | grouped phrases | 4,761 | 4,762 |
 | sentinel phrases | 9,128 | 9,127 |
 
-The old cluster rows are intentionally left behind; the original does the same.
+The old cluster rows are intentionally left behind with `Disabled = 1`; the
+original does the same (matrix.kap repeated runs, 2026-12-03).
 
 ### 1.3 Algorithm output differs
 
@@ -377,8 +378,20 @@ the Middle migration case; the existing `hard_clique.json` and
 `soft_transitive.json` goldens were recalibrated to the intersection and
 min-id-top rules.
 
-Still open: strengths 2 and 4, TOP 10, and the no-empty-URL control were
-queued but the oracle UI became unreliable in this wave; the strength filter
-itself is already verified at 3/TOP 20, and the threshold is the same code
-path. Hard migration on a large project and the six residual Middle groups
-(dense beauty/photography niches) remain the main unproven areas.
+Still open: the no-empty-URL control (the empty-URL rule itself is verified in
+§1.4), Hard migration on a large project, and the six residual Middle groups
+(dense beauty/photography niches). Strengths 2 and 4 and TOP 10 are now
+verified on the matrix fixture:
+
+| Run | Oracle result | Ours |
+| --- | --- | --- |
+| Soft s2 TOP20 | 7 components, 24 grouped | 7/7 exact |
+| Middle s2 TOP20 | 8 groups, 21 grouped | 8/8 exact |
+| Middle s4 TOP20 | 2 groups (conf, mig), 4 grouped | 2/2 exact |
+| Middle s3 TOP10 | 8 groups, 21 grouped | 8/8 exact |
+
+The matrix runs also proved the re-run write policy: the vendor marks the
+previous clusters `Disabled = 1`, clears their members and keeps the rows;
+it does not delete them. `apply_clusters(replace=True)` now does the same.
+The new expectations are committed as
+`tests/fixtures/golden/clustering/oracle_matrix_{middle_s2,middle_s4,middle_top10,soft_s2}.json`.

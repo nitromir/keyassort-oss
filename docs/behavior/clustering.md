@@ -60,11 +60,11 @@ PYTHONPATH=src python -m keyassort.cli cluster ours-partial2.kap \
 
 | Measure | Oracle | Ours |
 | --- | --- | --- |
-| cluster rows after | 784 | 778 |
-| visible clusters after | 423 | 417 |
-| new visible clusters | 220 | 214 |
-| grouped phrases | 4,761 | 4,759 |
-| sentinel phrases | 9,128 | 9,130 |
+| cluster rows after | 784 | 781 |
+| visible clusters after | 423 | 420 |
+| new visible clusters | 220 | 217 |
+| grouped phrases | 4,761 | 4,762 |
+| sentinel phrases | 9,128 | 9,127 |
 
 The old cluster rows are intentionally left behind; the original does the same.
 
@@ -282,3 +282,83 @@ Remaining acceptance work:
 - Every divergence that remains is documented here with the exact input and
   reason.
 
+
+## 5. Controlled mode matrix (Soft / Middle / Hard)
+
+Fixture: `D:/Temp/ka-ui-test/matrix/matrix.kap`, 24 phrases built on the real
+schema with `tools/make_fixture.py`-compatible tables. Components: a 3-phrase
+chain (A-B and B-C at strength 3, A-C 0), a 5-phrase star (leaves share 2), a
+3-phrase pairwise-3 / common-2 triangle, a seed-conflict pair (p-x=5, q-x=9,
+p-q=0), a marker phrase, a migration pair (g1-x=3, x-g2=5), a 4-phrase soft
+chain, and an empty `UrlsAll.url` row appended at the last position of every
+phrase. Oracle runs used `tools/oracle/run_cluster2.ps1` at strength 3, TOP 20,
+Google; the database was read after the completion dialog.
+
+| Case (file) | Result |
+| --- | --- |
+| Soft s3 `m-soft-s3-nomig.kap` | 7 components, 24 grouped: chain 3, star 5, hi 3, conf 3, mark 3, mig 3, soft 4 |
+| Hard s3 `m-hard-s3-nomig.kap` | 8 groups, 16 grouped: chain {a,b}, star {s,l1}, hi {a,b} (c rejected), conf {p,x}, mark {a,b}, mig {g1,x}, soft {s1,s2}, {s3,s4} |
+| Hard s3 migration `m-hard-s3-mig.kap` | 7 components, 24 grouped (same as Soft) |
+| Middle s3 `m-mid-s3-nomig.kap` | 8 groups, 21 grouped: conf {q,x} top q, mig {g2,x} top g2, rest id-order stars |
+| Middle s3 migration `m-mid-s3-mig.kap` | 8 groups, 21 grouped: conf {p,x} top p, mig {g1,x} top g1 |
+
+### 5.1 Soft
+
+Confirmed: transitive closure at the strength threshold. Every connected
+component becomes one cluster; the top is the lowest phrase id. The 4-phrase
+chain merged through three hops, and the 5-phrase star merged through its
+center.
+
+### 5.2 Middle
+
+Confirmed: a star partition. A seed claims every still-unassigned phrase that
+shares at least `strength` non-empty TOP-N URLs with it; groups with fewer
+than two members are dropped. The two observed seed orders are:
+
+- strongest-partner partition: every phrase is assigned to the seed with the
+  largest overlap (conf {q,x}, mig {g2,x});
+- id-order partition: the lowest-id unassigned phrase is the seed and claims
+  its unassigned neighbours (conf {p,x}, mig {g1,x}).
+
+The dialog's migration checkbox selects between them. The runner's
+`-Migration` switch labels were inverted relative to the checkbox state in the
+new free-edition instance, so the file names above should be read as
+"checkbox toggled / untoggled", not "migration on / off". The default state
+used by the full clean-project oracle run (`oracle-clean-c3.kap`, 2,156
+clusters) is the strongest-partner partition: every one of its 8,385 member
+assignments is consistent with "join the max-overlap seed, ties to the lowest
+seed id" (0 violations), and 1,067 ties all resolve to the lowest seed id.
+
+### 5.3 Hard
+
+Confirmed: id-order seed, then claim unassigned phrases only while the
+intersection of every member's URL set stays at or above `strength`. The
+triangle `hi a/b/c` shares 3 URLs pairwise but only 2 in common; the oracle
+kept {a,b} and rejected c. A pairwise clique would have kept all three. The
+Hard migration run rebuilds each connected component as one cluster (same
+result as Soft on this fixture).
+
+### 5.4 Markers and empty URLs
+
+The marked phrase `mark m` did not become a top in any run: the default
+marker setting is off, so markers are ordinary phrases. Our explicit
+`markers=` argument keeps the marker-first seeding for callers that enable
+it. The empty `UrlsAll.url` row was ignored: the star leaves share only 2 real
+URLs and Hard rejected them, which would not happen if the empty URL counted.
+
+### 5.5 Implementation status
+
+`src/keyassort/clustering.py` implements the three algorithms above:
+`_soft_groups` (components, min-id top), `_middle_groups` (id-order star),
+`_hard_groups` (id-order + common intersection), and `_migrate`
+(strongest-partner promotion for Middle, component rebuild for Hard).
+`tests/fixtures/golden/clustering/oracle_matrix_middle.json` records the
+Middle migration case; the existing `hard_clique.json` and
+`soft_transitive.json` goldens were recalibrated to the intersection and
+min-id-top rules.
+
+Still open: strengths 2 and 4, TOP 10, and the no-empty-URL control were
+queued but the oracle UI became unreliable in this wave; the strength filter
+itself is already verified at 3/TOP 20, and the threshold is the same code
+path. Hard migration on a large project and the exact Middle seed set on the
+full fixture remain the main unproven areas.

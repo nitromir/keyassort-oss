@@ -164,8 +164,9 @@ def test_soft_transitive_merges_path(tmp_path: Path) -> None:
             [ids[key] for key in "abcd"], mode="soft", strength=3, migration=False
         )
     assert _groups(results) == {frozenset(ids[key] for key in "abcd")}
-    assert results[0].top_phrase == ids["b"]
-    assert set(results[0].evidence) == {ids[key] for key in "acd"}
+    # Oracle evidence: a soft component's top is its lowest phrase id.
+    assert results[0].top_phrase == ids["a"]
+    assert set(results[0].evidence) == {ids[key] for key in "bcd"}
     assert all(len(urls) >= 3 for urls in results[0].evidence.values())
 
 
@@ -213,14 +214,21 @@ HARD_PHRASES = {
 }
 
 
-def test_hard_clique_rejects_partial_member(tmp_path: Path) -> None:
+def test_hard_intersection_rejects_partial_member(tmp_path: Path) -> None:
+    """Hard keeps the common URL intersection, not pairwise overlaps.
+
+    Oracle evidence (docs/behavior/clustering.md §5.3, matrix fixture
+    ``hi a/b/c``): a, b and c share 3 URLs pairwise but only 2 in common, and
+    the original grouped {a,b} and left c out.
+    """
     with _engine(tmp_path, HARD_PHRASES) as (engine, ids):
         results = engine.cluster(
             [ids[key] for key in "abcde"], mode="hard", strength=3, migration=False
         )
-    assert _groups(results) == {frozenset(ids[key] for key in "abc")}
+    # d shares the same 3-URL core as a and b, so it stays; c does not.
+    assert _groups(results) == {frozenset({ids["a"], ids["b"], ids["d"]})}
     assert results[0].top_phrase == ids["a"]
-    assert _assigned(results) == {ids[key] for key in "abc"}
+    assert _assigned(results) == {ids["a"], ids["b"], ids["d"]}
 
 
 def test_strength_threshold(tmp_path: Path) -> None:
@@ -367,7 +375,7 @@ def test_migration_disabled_keeps_initial_assignment(tmp_path: Path) -> None:
     }
 
 
-def test_hard_migration_requires_clique_and_stronger_link(tmp_path: Path) -> None:
+def test_hard_migration_merges_components(tmp_path: Path) -> None:
     phrases = {
         "c1": [f"https://one.example/{index}" for index in range(1, 7)],
         "m1": [f"https://one.example/{index}" for index in range(1, 4)],
@@ -382,11 +390,9 @@ def test_hard_migration_requires_clique_and_stronger_link(tmp_path: Path) -> Non
         results = engine.cluster(
             list(ids.values()), mode="hard", strength=3, migration=True
         )
-    assert _groups(results) == {
-        frozenset({ids["c1"], ids["m1"]}),
-        frozenset({ids["c2"], ids["m2"], ids["x"]}),
-    }
-    assert _assigned(results) == {ids[key] for key in ("c1", "m1", "c2", "m2", "x")}
+    # Oracle evidence: Hard migration rebuilds connected components.
+    assert _groups(results) == {frozenset(ids.values())}
+    assert _assigned(results) == set(ids.values())
 
 
 # ---------------------------------------------------------------------------

@@ -28,25 +28,25 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 
 | ID | Feature | Priority | OSS status | Protocol | Ours | Verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| CLU-01 | Hard clustering | core | partial | clustering.md §3.3 | `ClusterEngine._hard_groups` (pairwise clique) | spec (no oracle run) |
-| CLU-02 | Middle clustering | core | partial | clustering.md §1.4 | `_middle_groups`, `_seed_order` (id-order star) | 39/40 on fx300; full-fixture seed order open |
-| CLU-03 | Soft clustering | core | partial | clustering.md §3.2 | `_soft_groups` (transitive closure) | spec (no oracle run) |
-| CLU-04 | Query migration | core | partial | clustering.md §3.7 | `_migrate` post-pass | spec; default state unproven |
-| CLU-05 | Grouping strength | core | implemented | clustering.md §1.4 | `_load_url_sets`, `_edges_at_strength` | verified (fx300) |
-| CLU-06 | Marker phrases | core | partial | clustering.md §3.8 | `cluster(markers=...)`, `_seed_order` | spec (no oracle run) |
+| CLU-01 | Hard clustering | core | implemented | clustering.md §5.3 | `_hard_groups` (id-order seed + common intersection) | verified s3 TOP20 fixture |
+| CLU-02 | Middle clustering | core | implemented | clustering.md §5.2 | `_middle_groups`, `_migrate` (star partition) | verified s3 TOP20 fixture |
+| CLU-03 | Soft clustering | core | implemented | clustering.md §5.1 | `_soft_groups` (components, min-id top) | verified s3 TOP20 fixture |
+| CLU-04 | Query migration | core | partial | clustering.md §5.2, §5.3 | `_migrate` (strongest partner / component rebuild) | fixture; full-project rule open |
+| CLU-05 | Grouping strength | core | implemented | clustering.md §5 | `_load_url_sets`, `_edges_at_strength` | verified s3; s2/s4 queued |
+| CLU-06 | Marker phrases | core | partial | clustering.md §5.4 | `cluster(markers=...)` | default off verified; explicit markers unverified |
 | CLU-07 | Clustering by site | core | missing | clustering.md §3.9 | — | — |
 | CLU-08 | Semantic expansion | core | partial | clustering.md §3 | `ClusterEngine.expand` | spec (no oracle run) |
-| CLU-09 | Cluster by TOP N | core | implemented | clustering.md §1.4 | `_load_url_sets(top_n)` | verified TOP 20 (fx300) |
-| CLU-10 | URL exclusions | core | partial | clustering.md §3.6 | `_parse_exclusions`, `_is_excluded` | empty URL verified; default flags open |
+| CLU-09 | Cluster by TOP N | core | implemented | clustering.md §5 | `_load_url_sets(top_n)` | verified TOP 20 |
+| CLU-10 | URL exclusions | core | partial | clustering.md §5.4 | `_parse_exclusions`, `_is_excluded` | empty URL verified; default flags open |
 | CLU-11 | Re-cluster a subset | core | partial | clustering.md §1.2 | `apply_clusters(visible_scope=True)` | partial run (cluster-test.kap) |
 | CLU-12 | Strength preview | nice | missing | todo | — | — |
 | CLU-13 | Compare tops | core | partial | clustering.md §3 | `compare_tops` | spec (no oracle run) |
 | CLU-14 | Hotkey type switch | nice | missing | todo | — | — |
 | CLU-15 | Pre-clustering dialog | nice | missing | todo | — | — |
-| CLU-16 | Ungrouped bucket | core | implemented | clustering.md §1.4 | `apply_clusters` sentinel -1 | verified (fx300) |
+| CLU-16 | Ungrouped bucket | core | implemented | clustering.md §5 | `apply_clusters` sentinel -1 | verified fixture |
 | CLU-17 | Synonym and transliteration tolerance | core | missing | clustering.md §3.10 | — | — |
-| CLU-18 | SERP-overlap basis | core | implemented | clustering.md §1.4 | `_pair_counts` (non-empty TOP-N URL ids) | verified (fx300) |
-| CLU-19 | Per-group strength display | nice | partial | clustering.md §3.11 | `ClusterResult.strength`, `StrongClustering` | verified write (fx300) |
+| CLU-18 | SERP-overlap basis | core | implemented | clustering.md §5 | `_pair_counts` (non-empty TOP-N URL ids) | verified fixture |
+| CLU-19 | Per-group strength display | nice | partial | clustering.md §5 | `ClusterResult.strength`, `StrongClustering` | verified write |
 
 ## COL
 

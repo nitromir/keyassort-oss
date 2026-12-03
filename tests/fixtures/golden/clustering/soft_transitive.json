@@ -1,7 +1,7 @@
 {
   "name": "soft_transitive",
   "source": "docs/audit/website-features.md §3 CLU-03: soft clustering merges A and C through B even without a direct shared URL",
-  "calibration": "pending against KeyAssort 3.2.5; expectations derived from the documented semantics, not from a reference run",
+  "calibration": "KeyAssort 3.2.5 fx300/matrix evidence: a soft component's top is its lowest phrase id",
   "mode": "soft",
   "strength": 3,
   "migration": false,
@@ -9,14 +9,43 @@
   "markers": [],
   "exclusions": [],
   "phrases": {
-    "a": ["https://a.example/1", "https://a.example/2", "https://a.example/3"],
-    "b": ["https://a.example/1", "https://a.example/2", "https://a.example/3", "https://b.example/1", "https://b.example/2", "https://b.example/3"],
-    "c": ["https://b.example/1", "https://b.example/2", "https://b.example/3", "https://c.example/1", "https://c.example/2"],
-    "d": ["https://b.example/3", "https://c.example/1", "https://c.example/2"]
+    "a": [
+      "https://a.example/1",
+      "https://a.example/2",
+      "https://a.example/3"
+    ],
+    "b": [
+      "https://a.example/1",
+      "https://a.example/2",
+      "https://a.example/3",
+      "https://b.example/1",
+      "https://b.example/2",
+      "https://b.example/3"
+    ],
+    "c": [
+      "https://b.example/1",
+      "https://b.example/2",
+      "https://b.example/3",
+      "https://c.example/1",
+      "https://c.example/2"
+    ],
+    "d": [
+      "https://b.example/3",
+      "https://c.example/1",
+      "https://c.example/2"
+    ]
   },
   "expected": {
     "groups": [
-      {"phrases": ["a", "b", "c", "d"], "top": "b"}
+      {
+        "phrases": [
+          "a",
+          "b",
+          "c",
+          "d"
+        ],
+        "top": "a"
+      }
     ],
     "unassigned": []
   }

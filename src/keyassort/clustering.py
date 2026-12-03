@@ -17,8 +17,10 @@ Implements the three algorithms documented for KeyAssort 3.2.5
     ``docs/behavior/clustering.md`` §1.4 for the oracle evidence.  Groups with
     fewer than two members are dropped.
 ``hard``
-    Clique.  Every pair of phrases in a group must share at least ``strength``
-    URLs, so no phrase is admitted without agreeing with all current members.
+    Common intersection.  A phrase joins only while the intersection of every
+    member's URL set stays at or above ``strength``.  The original KeyAssort
+    3.2.5 rejects pairwise-3 groups whose common core is 2, so this is not a
+    pairwise clique (``docs/behavior/clustering.md`` §5.3).
 
 Data model
 ----------
@@ -93,10 +95,8 @@ all 90 grouped phrases.  Known risks:
   against the oracle's 2,156.  The oracle prefers the strongest-overlap seed
   in at least one controlled case; the exact seed-selection rule is still
   open.  ``docs/behavior/clustering.md`` §1.4 records the counts.
-* ``hard`` is implemented as a pairwise clique.  The manual wording
-  ("a URL set common to all queries") could also mean that the intersection
-  of every member's URL set must reach ``strength``; the two differ when
-  pairwise overlaps exist without a common core.
+* ``hard`` uses the common-intersection rule, verified on the designed
+  fixture (pairwise 3-overlaps with a 2-URL core are rejected).
 * CLU-17 (synonyms, transliteration, close spellings) is not implemented.
   Clustering is pure URL overlap.
 * ``soft`` and ``hard`` were not run against the oracle in the current wave.
@@ -388,10 +388,12 @@ class ClusterEngine:
         elif mode == "middle":
             groups = self._middle_groups(ids, adjacency, marker_ids)
         else:
-            groups = self._hard_groups(ids, weights, adjacency, marker_ids, strength)
+            groups = self._hard_groups(
+                ids, weights, adjacency, marker_ids, strength, url_sets
+            )
 
         if migration and mode != "soft" and groups:
-            self._migrate(groups, weights, adjacency, mode, strength, marker_ids)
+            self._migrate(groups, weights, adjacency, mode, strength, marker_ids, url_sets)
 
         results = self._make_results(groups, mode, strength, url_sets, adjacency, marker_ids)
         assigned = sum(len(result.phrase_ids) for result in results)
@@ -808,11 +810,11 @@ class ClusterEngine:
         for members in buckets.values():
             if len(members) < 2:
                 continue
-            # ponytail: a marker picks the top but does not split a soft
-            # component; splitting would break CLU-03 transitivity.  Ceiling:
-            # one component may contain several markers.  Upgrade path:
-            # partition the component by nearest marker.
-            top = self._choose_top(members, weights, marker_ids)
+            # Oracle evidence (docs/behavior/clustering.md §5.1): a Soft
+            # component's top is its lowest phrase id; the marker setting is
+            # off by default, so an explicit marker is the only override.
+            marker_members = [member for member in members if member in marker_ids]
+            top = min(marker_members) if marker_members else min(members)
             links = self._spanning_links(members, top, adjacency)
             groups.append(_Group(members=sorted(members), top=top, links=links))
         return groups
@@ -854,6 +856,7 @@ class ClusterEngine:
         adjacency: dict[int, list[tuple[int, int]]],
         marker_ids: set[int],
         strength: int,
+        url_sets: dict[int, set[int]],
     ) -> list[_Group]:
         assigned: set[int] = set()
         groups: list[_Group] = []
@@ -861,21 +864,20 @@ class ClusterEngine:
             if seed in assigned:
                 continue
             members = [seed]
-            # ponytail: pairwise clique per the module contract.  The vendor
-            # wording may require a URL set common to all members.  Ceiling:
-            # groups whose pairwise overlaps lack a common core.  Upgrade
-            # path: also track the intersection of all members and require
-            # len(intersection) >= strength.
-            for _, other in adjacency.get(seed, ()):
+            # Oracle evidence (docs/behavior/clustering.md §5.3, fixture
+            # "hi a/b/c"): Hard keeps the intersection of every member's URL
+            # set at or above the strength.  Pairwise 3-overlaps with a
+            # 2-URL common core are rejected, so this is NOT a clique.
+            common = set(url_sets.get(seed, ()))
+            for _, other in sorted(adjacency.get(seed, ()), key=lambda item: item[1]):
                 if other in assigned:
                     continue
                 if marker_ids and other in marker_ids:
                     continue
-                if all(
-                    weights.get(_pair_key(other, member), 0) >= strength
-                    for member in members
-                ):
+                candidate = common & url_sets.get(other, set())
+                if len(candidate) >= strength:
                     members.append(other)
+                    common = candidate
             if len(members) < 2 and seed not in marker_ids:
                 continue
             assigned.update(members)
@@ -950,20 +952,23 @@ class ClusterEngine:
         mode: str,
         strength: int,
         marker_ids: set[int],
+        url_sets: dict[int, set[int]],
     ) -> None:
+        # Oracle evidence (docs/behavior/clustering.md §5.4):
+        # - Middle with migration promotes the strongest partner of a member
+        #   to a new group top and moves the member there; the old top is
+        #   dropped when it loses all members (fixture "conf"/"mig").
+        # - Hard with migration merges every pair of groups connected by an
+        #   edge, which makes each connected component one cluster.
+        if mode == "hard":
+            self._merge_connected_groups(groups, weights, adjacency, marker_ids)
+            return
+
         tops = {group.top for group in groups}
         assignment = {
             member: index for index, group in enumerate(groups) for member in group.members
         }
         for _ in range(3):
-            # ponytail: migration is a bounded post-pass, not the reference's
-            # "on the fly" regrouping.  Ceiling: dense graphs can keep an
-            # order-dependent assignment after three passes.  Upgrade path:
-            # merge migration into group formation.
-            # A target group can only win when its top is adjacent to the
-            # phrase: middle links use the top directly and hard links need
-            # every member, including the top.  This keeps migration linear
-            # in the number of overlap edges instead of phrases x groups.
             group_by_top = {group.top: index for index, group in enumerate(groups)}
             moved = False
             for phrase_id in sorted(assignment):
@@ -971,37 +976,36 @@ class ClusterEngine:
                     continue
                 current_index = assignment[phrase_id]
                 current = groups[current_index]
-                current_link = self._group_link(
-                    phrase_id, current, mode, weights, strength
-                )
-                best_index: int | None = None
+                current_link = weights.get(_pair_key(phrase_id, current.top), 0)
                 best_link = current_link
-                candidate_indices = sorted(
-                    {
-                        group_by_top[other]
-                        for _, other in adjacency.get(phrase_id, ())
-                        if other in group_by_top
-                    }
-                )
-                for index in candidate_indices:
-                    if index == current_index:
-                        continue
-                    link = self._group_link(
-                        phrase_id, groups[index], mode, weights, strength
-                    )
-                    if link > best_link:
-                        best_link = link
-                        best_index = index
-                if best_index is None:
+                best_partner: int | None = None
+                for count, other in adjacency.get(phrase_id, ()):
+                    if count > best_link or (
+                        count == best_link
+                        and best_partner is not None
+                        and other < best_partner
+                    ):
+                        best_link = count
+                        best_partner = other
+                if best_partner is None or best_link <= current_link:
                     continue
-
+                if best_partner in assignment:
+                    target = groups[assignment[best_partner]]
+                    if target is current:
+                        continue
+                else:
+                    # The stronger partner was unassigned: promote it to a top.
+                    target = _Group(members=[best_partner], top=best_partner, links={})
+                    groups.append(target)
+                    group_by_top[best_partner] = len(groups) - 1
+                    tops.add(best_partner)
+                    assignment[best_partner] = len(groups) - 1
                 current.members.remove(phrase_id)
                 current.links.pop(phrase_id, None)
-                target = groups[best_index]
                 target.members.append(phrase_id)
                 target.members.sort()
                 target.links[phrase_id] = target.top
-                assignment[phrase_id] = best_index
+                assignment[phrase_id] = group_by_top[target.top]
                 moved = True
 
             groups[:] = [
@@ -1018,29 +1022,48 @@ class ClusterEngine:
             if not moved:
                 break
 
-    def _group_link(
+    def _merge_connected_groups(
         self,
-        phrase_id: int,
-        group: _Group,
-        mode: str,
+        groups: list[_Group],
         weights: dict[tuple[int, int], int],
-        strength: int,
-    ) -> int:
-        if mode == "middle":
-            if phrase_id == group.top:
-                return 0
-            return weights.get(_pair_key(phrase_id, group.top), 0)
-        if mode == "hard":
-            values = [
-                weights.get(_pair_key(phrase_id, member), 0)
-                for member in group.members
-                if member != phrase_id
-            ]
-            if not values:
-                return 0
-            weakest = min(values)
-            return weakest if weakest >= strength else 0
-        return 0
+        adjacency: dict[int, list[tuple[int, int]]],
+        marker_ids: set[int],
+    ) -> None:
+        """Rebuild Hard groups as connected components (migration, inferred).
+
+        Oracle evidence (docs/behavior/clustering.md §5.4): with migration on,
+        the Hard run on the designed fixture merged every connected component
+        into one cluster, including phrases the base pass had left out.  The
+        component top is its lowest phrase id.
+        """
+        components = _DisjointSet()
+        involved: set[int] = set()
+        for left, right in weights:
+            components.union(left, right)
+            involved.add(left)
+            involved.add(right)
+        buckets: dict[int, list[int]] = defaultdict(list)
+        for phrase_id in involved:
+            buckets[components.find(phrase_id)].append(phrase_id)
+        groups[:] = [
+            _Group(
+                members=sorted(members),
+                top=min(
+                    (member for member in members if member in marker_ids),
+                    default=min(members),
+                ),
+                links=self._spanning_links(
+                    members,
+                    min(
+                        (member for member in members if member in marker_ids),
+                        default=min(members),
+                    ),
+                    adjacency,
+                ),
+            )
+            for members in buckets.values()
+            if len(members) >= 2
+        ]
 
     # ------------------------------------------------------------------
     # result assembly

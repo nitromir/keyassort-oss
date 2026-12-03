@@ -1,0 +1,65 @@
+{
+  "name": "oracle_matrix_middle_migration",
+  "source": "KeyAssort 3.2.5 matrix fixture: Middle strength 3 TOP 20 with migration on",
+  "calibration": "The original promotes the stronger partner q (9 shared URLs with x) to the group top and leaves p out; migration off gives {p,x}.",
+  "mode": "middle",
+  "strength": 3,
+  "migration": true,
+  "top_n": 20,
+  "markers": [],
+  "exclusions": [],
+  "phrases": {
+    "conf p": [
+      "https://u30.example/p",
+      "https://u31.example/p",
+      "https://u32.example/p",
+      "https://u33.example/p",
+      "https://u34.example/p"
+    ],
+    "conf q": [
+      "https://u35.example/p",
+      "https://u36.example/p",
+      "https://u37.example/p",
+      "https://u38.example/p",
+      "https://u39.example/p",
+      "https://u40.example/p",
+      "https://u41.example/p",
+      "https://u42.example/p",
+      "https://u43.example/p"
+    ],
+    "conf x": [
+      "https://u30.example/p",
+      "https://u31.example/p",
+      "https://u32.example/p",
+      "https://u33.example/p",
+      "https://u34.example/p",
+      "https://u35.example/p",
+      "https://u36.example/p",
+      "https://u37.example/p",
+      "https://u38.example/p",
+      "https://u39.example/p",
+      "https://u40.example/p",
+      "https://u41.example/p",
+      "https://u42.example/p",
+      "https://u43.example/p",
+      "https://u44.example/p",
+      "https://u45.example/p",
+      "https://u46.example/p",
+      "https://u47.example/p"
+    ]
+  },
+  "expected": {
+    "groups": [
+      {
+        "phrases": [
+          "conf q",
+          "conf x"
+        ],
+        "top": "conf q"
+      }
+    ],
+    "unassigned": [
+      "conf p"
+    ]
+  }
+}

@@ -454,7 +454,10 @@ The CLI exposes the same mode as `ka cluster PROJECT --site HOST_OR_PREFIX`
 (`isGroup=1`, `idTab=2`), calls `ClusterEngine.expand` with the visible
 phrase ids that are not already members, and appends each assignment to the
 matched group. `ClusterEngine.expand` matches a phrase to the group whose URL
-union has the largest overlap at or above `strength`.
+union has the largest overlap at or above `strength`. Adding a phrase to the
+right pane reuses its `Phrases` row and sets `Visible = 0` (the KeyAssort
+invariant for right-pane phrases), so the left working set shrinks by the
+number of expanded phrases.
 
 **Uncertainty:** the vendor `ExtendSemantic` overloads may use a different
 threshold (for example, any overlap, or a ratio) and may only consider the
@@ -493,3 +496,51 @@ The same run found and fixed a keyword collision in `_expand_semantics`
 API with `URLRelevantPage=www.youtube.com` produced 37 clusters and 37
 non-default `idUrlSite` values.
 
+### 6.6 Wiring audit (2026-12-03)
+
+Every visible clustering control was exercised against a live project; none
+is a mock. Evidence from one clean `bozzone.kap` copy:
+
+| Control | Live effect |
+| --- | --- |
+| Strength 2/3/4 | 420 / 386 / 340 phrases grouped |
+| TOP 10/20 | 372 / 420 phrases grouped |
+| Soft/Middle/Hard | 142/150/142 clusters (Middle differs on this data) |
+| Migration off/on | 407 / 408 phrases grouped |
+| Engine Yandex/Google | 0 / 152 clusters (project stores Google rows only) |
+| Markers on | marked high-id phrase becomes the cluster top |
+| Markers off | same phrase returns to a non-top position |
+| Custom URL `www.youtube.com` | 624 -> 622 phrases grouped |
+| Semantic expansion | 301 phrases added to right-pane groups; UI status shows `расширено 301`; right-pane counts grow by 301 |
+| Site clustering | 37 clusters, 37 `idUrlSite` values |
+| «ТОП для экспорта» | CSV max position follows the setting (7 -> max 7) |
+| Balance | status bar shows the live XMLRiver balance |
+
+The audit also fixed two real defects:
+
+1. `_expand_semantics` looked up phrase texts through
+   `project.phrases(limit=0)`, which only returns right-pane `ResTable`
+   rows. Visible left-pane phrases are absent from `ResTable`, so every
+   assignment was skipped and `expanded` stayed 0. It now reads
+   `Phrases.Phrase` by id.
+2. A cluster run did not persist its dialog values, so the ribbon spinner
+   reverted after a reload. The endpoint now writes mode/strength/TOP/
+   migration back to `Properties`.
+
+Non-cluster settings were classified as follows:
+
+- server-backed and used: `relevantPage` (site clustering),
+  `xmlriverUrl` (collection), `AutoCollect*` (persistence; the planner is
+  external), collection top/domain/region/device (sent in every XMLRiver
+  request, stored in browser settings);
+- client-only but functional: `tooltips`, `filterGroups`, `askCluster`,
+  palette, `exportTop` (passed to the CSV endpoint);
+- deliberately disabled with tooltips: `logToFile`, `exportTop10`,
+  `autoRename`, `tray`, `sortLeft`/`sortRight` (the workspace has no
+  column-header sorting; stored order comes from `SortOrder`).
+
+The balance widget was static before this audit; it now calls
+`GET /api/workspace/balance` with a 5 s timeout and leaves the placeholder
+when offline. `GET /export.csv` now exports SERP rows through
+`SerpRepository.export_csv(top_n=...)`, matching the menu label
+«Поисковая выдача (*.csv)».

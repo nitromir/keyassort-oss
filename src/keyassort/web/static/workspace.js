@@ -1277,8 +1277,10 @@
       if (spinner) spinner.value = String(strength);
       saveSettings();
       overlay.hidden = true;
-      setStatus("Готово: кластеров " + fmt(result.clusters || 0) + ", фраз " + fmt(result.phrases || 0));
+      setStatus("Готово: кластеров " + fmt(result.clusters || 0) + ", фраз " + fmt(result.phrases || 0) +
+        (result.expanded ? ", расширено " + fmt(result.expanded) : ""));
       await loadTree("clusters");
+      if (result.expanded) await loadTree("results");
     } catch (err) {
       setStatus("Ошибка кластеризации: " + err.message, true);
     } finally {

@@ -7,7 +7,9 @@ to use a specific sample; otherwise the usual locations are probed.
 
 from __future__ import annotations
 
+import csv
 import html
+import io
 import os
 import re
 import shutil
@@ -190,7 +192,17 @@ def test_workspace_phrases_api(client: TestClient, project_path: Path) -> None:
     assert "volume" in payload["phrases"][0]
 
 
-def test_workspace_cluster_api(client: TestClient) -> None:
+def test_workspace_cluster_api(client: TestClient, project_path: Path) -> None:
+    client.post(
+        "/api/workspace/settings",
+        data={
+            "mode": "hard",
+            "strength": "2",
+            "top_n": "20",
+            "migration": "1",
+            "extend_semantic": "1",
+        },
+    )
     response = client.post(
         "/api/workspace/cluster",
         data={
@@ -206,6 +218,15 @@ def test_workspace_cluster_api(client: TestClient) -> None:
     assert payload["clusters"] > 0
     assert payload["phrases"] > 0
     assert payload["stats"]["groups"] >= 1
+    # «Расширение семантики» adds visible phrases to existing right-pane
+    # groups; the reference project has members that match by URL overlap.
+    assert payload["expanded"] > 0
+    props = _properties(project_path)
+    assert props["OSS.ClusteringMode"] == "middle"
+    assert props["OSS.ClusteringStrength"] == "3"
+    assert props["OSS.TopN"] == "10"
+    assert props["OSS.Migration"] == "0"
+    assert props["OSS.ClusteringExtendSemantic"] == "1"
 
 
 def test_workspace_tree_volumes(client: TestClient) -> None:
@@ -1174,6 +1195,63 @@ def test_workspace_marker_toggle(client: TestClient, project_path: Path) -> None
 def test_workspace_marker_unknown_phrase(client: TestClient) -> None:
     response = client.post("/api/workspace/marker", data={"phrase_id": "999999999"})
     assert response.status_code == 404
+
+
+def test_export_csv_is_serp_export_with_top(
+    client: TestClient,
+) -> None:
+    shallow = client.get("/export.csv?top=1")
+    deep = client.get("/export.csv?top=100")
+    assert shallow.status_code == 200, shallow.text
+    assert deep.status_code == 200, deep.text
+    rows = list(csv.DictReader(io.StringIO(shallow.text.lstrip("\ufeff"))))
+    assert rows
+    assert set(rows[0]) == {"phrase", "position", "url", "engine"}
+    assert all(int(row["position"]) <= 1 for row in rows)
+    assert len(deep.text) >= len(shallow.text)
+
+
+def test_cluster_settings_ui_covers_backend_keys() -> None:
+    from keyassort.web.app import SETTINGS_KEYS
+
+    template = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "templates" / "workspace.html"
+    ).read_text(encoding="utf-8")
+    ui_fields = {
+        "strength": "clusterStrength",
+        "mode": "clusterMode",
+        "top_n": "clusterTop",
+        "migration": "clusterMigration",
+        "site_clustering": "clusterSite",
+        "extend_semantic": "clusterExtendSemantic",
+        "use_markers": "clusterMarkers",
+        "exclude_yandex_services": "excludeYandexServices",
+        "exclude_main_pages": "excludeMainPages",
+        "exclude_nps": "excludeNps",
+        "exclude_spectr": "excludeSpectr",
+        "exclude_new_results": "excludeNewResults",
+        "exclude_list_urls": "excludeListUrls",
+        "custom_urls": "customUrls",
+    }
+    assert set(ui_fields) == set(SETTINGS_KEYS)
+    for field in SETTINGS_KEYS:
+        assert f'data-setting="{ui_fields[field]}"' in template, field
+
+
+def test_settings_placeholders_are_disabled() -> None:
+    template = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "templates" / "workspace.html"
+    ).read_text(encoding="utf-8")
+    for name in ("logToFile", "exportTop10", "autoRename", "tray", "sortLeft", "sortRight"):
+        assert re.search(rf'data-setting="{name}"[^>]*disabled', template), name
+
+
+def test_workspace_balance_endpoint(client: TestClient) -> None:
+    response = client.get("/api/workspace/balance")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert "balance" in payload
+    assert payload["balance"] is None or isinstance(payload["balance"], (int, float))
 
 
 def test_workspace_find_and_replace(client: TestClient, project_path: Path) -> None:

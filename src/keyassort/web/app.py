@@ -1129,7 +1129,15 @@ def _expand_semantics(
         exclusions=exclusions,
         engine=engine_name,
     )
-    texts = {phrase.phrase_id: phrase.text for phrase in project.phrases(limit=0)}
+    texts: dict[int, str] = {}
+    assigned_ids = [int(phrase_id) for phrase_id in data["assignments"]]
+    for start in range(0, len(assigned_ids), 500):
+        chunk = assigned_ids[start : start + 500]
+        marks = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"SELECT Id, Phrase FROM Phrases WHERE Id IN ({marks})", chunk
+        ):
+            texts[int(row[0])] = _decrypt(row[1])
     added = 0
     for phrase_id, group_id in data["assignments"].items():
         text = texts.get(int(phrase_id), "")
@@ -1933,6 +1941,34 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 payload["urls"] = written
         return payload
 
+    @app.get("/api/workspace/balance")
+    def workspace_balance(request: Request):
+        """Return the XMLRiver balance for the status bar, or ``null``.
+
+        The widget is best-effort: missing credentials or a network error
+        leave the placeholder unchanged instead of failing the page.
+        """
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            url = os.environ.get("XMLRIVER_URL", "").strip()
+            if not url:
+                row = project.connection.execute(
+                    "SELECT PropertyValue FROM Properties WHERE PropertyName = 'OSS.XmlRiverUrl'"
+                ).fetchone()
+                url = str(row[0]).strip() if row else ""
+            user = os.environ.get("XMLRIVER_USER", "").strip()
+            key = os.environ.get("XMLRIVER_KEY", "").strip()
+            if not url:
+                url = CollectionSettings.from_settings_db().google_url
+            if not url and not key:
+                return {"balance": None}
+            try:
+                value = XmlRiverCollector(
+                    url, user=user or None, key=key or None, timeout=5, retries=0
+                ).balance()
+            except Exception:
+                return {"balance": None}
+        return {"balance": value}
+
     @app.post("/api/workspace/cluster", dependencies=writable)
     def workspace_cluster(
         request: Request,
@@ -2014,6 +2050,19 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 project.connection.execute("SELECT count(*) FROM Clusters").fetchone()[0]
             )
             stats["expanded"] = expanded
+            # The dialog values are the project's clustering defaults; keep
+            # them so the ribbon spinner and the next dialog open with the
+            # parameters that were actually used.
+            settings.update(
+                {
+                    "mode": mode,
+                    "strength": strength_value,
+                    "top_n": top_value,
+                    "migration": str(migration).strip().lower()
+                    not in ("0", "false", "no", "off"),
+                }
+            )
+            _write_settings(project, settings)
         return {
             "clusters": written["clusters"],
             "phrases": written["phrases"],
@@ -2665,7 +2714,9 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
 
     # -- export --------------------------------------------------------------
 
-    def export_response(request: Request, fmt: str, group_id: int | None):
+    def export_response(
+        request: Request, fmt: str, group_id: int | None, top: int | None = None
+    ):
         suffix = ".csv" if fmt == "csv" else ".xlsx"
         media = (
             "text/csv; charset=utf-8"
@@ -2677,8 +2728,14 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         tmp_path = Path(tmp_name)
         try:
             with _open(request.app.state.kap_path, readonly=True) as project:
-                exporter = project.export_csv if fmt == "csv" else project.export_xlsx
-                _call(exporter, tmp_path, group_id)
+                if fmt == "csv":
+                    # Menu label is «Поисковая выдача (*.csv)»: export SERP
+                    # rows, bounded by the «ТОП для экспорта» setting.
+                    SerpRepository(project).export_csv(
+                        tmp_path, group_id, top_n=top
+                    )
+                else:
+                    _call(project.export_xlsx, tmp_path, group_id)
         except BaseException:
             with contextlib.suppress(OSError):
                 tmp_path.unlink()
@@ -2693,8 +2750,12 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         )
 
     @app.get("/export.csv")
-    def export_csv(request: Request, group_id: int | None = None):
-        return export_response(request, "csv", group_id)
+    def export_csv(
+        request: Request, group_id: int | None = None, top: int | None = 100
+    ):
+        if top is not None:
+            top = max(1, min(int(top), 100))
+        return export_response(request, "csv", group_id, top)
 
     @app.get("/export.xlsx")
     def export_xlsx(request: Request, group_id: int | None = None):

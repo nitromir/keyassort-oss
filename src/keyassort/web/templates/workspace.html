@@ -442,11 +442,11 @@
         <div class="ka-settings-body">
           <section data-settings-panel="general">
             <label class="ka-check"><input type="checkbox" data-setting="tooltips" checked> Показывать всплывающие подсказки</label>
-            <label class="ka-check"><input type="checkbox" data-setting="logToFile" disabled> Сохранять лог в файл</label>
+            <label class="ka-check"><input type="checkbox" data-setting="logToFile" disabled title="Лог пишется в консоль сервера"> Сохранять лог в файл</label>
             <label class="ka-check"><input type="checkbox" data-setting="filterGroups" checked> При фильтрации учитывать названия групп и категорий</label>
-            <label class="ka-check"><input type="checkbox" data-setting="exportTop10" disabled> Добавить в файл экспорта данные о выдаче (Top 10)</label>
-            <label class="ka-check"><input type="checkbox" data-setting="autoRename" disabled> Автопереименование заголовков групп по верхней фразе при сортировке</label>
-            <label class="ka-check"><input type="checkbox" data-setting="tray" disabled> Сворачивать программу в трей</label>
+            <label class="ka-check"><input type="checkbox" data-setting="exportTop10" disabled title="CSV «Поисковая выдача» уже содержит TOP, ограниченный настройкой «ТОП для экспорта»"> Добавить в файл экспорта данные о выдаче (Top 10)</label>
+            <label class="ka-check"><input type="checkbox" data-setting="autoRename" disabled title="Автопереименование при сортировке ещё не реализовано"> Автопереименование заголовков групп по верхней фразе при сортировке</label>
+            <label class="ka-check"><input type="checkbox" data-setting="tray" disabled title="Веб-версия не сворачивается в трей"> Сворачивать программу в трей</label>
             <label class="ka-check"><input type="checkbox" data-setting="askCluster" checked> Запрашивать параметры кластеризации</label>
             <label>Релевантная страница
               <input type="text" data-setting="relevantPage" placeholder="Введите домен">
@@ -455,13 +455,13 @@
               <span class="ka-palette-editor" data-palette-editor></span>
             </div>
             <div class="ka-setting-row">Настройка сортировки: слева
-              <select data-setting="sortLeft">
+              <select data-setting="sortLeft" disabled>
                 <option value="both">группы и фразы</option>
                 <option value="groups">группы</option>
                 <option value="phrases">фразы</option>
               </select>
               справа
-              <select data-setting="sortRight">
+              <select data-setting="sortRight" disabled>
                 <option value="both">группы и фразы</option>
                 <option value="groups">группы</option>
                 <option value="phrases">фразы</option>
@@ -470,6 +470,7 @@
             <div class="ka-setting-row">ТОП для экспорта поисковой выдачи:
               <input type="number" min="1" max="100" data-setting="exportTop" value="100">
             </div>
+            <p class="ka-hint">Порядок строк берётся из проекта (SortOrder); сортировка по столбцам ещё не реализована. «ТОП для экспорта» ограничивает CSV «Поисковая выдача».</p>
           </section>
           <section data-settings-panel="collect" hidden>
             <label>URL для запросов XMLRiver
@@ -494,6 +495,7 @@
                 <option value="all">all</option>
               </select>
             </label>
+            <p class="ka-hint">Эти параметры уходят в запросы XMLRiver; URL и автопроверка сохраняются в Properties проекта, остальные — в настройках браузера.</p>
           </section>
           <section data-settings-panel="cluster" hidden>
             <label>Сила группировки по SERP по умолчанию

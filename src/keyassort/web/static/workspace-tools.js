@@ -366,9 +366,30 @@
     }
   }
 
+  function syncExportLinks() {
+    var top = Number(state.settings.exportTop) || 100;
+    qsa('a[href^="/export.csv"]').forEach(function (link) {
+      link.href = "/export.csv?top=" + encodeURIComponent(top);
+    });
+  }
+
+  async function loadBalance() {
+    var node = qs("[data-balance]");
+    if (!node) return;
+    try {
+      var payload = await api("/api/workspace/balance");
+      if (payload && typeof payload.balance === "number") {
+        node.textContent = "Баланс XMLRiver: " + payload.balance.toFixed(2) + " ₽";
+      }
+    } catch (err) {
+      /* keep the placeholder when offline or unconfigured */
+    }
+  }
+
   async function openSettingsDialog() {
     await loadServerSettings();
     fillSettings();
+    syncExportLinks();
     KA.openModal("settings");
   }
 
@@ -413,6 +434,7 @@
         })
       });
       qs('[data-modal="settings"]').hidden = true;
+      syncExportLinks();
       setStatus("Настройки сохранены");
     } catch (err) {
       setStatus("Ошибка: " + err.message, true);
@@ -902,7 +924,8 @@
     registerToolActions();
     // Project-stored defaults (strength/mode/TOP/migration) feed the ribbon
     // spinner and the clustering dialog, so load them with the workspace.
-    loadServerSettings();
+    loadServerSettings().then(syncExportLinks);
+    loadBalance();
     // Column dropdowns are filled after the first tree load.
     var timer = setInterval(function () {
       if (state.tabs.clusters.columns.length && state.tabs.results.columns.length) {

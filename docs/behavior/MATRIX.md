@@ -35,7 +35,7 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | CLU-05 | Grouping strength | core | implemented | clustering.md §5 | `_load_url_sets`, `_edges_at_strength` | verified s2/s3/s4 matrix |
 | CLU-06 | Marker phrases | core | implemented | clustering.md §6.3 | `cluster(markers=...)`, `POST /api/workspace/marker` | default off verified; marker seed inferred |
 | CLU-07 | Clustering by site | core | implemented | clustering.md §6.1 | `ClusterEngine.cluster_by_site` → `Clusters.idUrlSite` | unit + API run; target-site source inferred |
-| CLU-08 | Semantic expansion | core | partial | clustering.md §6.2 | `ClusterEngine.expand`, `_expand_semantics` | spec (no oracle run) |
+| CLU-08 | Semantic expansion | core | implemented | clustering.md §6.2 | `ClusterEngine.expand`, `_expand_semantics` | live 301 phrases; no oracle run |
 | CLU-09 | Cluster by TOP N | core | implemented | clustering.md §5 | `_load_url_sets(top_n)` | verified TOP 10/20 |
 | CLU-10 | URL exclusions | core | partial | clustering.md §6.4 | `_parse_exclusions`, `_is_excluded`, settings checkboxes | empty URL verified; flag predicates unit-tested |
 | CLU-11 | Re-cluster a subset | core | partial | clustering.md §1.2 | `apply_clusters(visible_scope=True)` | partial run (cluster-test.kap) |
@@ -192,7 +192,7 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | SET-15 | Top thematic threshold | core | not-applicable | todo | — | — |
 | SET-16 | Documents-per-page options | out-of-scope | not-applicable | todo | — | — |
 | SET-17 | Colour count | nice | implemented | ui.md §columns | 8-slot palette, `BackColor` 1..8 | browser |
-| SET-18 | Sorting scopes | nice | partial | structure.md §5 | web `SORT_KEYS` / `_sort_nodes` | partial (stored order verified) |
+| SET-18 | Sorting scopes | nice | partial | structure.md §5 | web `SORT_KEYS` / `_sort_nodes`; UI scope selects disabled | server sort API; no column sorting in workspace |
 | SET-19 | Notifications | nice | implemented | ui.md §dialogs | session notification stack, dismissible cards | browser |
 | SET-20 | Feature voting | out-of-scope | not-applicable | todo | — | — |
 | SET-21 | Licence | out-of-scope | not-applicable | todo | — | — |

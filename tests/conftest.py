@@ -22,8 +22,15 @@ from keyassort.kap import KapProject  # noqa: E402
 from _kap_fixture import build_project  # noqa: E402
 
 #: Reference project used for compatibility tests when it is available.
-REAL_KAP = (
-    ROOT.parent / "vikna-apk" / "docs" / "keyword-research" / "bozzone.kap"
+#: Prefer the frozen oracle copy over a live working project: the latter can
+#: be autosaved by the oracle UI and change its root SortOrder mid-suite.
+_REFERENCE_CANDIDATES = (
+    Path("D:/Temp/ka-ui-test/bozzone-ref.kap"),
+    ROOT.parent / "vikna-apk" / "docs" / "keyword-research" / "bozzone.kap",
+)
+REAL_KAP = next(
+    (path for path in _REFERENCE_CANDIDATES if path.is_file()),
+    _REFERENCE_CANDIDATES[-1],
 )
 
 

@@ -337,6 +337,9 @@ def _group_view(group: Any, parent_id: int | None = None, tab: str = "results") 
         "name": _as_str(_get(group, *_GROUP_NAME_FIELDS, default="")),
         "parent_id": resolved_parent,
         "count": _as_int(_get(group, *_GROUP_COUNT_FIELDS, default=0)),
+        "child_count": _as_int(
+            _get(group, "child_count", "children_count", default=0)
+        ),
         "sort_order": _as_int(_get(group, "sort_order", "SortOrder", "order", default=0)),
         "tab": _as_str(_get(group, *_GROUP_TAB_FIELDS, default=tab), tab),
         "language": _as_str(_get(group, "language", "lang", default="")),
@@ -811,6 +814,7 @@ def _workspace_cluster_tree(
             "vertical": "",
             "children": [],
         }
+    _attach_child_counts(nodes)
     return _assemble_workspace(nodes)
 
 
@@ -884,6 +888,7 @@ def _workspace_result_tree(
             },
         }
     nodes = _apply_disabled_visibility(nodes, include_hidden)
+    _attach_child_counts(nodes)
     return _assemble_workspace(nodes, operations)
 
 
@@ -926,6 +931,21 @@ def _apply_disabled_visibility(
     if include_hidden:
         return dict(nodes)
     return {node_id: node for node_id, node in nodes.items() if node_id in kept}
+
+
+def _attach_child_counts(nodes: Mapping[int, dict[str, Any]]) -> None:
+    """Store the number of direct child groups on every node.
+
+    The oracle's «кол-во» column prints ``children/phrases`` for a group with
+    nested groups and only ``phrases`` for a leaf group.
+    """
+    counts: dict[int, int] = {}
+    for node in nodes.values():
+        parent = int(node.get("parent_id") or 0)
+        if parent in nodes and parent != int(node.get("id") or 0):
+            counts[parent] = counts.get(parent, 0) + 1
+    for node in nodes.values():
+        node["child_count"] = counts.get(int(node.get("id") or 0), 0)
 
 
 def _assemble_workspace(
@@ -4686,6 +4706,28 @@ def create_app(
     @app.get("/export.xlsx")
     def export_xlsx(request: Request, group_id: int | None = None):
         return export_response(request, "xlsx", group_id)
+
+    @app.get("/export.kc4")
+    def export_kc4(request: Request, group_id: int | None = None):
+        """Export the results tree as Key Collector XML (`.kc4`)."""
+        fd, tmp_name = tempfile.mkstemp(prefix="keyassort-kc4-", suffix=".xml")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with _open(request.app.state.kap_path, readonly=True) as project:
+                formats.write_kc_xml(project, tmp_path, group_id)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+        stem = request.app.state.kap_path.stem
+        label = f"-group-{group_id}" if group_id else ""
+        return FileResponse(
+            tmp_path,
+            media_type="application/xml",
+            filename=f"{stem}{label}.kc4",
+            background=BackgroundTask(_cleanup, tmp_path),
+        )
 
     return app
 

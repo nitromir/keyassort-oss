@@ -78,7 +78,7 @@
           <button type="button" role="menuitem" aria-haspopup="true">Экспорт ( из правой части )</button>
           <div class="ka-menu-list" role="menu">
             <a role="menuitem" href="/export.xlsx">Excel (*.xlsx)</a>
-            <button type="button" role="menuitem" disabled data-tip="Экспорт Key Collector не реализован в веб-интерфейсе">Key Collector</button>
+            <a role="menuitem" href="/export.kc4">Key Collector</a>
             <a role="menuitem" href="/export.csv">Поисковая выдача(*.csv)</a>
             <a role="menuitem" href="/api/workspace/positions/export.xlsx">Позиций (*.xlsx)</a>
             <span class="ka-menu-sep"></span>
@@ -264,7 +264,15 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13"/></svg>
         </button>
         <span class="ka-spacer"></span>
-        <button type="button" class="ka-icon-btn" data-action="toolbar-more" data-pane="clusters" data-tip="Ещё">▾</button>
+        <div class="ka-dropdown">
+          <button type="button" class="ka-icon-btn" data-dropdown="export-clusters" data-tip="Экспорт">⇩▾</button>
+          <div class="ka-dropdown-list" data-dropdown-list="export-clusters">
+            <a role="menuitem" href="/export.xlsx">Excel (*.xlsx)</a>
+            <a role="menuitem" href="/export.kc4">Key Collector</a>
+            <a role="menuitem" href="/export.csv">Поисковая выдача (*.csv)</a>
+            <a role="menuitem" href="/api/workspace/positions/export.xlsx">Позиции (*.xlsx)</a>
+          </div>
+        </div>
       </div>
       <div class="ka-grid-head" data-grid-head="clusters" role="row"></div>
       <div class="ka-table" data-table="clusters" role="tree" tabindex="0"></div>
@@ -328,7 +336,15 @@
         </button>
         <button type="button" class="ka-icon-btn" data-action="add-phrase" data-pane="results" data-tip="Добавить фразу">≡＋</button>
         <span class="ka-spacer"></span>
-        <button type="button" class="ka-icon-btn" data-action="toolbar-more" data-pane="results" data-tip="Ещё">▾</button>
+        <div class="ka-dropdown">
+          <button type="button" class="ka-icon-btn" data-dropdown="export-results" data-tip="Экспорт">⇩▾</button>
+          <div class="ka-dropdown-list" data-dropdown-list="export-results">
+            <a role="menuitem" href="/export.xlsx">Excel (*.xlsx)</a>
+            <a role="menuitem" href="/export.kc4">Key Collector</a>
+            <a role="menuitem" href="/export.csv">Поисковая выдача (*.csv)</a>
+            <a role="menuitem" href="/api/workspace/positions/export.xlsx">Позиции (*.xlsx)</a>
+          </div>
+        </div>
       </div>
       <div class="ka-grid-head" data-grid-head="results" role="row"></div>
       <div class="ka-table" data-table="results" role="tree" tabindex="0"></div>

@@ -39,6 +39,7 @@ def _candidates() -> list[Path]:
         candidates.append(Path(_ENV_KAP))
     candidates.extend(
         [
+            Path("D:/Temp/ka-ui-test/bozzone-ref.kap"),
             PROJECT_ROOT / "examples" / "bozzone.kap",
             PROJECT_ROOT / "docs" / "keyword-research" / "bozzone.kap",
             PROJECT_ROOT.parent / "vikna-apk" / "docs" / "keyword-research" / "bozzone.kap",
@@ -395,6 +396,48 @@ def test_tree_clusters(client: TestClient, project_path: Path) -> None:
     response = client.get("/tree?tab=clusters")
     assert response.status_code == 200
     assert "Кластеры" in response.text
+
+
+def test_workspace_group_counter_uses_child_count(
+    client: TestClient, project_path: Path
+) -> None:
+    """Oracle «кол-во»: nested groups -> children/phrases, leaf -> phrases."""
+    payload = client.get("/api/workspace/tree", params={"tab": "results"}).json()
+    assert payload["nodes"], "sample project has no result groups"
+    root = payload["nodes"][0]
+    assert int(root["child_count"]) > 0
+    assert int(root["total"]) >= int(root["child_count"])
+    leaf = next(
+        node
+        for node in _walk_nodes(payload["nodes"])
+        if int(node["child_count"]) == 0 and int(node["total"]) > 0
+    )
+    assert leaf["total"] > 0
+
+
+def _walk_nodes(nodes):
+    for node in nodes:
+        yield node
+        yield from _walk_nodes(node.get("children") or [])
+
+
+def test_workspace_selection_markup_and_export_menu(client: TestClient) -> None:
+    body = client.get("/").text
+    assert 'data-dropdown="export-results"' in body
+    assert 'data-dropdown="export-clusters"' in body
+    assert "/export.kc4" in body
+    assert "Key Collector" in body
+    script = client.get("/static/workspace.js").text
+    assert "data-select" in script
+    assert "child_count" in script
+
+
+def test_export_kc4_is_key_collector_xml(client: TestClient) -> None:
+    response = client.get("/export.kc4")
+    assert response.status_code == 200, response.text
+    assert response.content.startswith(b"<?xml")
+    assert b"<XMLFieldsKC>" in response.content
+    assert "attachment" in response.headers.get("content-disposition", "")
 
 
 def test_niche_page(client: TestClient) -> None:

@@ -179,12 +179,24 @@ together with the text/word-count filter, so a page reload keeps the view.
       with `GrOper` persistence and a per-project column filter kept in
       `localStorage`.
 - [x] Colour palette dropdown and row context-menu swatches (`BackColor`).
+- [x] Checkbox mark column in both panes (`data-select`); marks are
+      independent of the focused row. Context menu: copy text, invert marks,
+      clear all marks, create a group per marked phrase. Bulk delete, move,
+      visibility, colour and add-to-export act on the marked set.
+- [x] Group «кол-во» follows the oracle: a group with nested groups prints
+      `children/phrases` (e.g. `214/6 930`); a leaf group prints only the
+      phrase count (`23`). `_workspace_*_tree` attaches `child_count` from
+      the visible group tree.
+- [x] Export dropdown in each pane toolbar: `Excel (*.xlsx)`, `Key Collector`
+      (`/export.kc4`, XML), `Поисковая выдача (*.csv)`, `Позиции (*.xlsx)`.
 - [x] Add-to-export button (selection list + `Файл → Экспорт выделенного
       (*.csv)`) and trash/`−` delete.
 - [x] Pane status: `Фраз/групп`, `Собрано данных`, progress percentage,
       refresh/stop round buttons and zoom.
-- [x] Column headers, sorting (stored order), horizontal scroll, drag-resize;
-      widths persist under the vendor `WidthLeft_*`/`WidthRight_*` keys.
+- [x] Column headers, sorting (stored order), horizontal scroll (the header
+      grid follows the body scroll so labels stay over their columns),
+      drag-resize; widths persist under the vendor `WidthLeft_*`/`WidthRight_*`
+      keys.
 - [x] Row context menus: add, rename, delete, copy, move, colour,
       show/hide.
 - [x] Drag between panes and rows: group→group, phrase→group within the
@@ -248,10 +260,12 @@ together with the text/word-count filter, so a page reload keeps the view.
    browser `localStorage` per project; the vendor does not store it in `.kap`.
 2. **Undo/redo are disabled.** The vendor has `UndoDAL`/`UndoRedoMain`, but the
    web layer has no command stack; the toolbar buttons are disabled and say so.
-3. **Import is CLI-only.** The menu shows the reference items disabled with a
-   tooltip; `Ручное добавление фраз` is wired.
-4. **`Key Collector` and `Позиций (*.xlsx)` exports** are not separate
-   endpoints; Excel/CSV and the selection export are wired.
+3. **Import is wired end-to-end** (`Файл → Импорт`): params, SERP, TXT,
+   manual/buffer, KC4, merge, structure and positions.
+4. **Export variants are separate endpoints**: Excel (`/export.xlsx`),
+   Key Collector XML (`/export.kc4`), SERP CSV (`/export.csv`) and positions
+   (`/api/workspace/positions/export.xlsx`); the pane toolbar mirrors the
+   four-item oracle dropdown.
 5. **Collection requires XMLRiver credentials** (`XMLRIVER_URL` /
    `XMLRIVER_USER` / `XMLRIVER_KEY` or `OSS.XmlRiverUrl`). Without them the
    flyout dialogs show the exact error instead of doing nothing. The proxy

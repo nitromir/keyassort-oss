@@ -327,6 +327,7 @@
 
   function widthFor(key) {
     switch (key) {
+      case "select": return "26px";
       case "CountItems": return "62px";
       case "P_N1": case "P_N2": return "82px";
       case "P_S1": return "78px";
@@ -349,6 +350,7 @@
     var data = state.tabs[tab];
     var keys = [];
     if (tab === "clusters") keys.push({ key: "strength", label: "Сила" });
+    keys.push({ key: "select", label: "" });
     keys.push({ key: "name", label: tab === "clusters" ? "Кластер/Фраза" : "Группа/Фраза" });
     var visible = (data.columns || []).filter(function (col) { return col.visible; })
       .sort(function (a, b) { return a.position - b.position; });
@@ -632,10 +634,14 @@
     if (kind === "group") {
       switch (key) {
         case "strength": return row.strength ? fmt(row.strength) : "";
-        case "CountItems":
-          return tab === "results"
-            ? fmt(row.count || 0) + "/" + fmt(row.total || 0)
+        case "CountItems": {
+          // Oracle: a group with nested groups shows «nested groups/phrases»
+          // (e.g. 214/6930); a leaf group shows only its phrase count.
+          var nested = Number(row.child_count || 0);
+          return nested
+            ? fmt(nested) + "/" + fmt(row.total || 0)
             : fmt(row.total || row.count || 0);
+        }
         case "P_N1": case "P_N2": case "P_N3": case "P_N4": {
           // Group cells show the Σ-dialog aggregate only; the reference leaves
           // them empty until an operation is chosen.
@@ -939,6 +945,8 @@
     }
     nodes.forEach(function (node) { renderGroup(table, tab, node, 0, !!filtered); });
     table.scrollTop = scroll;
+    var head = qs('[data-grid-head="' + tab + '"]');
+    if (head) head.scrollLeft = table.scrollLeft;
   }
 
   function buildGroupRow(tab, node, depth) {
@@ -949,6 +957,7 @@
     row.dataset.tab = tab;
     row.dataset.depth = String(depth);
     row.dataset.key = tab + ":group:" + node.id;
+    row._kaEntry = selectionEntry(tab, "group", node);
     row.dataset.name = node.name || "";
     row.style.setProperty("--depth", depth);
     row.style.gridTemplateColumns = columnLayout(tab).template;
@@ -967,6 +976,10 @@
     name.appendChild(label);
 
     columnLayout(tab).keys.forEach(function (col) {
+      if (col.key === "select") {
+        row.appendChild(buildSelectCell(tab, "group", node));
+        return;
+      }
       if (col.key === "name") { row.appendChild(name); return; }
       row.appendChild(el("span", isNumericColumn(col.key) ? "ka-num" : (col.key === "P_S3" ? "ka-lang" : (col.key === "P_S4" ? "ka-vert" : "")), cellText(tab, "group", node, col.key)));
     });
@@ -981,7 +994,9 @@
     });
     row.addEventListener("contextmenu", function (event) {
       event.preventDefault();
-      if (!row.classList.contains("selected")) selectRow(row, tab, "group", node, false);
+      // Marks (checkboxes) are independent of the focused row: a right-click
+      // must not drop the marked set the group operations act on.
+      if (!state.multi.length) selectRow(row, tab, "group", node, false);
       showGroupMenu(event.clientX, event.clientY, tab, node);
     });
     toggle.addEventListener("click", function (event) {
@@ -1018,6 +1033,7 @@
     row.dataset.tab = tab;
     row.dataset.depth = String(depth);
     row.dataset.key = tab + ":phrase:" + (phrase.row_id || phrase.phrase_id || 0);
+    row._kaEntry = selectionEntry(tab, "phrase", phrase);
     row.dataset.name = phrase.text || "";
     row.style.setProperty("--depth", depth);
     row.style.gridTemplateColumns = columnLayout(tab).template;
@@ -1047,6 +1063,10 @@
     name.appendChild(label);
 
     columnLayout(tab).keys.forEach(function (col) {
+      if (col.key === "select") {
+        row.appendChild(buildSelectCell(tab, "phrase", phrase));
+        return;
+      }
       if (col.key === "name") { row.appendChild(name); return; }
       row.appendChild(el("span", isNumericColumn(col.key) ? "ka-num" : (col.key === "P_S3" ? "ka-lang" : (col.key === "P_S4" ? "ka-vert" : "")), cellText(tab, "phrase", phrase, col.key)));
     });
@@ -1056,7 +1076,7 @@
     });
     row.addEventListener("contextmenu", function (event) {
       event.preventDefault();
-      if (!row.classList.contains("selected")) selectRow(row, tab, "phrase", phrase, false);
+      if (!state.multi.length) selectRow(row, tab, "phrase", phrase, false);
       showPhraseMenu(event.clientX, event.clientY, tab, phrase);
     });
     if (row.draggable) {
@@ -1205,6 +1225,42 @@
       payload: payload
     };
   }
+  function entryKey(entry) {
+    return entry.tab + ":" + entry.kind + ":" + entry.id;
+  }
+  function isMarked(entry) {
+    return state.multi.some(function (item) {
+      return item.tab === entry.tab && item.kind === entry.kind && item.id === entry.id;
+    });
+  }
+  function buildSelectCell(tab, kind, payload) {
+    var entry = selectionEntry(tab, kind, payload);
+    var cell = el("span", "ka-select");
+    var box = document.createElement("input");
+    box.type = "checkbox";
+    box.className = "ka-select-box";
+    box.dataset.select = entryKey(entry);
+    box.checked = isMarked(entry);
+    box.setAttribute("aria-label", "Отметить строку для групповой операции");
+    box.title = "Отметка для групповой операции";
+    box.addEventListener("click", function (event) {
+      event.stopPropagation();
+      toggleMark(entry);
+    });
+    cell.appendChild(box);
+    return cell;
+  }
+  function toggleMark(entry) {
+    var index = state.multi.findIndex(function (item) {
+      return item.tab === entry.tab && item.kind === entry.kind && item.id === entry.id;
+    });
+    if (index === -1) state.multi.push(entry);
+    else state.multi.splice(index, 1);
+    state.selected = entry;
+    updateSelectionUI();
+    updateButtons();
+    setStatus("Отмечено: " + state.multi.length);
+  }
   function selectRow(row, tab, kind, payload, additive) {
     var entry = selectionEntry(tab, kind, payload);
     if (additive) {
@@ -1214,7 +1270,9 @@
       if (index !== -1) state.multi.splice(index, 1);
       else state.multi.push(entry);
     } else {
-      state.multi = [entry];
+      // A plain click focuses a row; it must not drop the checkbox marks the
+      // group operations act on (the oracle keeps focus and marks separate).
+      if (!state.multi.length) state.multi = [entry];
     }
     state.selected = state.multi.length ? state.multi[state.multi.length - 1] : null;
     updateSelectionUI();
@@ -1227,16 +1285,18 @@
     updateButtons();
   }
   function updateSelectionUI() {
-    qsa(".ka-row.selected", app).forEach(function (item) { item.classList.remove("selected"); });
-    state.multi.forEach(function (entry) {
-      var key = entry.tab + ":" + entry.kind + ":" + entry.id;
-      qsa(".ka-row", app).forEach(function (row) {
-        if (row.dataset.key === key) row.classList.add("selected");
+    qsa(".ka-row", app).forEach(function (row) {
+      var marked = state.multi.some(function (entry) {
+        return row.dataset.key === entryKey(entry);
       });
+      row.classList.toggle("selected", marked);
+      var box = row.querySelector("input[data-select]");
+      if (box) box.checked = marked;
     });
   }
   function clearSelection() {
     qsa(".ka-row.selected", app).forEach(function (item) { item.classList.remove("selected"); });
+    qsa("input[data-select]", app).forEach(function (box) { box.checked = false; });
     state.multi = [];
     state.selected = null;
     updateButtons();
@@ -1382,12 +1442,67 @@
     }
   }
 
+  function copySelectedText() {
+    var texts = state.multi.map(function (entry) { return entry.text; })
+      .filter(function (text) { return text; });
+    copyText(texts.join("\r\n"));
+  }
+
+  function invertMarks(tab) {
+    var rows = qsa('[data-table="' + tab + '"] .ka-row');
+    var next = [];
+    rows.forEach(function (row) {
+      if (row._kaEntry && !isMarked(row._kaEntry)) next.push(row._kaEntry);
+    });
+    state.multi = next;
+    state.selected = next.length ? next[next.length - 1] : null;
+    updateSelectionUI();
+    updateButtons();
+    setStatus("Отмечено: " + next.length);
+  }
+
+  async function createGroupsFromMarks() {
+    var entries = selectedEntries("phrase");
+    if (!entries.length) {
+      setStatus("Отметьте фразы, чтобы создать группы.", true);
+      return;
+    }
+    var created = 0;
+    try {
+      for (var i = 0; i < entries.length; i += 1) {
+        var entry = entries[i];
+        var parentId = Number((entry.payload && entry.payload.group_id) || 0);
+        var group = await api("/api/workspace/groups", {
+          method: "POST",
+          body: formData({ name: entry.text, tab: entry.tab, parent_id: parentId })
+        });
+        var phraseId = entry.tab === "clusters" ? entry.phraseId : entry.id;
+        await api("/api/workspace/phrases/" + phraseId + "/move", {
+          method: "POST",
+          body: formData({ group_id: group.id, tab: entry.tab })
+        });
+        created += 1;
+      }
+      setStatus("Создано групп: " + created);
+      clearSelection();
+      await reloadBothTabs();
+    } catch (err) {
+      setStatus("Ошибка: " + err.message, true);
+      if (created) await reloadBothTabs();
+    }
+  }
+
   function showGroupMenu(x, y, tab, node) {
     var sentinel = Number(node.id) === -1;
     var items = [
       { label: "Новая подгруппа…", disabled: readonly || sentinel, run: function () { openNewGroup(tab, sentinel ? 0 : Number(node.id)); } },
       { label: "Переименовать…", disabled: readonly || sentinel, run: function () { openRename(tab, node); } },
       { label: "Удалить…", disabled: readonly || sentinel, run: function () { openDeleteSelection(); } },
+      { sep: true },
+      { label: "Копировать текст", run: copySelectedText },
+      { label: "Инвертировать отметку", run: function () { invertMarks(tab); } },
+      { label: "Снять отметку по всем фразам", run: clearSelection },
+      { label: "Создать группы по каждой отмеченной фразе", disabled: readonly, run: createGroupsFromMarks },
       { sep: true },
       { label: "Переместить в…", disabled: readonly || sentinel, run: function () { openMove(); } },
       { label: "Показ/скрыть", disabled: readonly, run: function () { toggleVisibility(); } }
@@ -1405,7 +1520,11 @@
 
   function showPhraseMenu(x, y, tab, phrase) {
     var items = [
-      { label: "Копировать фразу", run: function () { copyText(phrase.text || ""); } },
+      { label: "Копировать текст", run: copySelectedText },
+      { label: "Инвертировать отметку", run: function () { invertMarks(tab); } },
+      { label: "Снять отметку по всем фразам", run: clearSelection },
+      { label: "Создать группы по каждой отмеченной фразе", disabled: readonly, run: createGroupsFromMarks },
+      { sep: true },
       { label: "Переместить в…", disabled: readonly, run: function () { openMove(); } },
       { label: "Показ/скрыть", disabled: readonly, run: function () { toggleVisibility(); } }
     ];
@@ -2242,6 +2361,15 @@
     qsa("[data-zoom]").forEach(function (button) {
       button.addEventListener("click", function () { setZoom(Number(button.dataset.zoom) * 10); });
     });
+    qsa("[data-table]").forEach(function (table) {
+      // The header is a separate grid: keep it locked to the body's
+      // horizontal scroll so column labels stay over their columns.
+      table.addEventListener("scroll", function () {
+        var pane = table.closest(".ka-pane");
+        var head = pane ? pane.querySelector("[data-grid-head]") : null;
+        if (head) head.scrollLeft = table.scrollLeft;
+      });
+    });
     qsa(".ka-engine").forEach(function (button) {
       button.addEventListener("click", function () { setEngine(button.dataset.engine); });
     });
@@ -2336,8 +2464,12 @@
         var input = qs('[data-filter="' + currentTab() + '"]');
         if (input) input.focus();
       }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c" && !typing && state.selected) {
-        copyText(state.selected.text || "");
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "i" && !typing) {
+        event.preventDefault();
+        invertMarks(currentTab());
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c" && !typing && state.multi.length) {
+        copySelectedText();
       }
     });
 

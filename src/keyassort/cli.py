@@ -20,14 +20,14 @@ from typing import Any, Iterable, Sequence
 
 from . import __version__, crypto, formats, languages
 from .cleaning import CleaningTools
-from .clustering import ClusterEngine, apply_clusters
+from .clustering import DEFAULT_ENGINE, ClusterEngine, apply_clusters
 from .collect import CollectionSettings, CollectionWriter, XmlRiverCollector
 from .db import CLUSTER_TAB, RESULT_TAB, KapError
 from .kap import KapProject
 from .models import Group
 from .niche import NicheAnalysis
 from .positions import PositionColumn, PositionStore
-from .serp import ENGINE_IDS, SerpRepository
+from .serp import SerpRepository
 
 __all__ = ["build_parser", "main"]
 
@@ -541,6 +541,9 @@ def cmd_cluster(args: argparse.Namespace) -> int:
         if not phrase_ids:
             print("no phrases with SERP data")
             return 0
+        # Оракул — один движок на прогон.  --all-engines — явное расширение union.
+        cluster_engine = None if args.all_engines else args.engine
+        engine_label = "all" if cluster_engine is None else args.engine
         engine = ClusterEngine(project)
         if args.site:
             results = engine.cluster_by_site(
@@ -549,7 +552,7 @@ def cmd_cluster(args: argparse.Namespace) -> int:
                 strength=args.strength,
                 top_n=args.top_n,
                 exclusions=set(args.exclude),
-                engine=args.engine,
+                engine=cluster_engine,
             )
         else:
             results = engine.cluster(
@@ -560,13 +563,14 @@ def cmd_cluster(args: argparse.Namespace) -> int:
                 markers=set(args.marker),
                 top_n=args.top_n,
                 exclusions=set(args.exclude),
-                engine=args.engine,
+                engine=cluster_engine,
             )
         assigned = sum(len(result.phrase_ids) for result in results)
         if args.json:
             payload = {
                 "mode": "site" if args.site else args.mode,
                 "strength": args.strength,
+                "engine": engine_label,
                 "clusters": len(results),
                 "assigned": assigned,
                 "stats": engine.last_stats,
@@ -577,8 +581,8 @@ def cmd_cluster(args: argparse.Namespace) -> int:
                 _print_json(payload)
             else:
                 print(
-                    f"dry run: {len(results)} clusters, {assigned} phrases "
-                    f"({engine.last_stats})"
+                    f"dry run: {len(results)} clusters, {assigned} phrases, "
+                    f"engine {engine_label} ({engine.last_stats})"
                 )
             return 0
         if not _confirm(
@@ -598,7 +602,7 @@ def cmd_cluster(args: argparse.Namespace) -> int:
             return 0
         print(
             f"clustered {written['phrases']} phrases into {written['clusters']} clusters "
-            f"(deleted {written['deleted']} old)"
+            f"(deleted {written['deleted']} old, engine {engine_label})"
         )
         tops = {}
         for result in results:
@@ -1012,7 +1016,6 @@ def cmd_collect_serp(args: argparse.Namespace) -> int:
     skipped: list[str] = []
     with _open(args, readonly=args.dry_run) as project:
         repo = SerpRepository(project)
-        conn = project.connection
         resolve_group = None if args.dry_run else args.group
         for text, urls in data.items():
             phrase_id = _resolve_phrase_id(project, text, resolve_group)
@@ -1022,19 +1025,13 @@ def cmd_collect_serp(args: argparse.Namespace) -> int:
             if not args.dry_run:
                 # Oracle evidence: the vendor skips phrases that already have
                 # SERP rows for the engine unless "re-collect" is requested.
-                if not args.recollect:
-                    existing = conn.execute(
-                        "SELECT 1 FROM SprUrls WHERE id_phrase = ? AND "
-                        "SearchSystem = ? LIMIT 1",
-                        (phrase_id, ENGINE_IDS[args.engine]),
-                    ).fetchone()
-                    if existing is not None:
-                        skipped.append(text)
-                        continue
+                if not args.recollect and repo.has_rows(phrase_id, args.engine):
+                    skipped.append(text)
+                    continue
                 stored += repo.set_phrase_urls(phrase_id, args.engine, urls, args.top_n)
     print(
-        f"collected {len(data)} phrases, stored {stored} SERP rows, "
-        f"skipped {len(skipped)}"
+        f"collected {len(data)} phrases (engine {args.engine}), "
+        f"stored {stored} SERP rows, skipped {len(skipped)}"
     )
     for text in skipped:
         print(f"skipped: {text}")
@@ -1487,7 +1484,15 @@ def build_parser() -> argparse.ArgumentParser:
     cluster.add_argument("--mode", choices=("soft", "middle", "hard"), default="hard")
     cluster.add_argument("--strength", type=int, default=2)
     cluster.add_argument("--top-n", type=int, default=20)
-    cluster.add_argument("--engine", choices=("yandex", "google"), default=None)
+    cluster_engine = cluster.add_mutually_exclusive_group()
+    cluster_engine.add_argument(
+        "--engine", choices=("yandex", "google"), default=DEFAULT_ENGINE
+    )
+    cluster_engine.add_argument(
+        "--all-engines",
+        action="store_true",
+        help="explicitly union both engines (the oracle clusters one engine)",
+    )
     cluster.add_argument("--group", type=int, default=None)
     cluster.add_argument("--marker", action="append", type=int, default=[])
     cluster.add_argument("--exclude", action="append", default=[])

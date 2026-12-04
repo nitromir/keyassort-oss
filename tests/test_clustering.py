@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from _kap_fixture import SCHEMA
+from keyassort.cli import main
 from keyassort.clustering import ClusterEngine, ClusterResult, apply_clusters
 from keyassort.crypto import decrypt_text, encrypt
 from keyassort.kap import KapProject
@@ -760,6 +761,75 @@ def test_search_system_filter(tmp_path: Path) -> None:
         ids["gb"],
     }
     assert set(google_tops["missing"]) == {ids["ya"], ids["yb"]}
+
+
+def test_default_engine_is_single(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI clusters one engine by default; --all-engines is the union opt-in.
+
+    Oracle evidence: ``ParamsClast.SearchSystem`` binds a run to the single
+    active engine (docs/behavior/clustering.md §5 item 5).  The Google side
+    has three phrases, the Yandex side two, so the assigned counts prove which
+    engine was read.
+    """
+    phrases = {
+        "ga": [f"https://google.example/{index}" for index in range(1, 4)],
+        "gb": [f"https://google.example/{index}" for index in range(1, 4)],
+        "gc": [f"https://google.example/{index}" for index in range(1, 4)],
+        "ya": [f"https://yandex.example/{index}" for index in range(1, 4)],
+        "yb": [f"https://yandex.example/{index}" for index in range(1, 4)],
+    }
+    systems = {
+        (phrase, url): 1
+        for phrase in ("ya", "yb")
+        for url in phrases[phrase]
+    }
+    path = tmp_path / "dual.kap"
+    _build_project(path, phrases, systems=systems)
+    conn = sqlite3.connect(str(path))
+    conn.execute("UPDATE Phrases SET Visible = 1")
+    conn.commit()
+    conn.close()
+
+    def run(*extra: str) -> dict[str, object]:
+        assert (
+            main(
+                [
+                    "cluster",
+                    str(path),
+                    "--mode",
+                    "middle",
+                    "--strength",
+                    "3",
+                    "--top-n",
+                    "10",
+                    "--no-migration",
+                    "--dry-run",
+                    "--json",
+                    *extra,
+                ]
+            )
+            == 0
+        )
+        return json.loads(capsys.readouterr().out)
+
+    default = run()
+    assert default["engine"] == "google"
+    assert default["clusters"] == 1
+    assert default["assigned"] == 3
+
+    google = run("--engine", "google")
+    assert google["engine"] == "google"
+    assert (google["clusters"], google["assigned"]) == (1, 3)
+
+    yandex = run("--engine", "yandex")
+    assert yandex["engine"] == "yandex"
+    assert (yandex["clusters"], yandex["assigned"]) == (1, 2)
+
+    combined = run("--all-engines")
+    assert combined["engine"] == "all"
+    assert (combined["clusters"], combined["assigned"]) == (2, 5)
 
 
 # ---------------------------------------------------------------------------

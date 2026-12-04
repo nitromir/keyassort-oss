@@ -313,6 +313,102 @@ def test_invalid_engine_and_readonly(
         readonly_repo.clear()
 
 
+def test_collected_helpers_are_engine_scoped(project: KapProject) -> None:
+    repo = SerpRepository(project)
+    conn = project.connection
+    google_id = _phrase_id(project, "crm for agency")
+    yandex_id = _phrase_id(project, "crm demo")
+    conn.execute(
+        "UPDATE Phrases SET Visible = 1 WHERE Id IN (?, ?)", (google_id, yandex_id)
+    )
+    repo.set_phrase_urls(google_id, "google", ["https://g.example/1"])
+    repo.set_phrase_urls(yandex_id, "yandex", ["https://y.example/1"])
+    conn.commit()
+
+    google_ids = repo.collected_phrase_ids("google")
+    yandex_ids = repo.collected_phrase_ids("yandex")
+    assert google_ids == {google_id}
+    assert yandex_ids == {yandex_id}
+    assert not google_ids & yandex_ids
+    assert repo.count_collected("google") == 1
+    assert repo.count_collected("yandex") == 1
+
+    expected = int(
+        conn.execute(
+            "SELECT count(DISTINCT s.id_phrase) FROM SprUrls s "
+            "JOIN Phrases p ON p.Id = s.id_phrase "
+            "WHERE s.SearchSystem = 2 AND p.Visible = 1"
+        ).fetchone()[0]
+    )
+    assert repo.count_collected("google") == expected
+
+    assert repo.has_rows(google_id, "google") is True
+    assert repo.has_rows(google_id, "yandex") is False
+    assert repo.has_rows(yandex_id, "google") is False
+
+    # tab_id scopes Phrases.idTab, visible_only scopes the working set.
+    conn.execute("UPDATE Phrases SET idTab = 2 WHERE Id = ?", (yandex_id,))
+    assert repo.collected_phrase_ids("yandex", tab_id=1) == set()
+    assert repo.collected_phrase_ids("yandex", tab_id=2) == {yandex_id}
+    conn.execute("UPDATE Phrases SET Visible = 0 WHERE Id = ?", (google_id,))
+    assert repo.collected_phrase_ids("google") == set()
+    assert repo.collected_phrase_ids("google", visible_only=False) == {google_id}
+
+
+def test_collect_targets_skip_and_replace_one_engine(project: KapProject) -> None:
+    repo = SerpRepository(project)
+    conn = project.connection
+    crm_id = _phrase_id(project, "crm for agency")
+    demo_id = _phrase_id(project, "crm demo")
+    other_id = _phrase_id(project, "crm pricing")
+    repo.set_phrase_urls(crm_id, "google", ["https://g.example/1", "https://g.example/2"])
+    repo.set_phrase_urls(crm_id, "yandex", ["https://y.example/1"])
+    repo.set_phrase_urls(demo_id, "yandex", ["https://y.example/2"])
+    repo.set_phrase_urls(other_id, "google", ["https://other.example/1"])
+    conn.commit()
+
+    def dump() -> list[tuple[int, int, int, int]]:
+        return [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT id_phrase, npp, id_url, SearchSystem FROM SprUrls "
+                "ORDER BY id_phrase, SearchSystem, npp"
+            )
+        ]
+
+    before = dump()
+    # new: demo has no Google rows -> target; crm and its other-engine block stay.
+    assert repo.collect_targets([crm_id, demo_id], "google") == [demo_id]
+    assert repo.collect_targets([crm_id, demo_id], "google", "new") == [demo_id]
+    assert dump() == before
+
+    # all: both phrases become targets, only the Google block of those ids goes.
+    assert repo.collect_targets([crm_id, demo_id], "google", "all") == [
+        crm_id,
+        demo_id,
+    ]
+    after = dump()
+    assert {row for row in after if row[3] == 2} == {
+        row for row in before if row[3] == 2 and row[0] == other_id
+    }
+    assert [row for row in after if row[3] == 1] == [
+        row for row in before if row[3] == 1
+    ]
+    assert repo.has_rows(crm_id, "google") is False
+    assert repo.has_rows(crm_id, "yandex") is True
+    assert repo.has_rows(other_id, "google") is True
+
+    for mode in ("add", "checked"):
+        with pytest.raises(NotImplementedError):
+            repo.collect_targets([crm_id], "google", mode)
+    with pytest.raises(SerpError):
+        repo.collect_targets([crm_id], "google", "bogus")
+
+    with KapProject(project.path, readonly=True) as readonly:
+        with pytest.raises(KapError):
+            SerpRepository(readonly).collect_targets([crm_id], "google", "all")
+
+
 def test_real_project_serp(real_kap_path: Path, tmp_path: Path) -> None:
     with KapProject(real_kap_path, readonly=True) as project:
         conn = project.connection

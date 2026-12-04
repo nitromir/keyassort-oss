@@ -498,6 +498,62 @@ class SerpRepository:
         )
         return [str(row[0]) for row in rows if row[0]]
 
+    def collected_phrase_ids(
+        self,
+        engine: str,
+        tab_id: int | None = None,
+        visible_only: bool = True,
+    ) -> set[int]:
+        """Return phrase ids that have ``SprUrls`` rows for exactly ``engine``.
+
+        Args:
+            engine: ``"yandex"`` or ``"google"``.
+            tab_id: Restrict to ``Phrases.idTab``; ``None`` means every tab.
+            visible_only: Keep the left-pane working set
+                (``Phrases.Visible = 1``), the oracle's collected counter.
+
+        The filter is one ``SearchSystem = ?`` predicate; engines are never
+        unioned.
+        """
+        search_system = _engine_id(engine)
+        if not self._has_serp():
+            return set()
+        sql = (
+            "SELECT DISTINCT s.id_phrase FROM SprUrls s "
+            "JOIN Phrases p ON p.Id = s.id_phrase "
+            "WHERE s.SearchSystem = ?"
+        )
+        params: list[Any] = [search_system]
+        if tab_id is not None:
+            sql += " AND p.idTab = ?"
+            params.append(int(tab_id))
+        if visible_only:
+            sql += " AND p.Visible = 1"
+        return {
+            int(row[0])
+            for row in self.project.connection.execute(sql, params)
+        }
+
+    def count_collected(
+        self,
+        engine: str,
+        tab_id: int | None = None,
+        visible_only: bool = True,
+    ) -> int:
+        """Count phrases collected for exactly ``engine`` (same scope as ids)."""
+        return len(self.collected_phrase_ids(engine, tab_id, visible_only))
+
+    def has_rows(self, phrase_id: int, engine: str) -> bool:
+        """Return True when ``phrase_id`` has SERP rows for exactly ``engine``."""
+        search_system = _engine_id(engine)
+        if not self._has_serp():
+            return False
+        row = self.project.connection.execute(
+            "SELECT 1 FROM SprUrls WHERE id_phrase = ? AND SearchSystem = ? LIMIT 1",
+            (int(phrase_id), search_system),
+        ).fetchone()
+        return row is not None
+
     def set_phrase_urls(
         self,
         phrase_id: int,
@@ -537,6 +593,67 @@ class SerpRepository:
                 rows,
             )
         return len(rows)
+
+    def collect_targets(
+        self,
+        phrase_ids: Sequence[int],
+        engine: str,
+        mode: str = "new",
+    ) -> list[int]:
+        """Return phrase ids the collector must write for ``engine``.
+
+        Mirrors the oracle ``TypeOfDataCollection`` modes:
+
+        * ``"new"`` (default) - skip phrases that already have ``SprUrls``
+          rows for the engine; nothing is deleted.
+        * ``"all"`` - keep every phrase and delete only this engine's rows
+          before the write; the other engine's block is untouched.
+        * ``"add"`` / ``"checked"`` - not implemented until the oracle's exact
+          semantics are confirmed.
+
+        Raises:
+            SerpError: For an unknown mode or engine.
+            NotImplementedError: For ``"add"`` / ``"checked"``.
+            KapError: If ``"all"`` runs on a read-only project.
+        """
+        value = str(mode).strip().lower()
+        if value not in {"new", "all", "add", "checked"}:
+            raise SerpError(
+                f"unknown collection mode {mode!r}; expected new, all, add or checked"
+            )
+        search_system = _engine_id(engine)
+        ids = list(dict.fromkeys(int(phrase_id) for phrase_id in phrase_ids))
+        if value in {"add", "checked"}:
+            raise NotImplementedError(
+                f"collection mode {value!r} is not confirmed by the oracle yet"
+            )
+        if not ids or not self._has_serp():
+            return ids
+        if value == "new":
+            existing: set[int] = set()
+            for chunk in _chunks(ids, 900):
+                marks = ",".join("?" * len(chunk))
+                existing.update(
+                    int(row[0])
+                    for row in self.project.connection.execute(
+                        f"SELECT DISTINCT id_phrase FROM SprUrls "
+                        f"WHERE SearchSystem = ? AND id_phrase IN ({marks})",
+                        [search_system, *chunk],
+                    )
+                )
+            return [phrase_id for phrase_id in ids if phrase_id not in existing]
+
+        # "all": удалить только блок целевого движка перед записью.
+        conn = self._require_write()
+        with self._lock, transaction(conn):
+            for chunk in _chunks(ids, 900):
+                marks = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"DELETE FROM SprUrls WHERE SearchSystem = ? "
+                    f"AND id_phrase IN ({marks})",
+                    [search_system, *chunk],
+                )
+        return ids
 
     def list_urls(self) -> list[str]:
         """Return the URLs pinned in ``ListUrls`` (the placeholder is skipped)."""

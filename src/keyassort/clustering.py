@@ -105,8 +105,10 @@ order is still unproven.  Known risks:
   Clustering is pure URL overlap.
 * ``soft`` and ``hard`` were not run against the oracle in the current wave.
 * ``SearchSystem`` is not part of the reference method signature available to
-  us.  By default all engines are combined; pass ``engine="google"`` or
-  ``engine="yandex"`` to match the reference's per-engine setting.
+  us.  Oracle evidence (``docs/behavior/clustering.md`` §5 item 5) shows that
+  a run uses exactly one engine (``ParamsClast.SearchSystem``).
+  ``engine=None`` is kept as an explicit extension that unions both engines;
+  production callers pass :data:`DEFAULT_ENGINE` or the user's active engine.
 * The mapping between ``Clusters.StrongClustering`` (observed 2..3) and the
   numeric ``strength`` is not confirmed.  ``RECOMMENDED_STRENGTH`` follows the
   vendor's published clean values (hard 2, middle 3, soft 4).
@@ -133,7 +135,11 @@ from . import crypto, db
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .kap import KapProject
 
-__all__ = ["ClusterEngine", "ClusterResult", "apply_clusters"]
+__all__ = ["DEFAULT_ENGINE", "ClusterEngine", "ClusterResult", "apply_clusters"]
+
+#: Engine a production clustering run uses unless the caller passes one.
+#: The oracle binds a run to the single active engine (``ParamsClast.SearchSystem``).
+DEFAULT_ENGINE = "google"
 
 _MODES = ("soft", "middle", "hard")
 _IN_CHUNK = 500
@@ -341,8 +347,9 @@ class ClusterEngine:
             markers: Phrase ids that must become cluster tops/seeds (CLU-06).
             top_n: Only the first N URLs per phrase take part (CLU-09).
             exclusions: URL exclusion rules; see the module docstring.
-            engine: Optional ``SearchSystem`` filter (1/``"yandex"`` or
-                2/``"google"``).  ``None`` combines every engine.
+            engine: ``SearchSystem`` filter (1/``"yandex"`` or 2/``"google"``).
+                ``None`` is an explicit extension that unions both engines;
+                the oracle always clusters one engine.
 
         Returns:
             Groups ordered by size (descending) and top phrase id.  Phrases
@@ -441,7 +448,8 @@ class ClusterEngine:
                 does not need a shared-URL threshold.
             top_n: Only the first N URLs per phrase take part.
             exclusions: URL exclusion rules; see the module docstring.
-            engine: Optional ``SearchSystem`` filter.
+            engine: ``SearchSystem`` filter; ``None`` unions both engines
+                (explicit extension, not the oracle behavior).
 
         Returns:
             One :class:`ClusterResult` per site page with at least two
@@ -540,7 +548,8 @@ class ClusterEngine:
         Args:
             phrase_ids: Phrases to compare.
             top_n: Number of SERP positions per phrase.
-            engine: Optional ``SearchSystem`` filter.
+            engine: ``SearchSystem`` filter.  ``None`` keeps both engines;
+                the oracle compare window shows both, so this is fine here.
 
         Returns:
             A dictionary with ``top_n``, ``phrases`` (id, decrypted text and
@@ -622,7 +631,8 @@ class ClusterEngine:
             strength: Minimum overlap with the group URL union.
             top_n: Only the first N URLs per phrase take part.
             exclusions: URL exclusion rules; see the module docstring.
-            engine: Optional ``SearchSystem`` filter.
+            engine: ``SearchSystem`` filter; ``None`` unions both engines
+                (explicit extension, not the oracle behavior).
 
         Returns:
             ``assignments`` (phrase id -> group id), ``unassigned``,

@@ -817,18 +817,22 @@
 
   var topicsEngine = "google";
 
-  function topicsCluster() {
+  function topicsScopeFor(tab, selected) {
+    if (selected.kind !== "group" && selected.kind !== "phrase") return null;
+    var id = selected.kind === "group"
+      ? Number(selected.id)
+      : Number((selected.payload && selected.payload.group_id) || 0);
+    if (!id) return null;
+    var kind = tab === "clusters" ? "cluster" : "group";
+    var node = KA.findNode((state.tabs[tab] || {}).nodes || [], id);
+    return { kind: kind, id: id, name: node ? node.name || "" : "" };
+  }
+
+  function topicsScope() {
     var selected = state.selected;
-    if (!selected || selected.tab !== "clusters") return null;
-    if (selected.kind === "group") {
-      return { id: Number(selected.id), name: selected.text || "" };
-    }
-    if (selected.kind === "phrase") {
-      var clusterId = Number((selected.payload && selected.payload.group_id) || 0);
-      if (!clusterId) return null;
-      var node = KA.findNode(state.tabs.clusters.nodes || [], clusterId);
-      return { id: clusterId, name: node ? node.name || "" : "" };
-    }
+    if (!selected) return null;
+    if (selected.tab === "clusters") return topicsScopeFor("clusters", selected);
+    if (selected.tab === "results") return topicsScopeFor("results", selected);
     return null;
   }
 
@@ -877,21 +881,28 @@
     var host = qs("[data-topics-result]");
     var summary = qs("[data-topics-summary]");
     var scope = qs("[data-topics-scope]");
-    var clusterId = scope.value === "" ? null : Number(scope.value);
-    var scopeLabel = clusterId === null
-      ? "весь проект"
-      : (scope.options[scope.selectedIndex] ? scope.options[scope.selectedIndex].textContent : ("кластер #" + clusterId));
+    var raw = scope.value || "";
+    var parts = raw.split(":");
+    var scoped = parts.length === 2;
+    var scopeLabel = scoped && scope.options[scope.selectedIndex]
+      ? scope.options[scope.selectedIndex].textContent
+      : "весь проект";
     host.textContent = "Загрузка…";
     summary.textContent = "";
     var params = new URLSearchParams();
     params.set("engine", topicsEngine);
-    params.set("min_occurrences", "10");
+    // The original project-wide window only shows sites with 10+ mentions.
+    // A cluster/group holds few phrases, so its tree keeps every site.
+    params.set("min_occurrences", scoped ? "1" : "10");
     params.set("limit", "10000");
-    if (clusterId !== null) params.set("cluster_id", String(clusterId));
+    if (scoped) params.set(parts[0] === "group" ? "group_id" : "cluster_id", parts[1]);
     try {
       var payload = await api("/api/workspace/topics?" + params.toString());
       summary.textContent = (payload.engine === "yandex" ? "Yandex" : "Google") +
-        " · " + scopeLabel + " · минимум " + payload.min_occurrences + " упоминаний";
+        " · " + scopeLabel + " · " +
+        (payload.min_occurrences > 1
+          ? "минимум " + payload.min_occurrences + " упоминаний"
+          : "все сайты");
       renderTopics(host, payload.rows || []);
     } catch (err) {
       host.textContent = "Ошибка: " + err.message;
@@ -900,20 +911,23 @@
 
   function openTopics() {
     var scope = qs("[data-topics-scope]");
-    var cluster = topicsCluster();
+    var selectedScope = topicsScope();
     topicsEngine = "google";
     scope.textContent = "";
     var all = el("option", "", "Весь проект");
     all.value = "";
     scope.appendChild(all);
-    if (cluster) {
-      var option = el("option", "", "Кластер: " + (cluster.name || ("#" + cluster.id)));
-      option.value = String(cluster.id);
+    if (selectedScope) {
+      var label = (selectedScope.kind === "cluster" ? "Кластер: " : "Группа: ") +
+        (selectedScope.name || ("#" + selectedScope.id));
+      var option = el("option", "", label);
+      option.value = selectedScope.kind + ":" + selectedScope.id;
       scope.appendChild(option);
     }
-    // The original window is project-wide; the cluster scope is an extra.
-    scope.value = "";
-    scope.disabled = !cluster;
+    // Scoped view is what the user asks for after clicking a group; the
+    // project-wide list stays one dropdown step away and matches the oracle.
+    scope.value = selectedScope ? selectedScope.kind + ":" + selectedScope.id : "";
+    scope.disabled = !selectedScope;
     updateTopicsEngines();
     KA.openModal("topics");
     loadTopics();

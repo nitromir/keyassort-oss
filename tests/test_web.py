@@ -380,7 +380,7 @@ def test_niche_page(client: TestClient) -> None:
 
 
 def test_workspace_topics_api(client: TestClient, project_path: Path) -> None:
-    """The popup API is project-wide by default and cluster-scoped on request."""
+    """The popup API is project-wide by default and scoped on request."""
     conn = sqlite3.connect(str(project_path))
     try:
         pairs = conn.execute(
@@ -391,15 +391,46 @@ def test_workspace_topics_api(client: TestClient, project_path: Path) -> None:
         assert len(pairs) == 2, "sample project needs at least two clusters with SERP rows"
         cluster_a, cluster_b = int(pairs[0][0]), int(pairs[1][0])
         expected = conn.execute(
+            "WITH RECURSIVE tree(id) AS ("
+            "  SELECT Id FROM Clusters WHERE Id = ?"
+            "  UNION ALL"
+            "  SELECT c.Id FROM Clusters c JOIN tree t ON c.ParentID = t.id"
+            ") "
             "SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) AS origin, "
             "count(*) AS mentions, count(DISTINCT s.id_phrase) AS phrases "
             "FROM SprUrls s JOIN UrlsAll u ON u.id = s.id_url "
             "JOIN Phrases p ON p.Id = s.id_phrase "
-            "WHERE p.Cluster = ? AND s.Disabled = 0 AND u.host <> '' "
+            "WHERE p.Cluster IN (SELECT id FROM tree) AND s.Disabled = 0 AND u.host <> '' "
             "AND instr(u.url, '://') > 0 AND s.SearchSystem = 2 "
             "GROUP BY origin HAVING mentions >= 10 "
             "ORDER BY mentions DESC, origin LIMIT 1",
             (cluster_a,),
+        ).fetchone()
+        group_row = conn.execute(
+            "SELECT leaf.parentID, count(*) AS n FROM ResTable leaf "
+            "JOIN ResTable g ON g.id = leaf.parentID AND g.isGroup = 1 "
+            "WHERE leaf.isGroup = 0 GROUP BY leaf.parentID "
+            "ORDER BY n DESC, leaf.parentID LIMIT 1"
+        ).fetchone()
+        assert group_row is not None, "sample project needs a group with phrases"
+        group_id = int(group_row[0])
+        group_expected = conn.execute(
+            "WITH RECURSIVE subtree(id) AS ("
+            "  SELECT id FROM ResTable WHERE id = ? AND isGroup = 1"
+            "  UNION ALL"
+            "  SELECT r.id FROM ResTable r JOIN subtree s ON r.parentID = s.id"
+            "  WHERE r.isGroup = 1"
+            ") "
+            "SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) AS origin, "
+            "count(*) AS mentions, count(DISTINCT s.id_phrase) AS phrases "
+            "FROM SprUrls s JOIN UrlsAll u ON u.id = s.id_url "
+            "WHERE EXISTS (SELECT 1 FROM ResTable leaf JOIN subtree ON subtree.id = leaf.parentID "
+            "WHERE leaf.PhraseID = s.id_phrase AND leaf.isGroup = 0) "
+            "AND s.Disabled = 0 AND u.host <> '' AND instr(u.url, '://') > 0 "
+            "AND s.SearchSystem = 2 "
+            "GROUP BY origin HAVING mentions >= 1 "
+            "ORDER BY mentions DESC, origin LIMIT 1",
+            (group_id,),
         ).fetchone()
         global_expected = conn.execute(
             "SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) AS origin "
@@ -410,7 +441,7 @@ def test_workspace_topics_api(client: TestClient, project_path: Path) -> None:
         ).fetchone()
     finally:
         conn.close()
-    assert expected is not None and global_expected is not None
+    assert expected is not None and group_expected is not None and global_expected is not None
 
     response = client.get(
         "/api/workspace/topics",
@@ -424,6 +455,7 @@ def test_workspace_topics_api(client: TestClient, project_path: Path) -> None:
     assert response.status_code == 200
     payload = response.json()
     assert payload["cluster_id"] == cluster_a
+    assert payload["group_id"] is None
     assert payload["engine"] == "google"
     assert payload["min_occurrences"] == 10
     first = payload["rows"][0]
@@ -440,6 +472,24 @@ def test_workspace_topics_api(client: TestClient, project_path: Path) -> None:
     other_urls = {row["url"] for row in other["rows"]}
     assert other_urls
     assert other_urls != {row["url"] for row in payload["rows"]}
+
+    group_payload = client.get(
+        "/api/workspace/topics",
+        params={
+            "group_id": group_id,
+            "engine": "google",
+            "min_occurrences": 1,
+            "limit": 10000,
+        },
+    ).json()
+    assert group_payload["group_id"] == group_id
+    assert group_payload["cluster_id"] is None
+    first_group = group_payload["rows"][0]
+    assert (first_group["url"], first_group["mentions"], first_group["phrases"]) == (
+        group_expected[0],
+        group_expected[1],
+        group_expected[2],
+    )
 
     global_payload = client.get(
         "/api/workspace/topics", params={"engine": "google", "limit": 10000}

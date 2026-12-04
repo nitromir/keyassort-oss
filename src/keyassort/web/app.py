@@ -2692,25 +2692,33 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
     def workspace_topics(
         request: Request,
         cluster_id: int | None = None,
+        group_id: int | None = None,
         engine: str = "google",
         min_occurrences: int = 10,
         limit: int = 100,
     ):
         """Top thematic sites for the workspace popup.
 
-        ``cluster_id`` scopes the rows to one left-pane cluster; without it the
-        project-wide list is returned, matching the original «Топ тематики»
-        window.  Inputs are clamped the same way as ``/niche``.
+        ``cluster_id`` scopes the rows to one left-pane cluster subtree;
+        ``group_id`` scopes to one right-pane group subtree (``UrlTreeKind`` of
+        the original ``frmTop``).  Without either the project-wide list is
+        returned, matching the original «Топ тематики» window.  Inputs are
+        clamped the same way as ``/niche``.
         """
         selected = engine if engine in ("yandex", "google") else "google"
         minimum = max(1, min(int(min_occurrences or 10), 100_000))
         maximum = max(1, min(int(limit or 100), 10_000))
         with _open(request.app.state.kap_path, readonly=True) as project:
             rows = NicheAnalysis(project).top_thematic(
-                minimum, maximum, engine=selected, cluster_id=cluster_id
+                minimum,
+                maximum,
+                engine=selected,
+                cluster_id=cluster_id,
+                group_id=group_id,
             )
         return {
             "cluster_id": cluster_id,
+            "group_id": group_id,
             "engine": selected,
             "min_occurrences": minimum,
             "limit": maximum,

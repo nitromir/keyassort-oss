@@ -164,11 +164,14 @@ selected the header cell). OSS implements a practical operator+value filter
 - [x] `Неявные дубли` (scope, exact word form, exclusion list).
 - [x] `Стоп-слова` (list, scope, word-form dependency).
 - [x] `Топ тематики` `frmTop` popup: Yandex/Google tabs, columns
-      `№ / URL / Упоминаний в ТОП / Запросов в ТОП`, minimum 10 mentions.
-      Default scope is the whole project (verified against the original:
-      `play.google.com 238/105`), matching `CreateTreeForAll`; an optional
-      scope selector narrows the query to the selected cluster
-      (`CreateTreeTop`, `GET /api/workspace/topics?cluster_id=`).
+      `№ / URL / Упоминаний в ТОП / Запросов в ТОП`. The whole-project scope
+      uses the oracle threshold of 10 mentions and reproduces
+      `play.google.com 238/105` (`CreateTreeForAll`). When a cluster or
+      right-pane group is selected, the popup opens scoped to it and keeps
+      every site, because a subtree of 2-15 phrases can never reach 10
+      mentions (`CreateTreeTop`, `UrlTreeKind`; API parameters `cluster_id` /
+      `group_id`, subtrees included). `Весь проект` in the scope selector
+      switches back to the global list.
 - [x] `Сравнить топы`.
 - [x] `О программе`.
 - [x] Notifications stack (session cards, dismissible; `Сервис →

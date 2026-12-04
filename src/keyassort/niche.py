@@ -71,6 +71,7 @@ class NicheAnalysis:
         *,
         engine: str | None = None,
         cluster_id: int | None = None,
+        group_id: int | None = None,
     ) -> list[tuple[str, int, int]]:
         """Return ``(origin, mentions, phrase_count)`` for frequent sites.
 
@@ -84,11 +85,15 @@ class NicheAnalysis:
             limit: Maximum number of sites; ``0`` or negative means no limit.
             engine: Optional ``"yandex"`` or ``"google"`` filter.  ``None``
                 counts both engines, matching a combined view.
-            cluster_id: Optional ``Clusters.Id``; when given, only phrases with
-                ``Phrases.Cluster`` equal to it are counted.  ``None`` keeps
-                the project-wide view.  ``Phrases.Visible`` is not filtered:
-                the global query does not filter it either, and clustering
-                only assigns visible phrases.
+            cluster_id: Optional ``Clusters.Id``; the whole cluster subtree is
+                included, matching the left-pane tree.  ``None`` keeps the
+                project-wide view.  ``Phrases.Visible`` is not filtered: the
+                global query does not filter it either, and clustering only
+                assigns visible phrases.
+            group_id: Optional right-pane ``ResTable`` group id; its whole
+                subtree is included, matching ``UrlTreeKind`` of the original
+                ``frmTop``.  When both ``group_id`` and ``cluster_id`` are
+                given, ``group_id`` wins.
         """
         conn = self._connection()
         if not (db.table_exists(conn, "SprUrls") and db.table_exists(conn, "UrlsAll")):
@@ -96,17 +101,43 @@ class NicheAnalysis:
         joins = ["JOIN UrlsAll u ON u.id = s.id_url"]
         where = ["s.Disabled = 0", "u.host <> ''", "instr(u.url, '://') > 0"]
         params: list[Any] = []
-        if cluster_id is not None:
-            if not db.table_exists(conn, "Phrases"):
+        cte = ""
+        if group_id is not None:
+            if not db.table_exists(conn, "ResTable"):
                 return []
-            joins.append("JOIN Phrases p ON p.Id = s.id_phrase")
-            where.append("p.Cluster = ?")
+            cte = (
+                "WITH RECURSIVE subtree(id) AS ("
+                "  SELECT id FROM ResTable WHERE id = ? AND isGroup = 1"
+                "  UNION ALL"
+                "  SELECT r.id FROM ResTable r JOIN subtree s ON r.parentID = s.id"
+                "  WHERE r.isGroup = 1"
+                ") "
+            )
+            params.append(int(group_id))
+            where.append(
+                "EXISTS (SELECT 1 FROM ResTable leaf "
+                "JOIN subtree ON subtree.id = leaf.parentID "
+                "WHERE leaf.PhraseID = s.id_phrase AND leaf.isGroup = 0)"
+            )
+        elif cluster_id is not None:
+            if not db.table_exists(conn, "Clusters") or not db.table_exists(conn, "Phrases"):
+                return []
+            cte = (
+                "WITH RECURSIVE tree(id) AS ("
+                "  SELECT Id FROM Clusters WHERE Id = ?"
+                "  UNION ALL"
+                "  SELECT c.Id FROM Clusters c JOIN tree t ON c.ParentID = t.id"
+                ") "
+            )
             params.append(int(cluster_id))
+            joins.append("JOIN Phrases p ON p.Id = s.id_phrase")
+            where.append("p.Cluster IN (SELECT id FROM tree)")
         if engine is not None:
             where.append("s.SearchSystem = ?")
             params.append(_engine_id(engine))
         sql = (
-            "SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) "
+            cte
+            + "SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) "
             "AS origin, count(*) AS mentions, "
             "count(DISTINCT s.id_phrase) AS phrases FROM SprUrls s "
             + " ".join(joins)

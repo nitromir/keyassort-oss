@@ -813,6 +813,112 @@
     }
   }
 
+  /* --- top thematic sites ---------------------------------------------- */
+
+  var topicsEngine = "google";
+
+  function topicsCluster() {
+    var selected = state.selected;
+    if (!selected || selected.tab !== "clusters") return null;
+    if (selected.kind === "group") {
+      return { id: Number(selected.id), name: selected.text || "" };
+    }
+    if (selected.kind === "phrase") {
+      var clusterId = Number((selected.payload && selected.payload.group_id) || 0);
+      if (!clusterId) return null;
+      var node = KA.findNode(state.tabs.clusters.nodes || [], clusterId);
+      return { id: clusterId, name: node ? node.name || "" : "" };
+    }
+    return null;
+  }
+
+  function updateTopicsEngines() {
+    qsa("[data-topics-engine]").forEach(function (button) {
+      button.classList.toggle("active", button.dataset.topicsEngine === topicsEngine);
+    });
+  }
+
+  function renderTopics(host, rows) {
+    host.textContent = "";
+    if (!rows.length) {
+      host.appendChild(el("p", "ka-hint", "Нет сайтов с таким порогом."));
+      return;
+    }
+    var table = el("table", "");
+    var head = el("thead", "");
+    var headRow = el("tr", "");
+    ["№", "URL", "Упоминаний в ТОП", "Запросов в ТОП"].forEach(function (label, index) {
+      var th = el("th", "", label);
+      if (index > 1) th.style.textAlign = "right";
+      headRow.appendChild(th);
+    });
+    head.appendChild(headRow);
+    table.appendChild(head);
+    var body = el("tbody", "");
+    rows.forEach(function (row, index) {
+      var tr = el("tr", "");
+      tr.appendChild(el("td", "ka-topics-num", String(index + 1)));
+      var cell = el("td", "");
+      var link = el("a", "", row.url || "");
+      link.href = row.url || "#";
+      link.target = "_blank";
+      link.rel = "noopener";
+      cell.appendChild(link);
+      tr.appendChild(cell);
+      tr.appendChild(el("td", "ka-topics-num", String(row.mentions)));
+      tr.appendChild(el("td", "ka-topics-num", String(row.phrases)));
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+    host.appendChild(table);
+  }
+
+  async function loadTopics() {
+    var host = qs("[data-topics-result]");
+    var summary = qs("[data-topics-summary]");
+    var scope = qs("[data-topics-scope]");
+    var clusterId = scope.value === "" ? null : Number(scope.value);
+    var scopeLabel = clusterId === null
+      ? "весь проект"
+      : (scope.options[scope.selectedIndex] ? scope.options[scope.selectedIndex].textContent : ("кластер #" + clusterId));
+    host.textContent = "Загрузка…";
+    summary.textContent = "";
+    var params = new URLSearchParams();
+    params.set("engine", topicsEngine);
+    params.set("min_occurrences", "10");
+    params.set("limit", "10000");
+    if (clusterId !== null) params.set("cluster_id", String(clusterId));
+    try {
+      var payload = await api("/api/workspace/topics?" + params.toString());
+      summary.textContent = (payload.engine === "yandex" ? "Yandex" : "Google") +
+        " · " + scopeLabel + " · минимум " + payload.min_occurrences + " упоминаний";
+      renderTopics(host, payload.rows || []);
+    } catch (err) {
+      host.textContent = "Ошибка: " + err.message;
+    }
+  }
+
+  function openTopics() {
+    var scope = qs("[data-topics-scope]");
+    var cluster = topicsCluster();
+    topicsEngine = "google";
+    scope.textContent = "";
+    var all = el("option", "", "Весь проект");
+    all.value = "";
+    scope.appendChild(all);
+    if (cluster) {
+      var option = el("option", "", "Кластер: " + (cluster.name || ("#" + cluster.id)));
+      option.value = String(cluster.id);
+      scope.appendChild(option);
+    }
+    // The original window is project-wide; the cluster scope is an extra.
+    scope.value = "";
+    scope.disabled = !cluster;
+    updateTopicsEngines();
+    KA.openModal("topics");
+    loadTopics();
+  }
+
   /* --- flyouts and menu actions --------------------------------------- */
 
   function bindFlyouts() {
@@ -849,7 +955,7 @@
       KA.openModal("duplicates");
     });
     KA.registerAction("stopwords", openStopwords);
-    KA.registerAction("topics", function () { window.open("/niche", "_blank", "noopener"); });
+    KA.registerAction("topics", openTopics);
     KA.registerAction("toolbar-more", function (source) {
       var pane = source.dataset.pane;
       var host = source.closest(".ka-pane").querySelector(".ka-dropdown");
@@ -914,6 +1020,15 @@
     qsa('[data-confirm="stopwords"]').forEach(function (button) {
       button.addEventListener("click", runStopwords);
     });
+    qsa("[data-topics-engine]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        topicsEngine = button.dataset.topicsEngine;
+        updateTopicsEngines();
+        loadTopics();
+      });
+    });
+    var topicsScope = qs("[data-topics-scope]");
+    if (topicsScope) topicsScope.addEventListener("change", loadTopics);
   }
 
   function init() {

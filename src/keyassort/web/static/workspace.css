@@ -950,4 +950,21 @@
 .ka-log-table th, .ka-log-table td { border: 1px solid #dcdcdc; padding: 3px 6px; text-align: left; }
 .ka-geo-table th, .ka-log-table th { background: #f0f0f0; }
 .ka-log-table { max-height: 50vh; overflow: auto; }
+.ka-topics-engines { display: inline-flex; gap: 2px; }
+.ka-topics-engine {
+  padding: 4px 14px;
+  border: 1px solid #bdbdbd;
+  border-radius: 2px;
+  background: #f7f7f7;
+  color: #333;
+  font: inherit;
+  cursor: pointer;
+}
+.ka-topics-engine.active { background: #2e8b57; border-color: #267348; color: #fff; font-weight: 600; }
+.ka-topics-table { max-height: 52vh; overflow: auto; border: 1px solid #cfcfcf; background: #fff; }
+.ka-topics-table table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.ka-topics-table th, .ka-topics-table td { border-bottom: 1px solid #e3e3e3; padding: 4px 8px; text-align: left; }
+.ka-topics-table th { position: sticky; top: 0; background: #f0f0f0; z-index: 1; }
+.ka-topics-table td.ka-topics-num { text-align: right; font-variant-numeric: tabular-nums; }
+.ka-topics-table a { color: #0a58a5; }
 .ka-export-count { color: #2b6f47; font-weight: 600; }

@@ -109,7 +109,8 @@ selected the header cell). OSS implements a practical operator+value filter
 - [x] `Сравнить топы` with the 2-10 phrase rule and the exact error text;
       overlaps come from `ClusterEngine.compare_tops`.
 - [x] `Найти/Заменить`, `Неявные дубли`, `Стоп-слова` dialogs backed by
-      `CleaningTools`; `Топ тематики` opens `/niche`.
+      `CleaningTools`; `Топ тематики` opens the `frmTop`-style popup inside
+      the workspace.
 - [x] Undo/redo buttons present and disabled (no undo stack in the web app;
       the reference shows them disabled in the observed project).
 - [x] Toolbar collapse/expand chevron.
@@ -162,7 +163,12 @@ selected the header cell). OSS implements a practical operator+value filter
 - [x] `Найти и заменить` (find and replace tabs in one dialog, scope, case).
 - [x] `Неявные дубли` (scope, exact word form, exclusion list).
 - [x] `Стоп-слова` (list, scope, word-form dependency).
-- [x] `Топ тематики` (`/niche`).
+- [x] `Топ тематики` `frmTop` popup: Yandex/Google tabs, columns
+      `№ / URL / Упоминаний в ТОП / Запросов в ТОП`, minimum 10 mentions.
+      Default scope is the whole project (verified against the original:
+      `play.google.com 238/105`), matching `CreateTreeForAll`; an optional
+      scope selector narrows the query to the selected cluster
+      (`CreateTreeTop`, `GET /api/workspace/topics?cluster_id=`).
 - [x] `Сравнить топы`.
 - [x] `О программе`.
 - [x] Notifications stack (session cards, dismissible; `Сервис →

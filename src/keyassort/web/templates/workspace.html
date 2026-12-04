@@ -677,6 +677,26 @@
     </div>
   </div>
 
+  <div class="ka-overlay" data-modal="topics" hidden>
+    <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-topics-title">
+      <div class="ka-dialog-head"><span id="ka-topics-title">Топ тематики</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <div class="ka-row-inline">
+          <div class="ka-topics-engines" role="group" aria-label="Поисковая система">
+            <button type="button" class="ka-topics-engine" data-topics-engine="yandex">Yandex</button>
+            <button type="button" class="ka-topics-engine active" data-topics-engine="google">Google</button>
+          </div>
+          <label>Область
+            <select data-topics-scope></select>
+          </label>
+        </div>
+        <p class="ka-hint" data-topics-summary></p>
+        <div class="ka-topics-table" data-topics-result></div>
+      </div>
+      <div class="ka-dialog-foot"><button type="button" class="ka-btn" data-close>Закрыть</button></div>
+    </div>
+  </div>
+
   <div class="ka-overlay" data-modal="log" hidden>
     <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-log-title">
       <div class="ka-dialog-head"><span id="ka-log-title">Лог</span><button type="button" class="ka-icon-btn" data-close>×</button></div>

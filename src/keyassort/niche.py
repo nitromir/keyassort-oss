@@ -70,6 +70,7 @@ class NicheAnalysis:
         limit: int = 100,
         *,
         engine: str | None = None,
+        cluster_id: int | None = None,
     ) -> list[tuple[str, int, int]]:
         """Return ``(origin, mentions, phrase_count)`` for frequent sites.
 
@@ -83,12 +84,24 @@ class NicheAnalysis:
             limit: Maximum number of sites; ``0`` or negative means no limit.
             engine: Optional ``"yandex"`` or ``"google"`` filter.  ``None``
                 counts both engines, matching a combined view.
+            cluster_id: Optional ``Clusters.Id``; when given, only phrases with
+                ``Phrases.Cluster`` equal to it are counted.  ``None`` keeps
+                the project-wide view.  ``Phrases.Visible`` is not filtered:
+                the global query does not filter it either, and clustering
+                only assigns visible phrases.
         """
         conn = self._connection()
         if not (db.table_exists(conn, "SprUrls") and db.table_exists(conn, "UrlsAll")):
             return []
+        joins = ["JOIN UrlsAll u ON u.id = s.id_url"]
         where = ["s.Disabled = 0", "u.host <> ''", "instr(u.url, '://') > 0"]
         params: list[Any] = []
+        if cluster_id is not None:
+            if not db.table_exists(conn, "Phrases"):
+                return []
+            joins.append("JOIN Phrases p ON p.Id = s.id_phrase")
+            where.append("p.Cluster = ?")
+            params.append(int(cluster_id))
         if engine is not None:
             where.append("s.SearchSystem = ?")
             params.append(_engine_id(engine))
@@ -96,8 +109,8 @@ class NicheAnalysis:
             "SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) "
             "AS origin, count(*) AS mentions, "
             "count(DISTINCT s.id_phrase) AS phrases FROM SprUrls s "
-            "JOIN UrlsAll u ON u.id = s.id_url "
-            f"WHERE {' AND '.join(where)} "
+            + " ".join(joins)
+            + f" WHERE {' AND '.join(where)} "
             "GROUP BY origin HAVING mentions >= ? "
             "ORDER BY mentions DESC, origin"
         )

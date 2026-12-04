@@ -13,6 +13,7 @@ import io
 import os
 import re
 import shutil
+import sqlite3
 from pathlib import Path
 from typing import Iterator
 
@@ -376,6 +377,76 @@ def test_niche_page(client: TestClient) -> None:
     assert response.status_code == 200
     assert "Топ тематики" in response.text
     assert "Google" in response.text
+
+
+def test_workspace_topics_api(client: TestClient, project_path: Path) -> None:
+    """The popup API is project-wide by default and cluster-scoped on request."""
+    conn = sqlite3.connect(str(project_path))
+    try:
+        pairs = conn.execute(
+            "SELECT p.Cluster, count(*) AS n FROM SprUrls s "
+            "JOIN Phrases p ON p.Id = s.id_phrase WHERE s.Disabled = 0 "
+            "GROUP BY p.Cluster ORDER BY n DESC LIMIT 2"
+        ).fetchall()
+        assert len(pairs) == 2, "sample project needs at least two clusters with SERP rows"
+        cluster_a, cluster_b = int(pairs[0][0]), int(pairs[1][0])
+        expected = conn.execute(
+            "SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) AS origin, "
+            "count(*) AS mentions, count(DISTINCT s.id_phrase) AS phrases "
+            "FROM SprUrls s JOIN UrlsAll u ON u.id = s.id_url "
+            "JOIN Phrases p ON p.Id = s.id_phrase "
+            "WHERE p.Cluster = ? AND s.Disabled = 0 AND u.host <> '' "
+            "AND instr(u.url, '://') > 0 AND s.SearchSystem = 2 "
+            "GROUP BY origin HAVING mentions >= 10 "
+            "ORDER BY mentions DESC, origin LIMIT 1",
+            (cluster_a,),
+        ).fetchone()
+        global_expected = conn.execute(
+            "SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) AS origin "
+            "FROM SprUrls s JOIN UrlsAll u ON u.id = s.id_url "
+            "WHERE s.Disabled = 0 AND u.host <> '' AND instr(u.url, '://') > 0 "
+            "AND s.SearchSystem = 2 GROUP BY origin HAVING count(*) >= 10 "
+            "ORDER BY count(*) DESC, origin LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert expected is not None and global_expected is not None
+
+    response = client.get(
+        "/api/workspace/topics",
+        params={
+            "cluster_id": cluster_a,
+            "engine": "google",
+            "min_occurrences": 10,
+            "limit": 10000,
+        },
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["cluster_id"] == cluster_a
+    assert payload["engine"] == "google"
+    assert payload["min_occurrences"] == 10
+    first = payload["rows"][0]
+    assert (first["url"], first["mentions"], first["phrases"]) == (
+        expected[0],
+        expected[1],
+        expected[2],
+    )
+
+    other = client.get(
+        "/api/workspace/topics",
+        params={"cluster_id": cluster_b, "engine": "google", "limit": 10000},
+    ).json()
+    other_urls = {row["url"] for row in other["rows"]}
+    assert other_urls
+    assert other_urls != {row["url"] for row in payload["rows"]}
+
+    global_payload = client.get(
+        "/api/workspace/topics", params={"engine": "google", "limit": 10000}
+    ).json()
+    assert global_payload["cluster_id"] is None
+    assert global_payload["rows"][0]["url"] == global_expected[0]
+    assert len(global_payload["rows"]) > len(payload["rows"])
 
 
 def test_tree_unknown_tab(client: TestClient) -> None:

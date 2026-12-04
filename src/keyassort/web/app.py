@@ -2239,7 +2239,38 @@ def create_app(
 
     @app.get("/api/workspace/positions/export.xlsx")
     def workspace_positions_export(request: Request):
-        """Export the position report for every configured column."""
+        """Export the File-menu position workbook (one sheet per column).
+
+        Mirrors ``Файл → Экспорт (из правой части) → Позиций (*.xlsx)``:
+        sheet ``G()``/``Y()`` per position column, eight summary rows, the
+        parameter header and one row per right-pane phrase with history.
+        """
+        fd, tmp_name = tempfile.mkstemp(prefix="keyassort-positions-", suffix=".xlsx")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with _open(request.app.state.kap_path, readonly=True) as project:
+                names = [column.name for column in PositionStore(project).columns()]
+                if not names:
+                    raise WebError("В проекте нет столбцов позиций", 400)
+                PositionStore(project).site_report(tmp_path, names)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+        stem = request.app.state.kap_path.stem
+        return FileResponse(
+            tmp_path,
+            media_type=(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ),
+            filename=f"{stem}-positions.xlsx",
+            background=BackgroundTask(_cleanup, tmp_path),
+        )
+
+    @app.get("/api/workspace/positions/history.xlsx")
+    def workspace_positions_history(request: Request):
+        """Export the toolbar «История позиций» workbook for every column."""
         fd, tmp_name = tempfile.mkstemp(prefix="keyassort-positions-", suffix=".xlsx")
         os.close(fd)
         tmp_path = Path(tmp_name)
@@ -2259,7 +2290,7 @@ def create_app(
             media_type=(
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             ),
-            filename=f"{stem}-positions.xlsx",
+            filename=f"{stem}-positions-history.xlsx",
             background=BackgroundTask(_cleanup, tmp_path),
         )
 

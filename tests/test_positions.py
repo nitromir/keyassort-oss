@@ -6,6 +6,7 @@ read-only reference copy) and never touch the network.
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -743,3 +744,131 @@ def test_report_matches_oracle_export(tmp_path: Path) -> None:
         return [tuple(row) for row in sheet.iter_rows(values_only=True)]
 
     assert rows(output) == rows(fixture / "oracle-cps1-report.xlsx")
+
+
+def test_site_report_matches_oracle_file_menu_exports(tmp_path: Path) -> None:
+    """The File-menu «Позиций (*.xlsx)» workbook is reproduced cell-for-cell.
+
+    Two artifacts captured from KeyAssort 3.2.5 on the same ``pos-oracle.kap``
+    project: ``oracle-file-menu-export.xlsx`` (16 zero positions, one date)
+    and ``oracle-file-menu-export-2dates.xlsx`` (the 03.12 values plus four
+    02.12 rows: 0, 7, 25 and 55).  The sheet is named after the column engine
+    (``G()``), the first eight rows are summary statistics and the data rows
+    are right-pane ``ResTable`` leaves in tree order.
+    """
+    openpyxl = pytest.importorskip("openpyxl")
+    fixture = Path(__file__).parent / "fixtures" / "positions"
+
+    def values(path: Path, sheet: str) -> list[tuple[object, ...]]:
+        workbook = openpyxl.load_workbook(path, data_only=True)
+        try:
+            return [tuple(cell.value for cell in row) for row in workbook[sheet].iter_rows()]
+        finally:
+            workbook.close()
+
+    # 1. The all-zero capture: every position renders '-' and Выпал = 100%.
+    zero_kap = tmp_path / "zero.kap"
+    shutil.copy2(fixture / "pos-oracle.kap", zero_kap)
+    with KapProject(zero_kap) as project:
+        zero_out = tmp_path / "zero.xlsx"
+        assert PositionStore(project).site_report(zero_out, ["CPS_1"]) == 16
+    workbook = openpyxl.load_workbook(zero_out)
+    try:
+        assert workbook.sheetnames == ["G()"]
+    finally:
+        workbook.close()
+    assert values(zero_out, "G()") == values(
+        fixture / "oracle-file-menu-export.xlsx", "G()"
+    )
+
+    # 2. The two-date capture: 03.12 values in the project, plus four 02.12
+    # rows (0, 7, 25, 55).  101 stays 101 (outside TOP), 0 renders '-'.
+    two_kap = tmp_path / "two.kap"
+    shutil.copy2(fixture / "pos-oracle.kap", two_kap)
+    first_day = {
+        3916: 6,
+        3917: 10,
+        3918: 20,
+        3919: 21,
+        3920: 11,
+        3921: 1,
+        3922: 100,
+        3923: 51,
+        3924: 30,
+        3925: 2,
+        3926: 50,
+        3927: 15,
+        3928: 3,
+        3929: 5,
+        3930: 101,
+        3931: 31,
+    }
+    second_day = {3921: 0, 3925: 7, 3928: 25, 3929: 55}
+    with KapProject(two_kap) as project:
+        connection = project.connection
+        for phrase_id, value in first_day.items():
+            connection.execute(
+                "UPDATE Positions SET Value = ? WHERE PhraseId = ? AND NameIn = 'CPS_1' "
+                "AND substr(Date, 1, 10) = '2026-12-03'",
+                (value, phrase_id),
+            )
+        for phrase_id, value in second_day.items():
+            connection.execute(
+                "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+                "VALUES (?, 'CPS_1', '2026-12-02 00:00:00', ?, 2, -1)",
+                (phrase_id, value),
+            )
+        two_out = tmp_path / "two.xlsx"
+        assert PositionStore(project).site_report(two_out, ["CPS_1"]) == 16
+    assert values(two_out, "G()") == values(
+        fixture / "oracle-file-menu-export-2dates.xlsx", "G()"
+    )
+
+
+def test_site_report_sheet_names_follow_engine(tmp_path: Path) -> None:
+    """Sheet names are engine-derived: G(), the second Google G() 1, then Y()."""
+    openpyxl = pytest.importorskip("openpyxl")
+    fixture = Path(__file__).parent / "fixtures" / "positions"
+    kap_path = tmp_path / "names.kap"
+    shutil.copy2(fixture / "pos-oracle.kap", kap_path)
+    with KapProject(kap_path) as project:
+        connection = project.connection
+        for name, param, position in (("CPS_2", "G()", 16), ("CPS_Y", "Y()", 17)):
+            connection.execute(
+                "INSERT INTO PositionColumnsSettings (NameIn, URL, TOP) VALUES (?, '', 10)",
+                (name,),
+            )
+            connection.execute(
+                "INSERT INTO ColumnsSettings (ParamName, ParamType, NameIn, ParamNameNew, "
+                "GrOper, prImp, WSType, Position, Visible, ColumnType) "
+                "VALUES (?, 'числовое', ?, ?, '', 1, '', ?, 1, 3)",
+                (param, name, param, position),
+            )
+        output = tmp_path / "names.xlsx"
+        # CPS_1 has the 16 captured zero rows; the other two columns are empty.
+        assert PositionStore(project).site_report(output) == 16
+    workbook = openpyxl.load_workbook(output)
+    try:
+        assert workbook.sheetnames == ["G()", "G() 1", "Y()"]
+    finally:
+        workbook.close()
+
+
+def test_site_report_skips_left_pane_history(project: KapProject, tmp_path: Path) -> None:
+    """Only right-pane ResTable leaves are exported (POS-14)."""
+    openpyxl = pytest.importorskip("openpyxl")
+    source = _vendor_xlsx(
+        tmp_path / "left.xlsx",
+        ["Ключевое слово", "01.01.2024"],
+        [["cluster phrase one", 7]],
+    )
+    store = PositionStore(project)
+    assert store.import_history(source, search_system=2) == 1
+    output = tmp_path / "left-site.xlsx"
+    assert store.site_report(output, ["CPS_1"]) == 0
+    workbook = openpyxl.load_workbook(output)
+    try:
+        sheet = workbook["G()"]
+        assert sheet.max_row == 9  # eight summary rows plus the header
+    finally:
+        workbook.close()

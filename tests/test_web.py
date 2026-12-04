@@ -448,13 +448,66 @@ def test_workspace_positions_actions(
     finally:
         connection.close()
 
+    # A dated snapshot for a right-pane phrase gives the File export a value;
+    # the vendor sample above added history only for left-pane phrases.
+    from keyassort.crypto import decrypt
+
+    connection = sqlite3.connect(str(project_path))
+    try:
+        cipher = connection.execute(
+            "SELECT p.Phrase FROM ResTable r JOIN Phrases p ON p.Id = r.PhraseID "
+            "WHERE r.isGroup = 0 AND p.Phrase <> '' LIMIT 1"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    top_phrase = decrypt(cipher)
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, delimiter=";")
+    writer.writerow(["Ключевое слово", "05.06.2023"])
+    writer.writerow([top_phrase, 4])
+    extra = client.post(
+        "/api/workspace/positions/import",
+        files={"file": ("snapshot.csv", buffer.getvalue().encode("utf-8"), "text/csv")},
+        data={"column": "CPS_WEB"},
+    )
+    assert extra.status_code == 200, extra.text
+    assert extra.json()["imported"] == 1
+
     exported = client.get("/api/workspace/positions/export.xlsx")
     assert exported.status_code == 200
     from openpyxl import load_workbook
 
     workbook = load_workbook(io.BytesIO(exported.content), read_only=True)
-    worksheet = workbook["История позиций"]
-    header = next(worksheet.iter_rows(values_only=True))
+    try:
+        # The File menu serves the engine-named summary workbook, not history.
+        assert workbook.sheetnames == ["G()"]
+        worksheet = workbook["G()"]
+        rows = list(worksheet.iter_rows(values_only=True))
+    finally:
+        workbook.close()
+    assert [row[0] for row in rows[:8]] == [
+        "Процент запросов в ТОП5",
+        "Процент запросов в ТОП10",
+        "Процент запросов в ТОП20",
+        "Процент запросов в ТОП30",
+        "Процент запросов в ТОП50",
+        "Выпал из ТОП",
+        "Средняя Позиция",
+        "Видимость сайта",
+    ]
+    assert rows[8][:2] == ("Фраза", "Категория")
+    assert rows[8][10] == "05.06.2023"  # newest dated column
+    assert any(row[10] == 4 for row in rows[9:])
+
+    history = client.get("/api/workspace/positions/history.xlsx")
+    assert history.status_code == 200
+    workbook = load_workbook(io.BytesIO(history.content), read_only=True)
+    try:
+        assert workbook.sheetnames == ["История позиций"]
+        worksheet = workbook["История позиций"]
+        header = next(worksheet.iter_rows(values_only=True))
+    finally:
+        workbook.close()
     assert header[0] == "Ключевое слово"
     assert "CPS_WEB" in header
 

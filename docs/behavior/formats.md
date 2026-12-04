@@ -116,13 +116,31 @@ id. `formats.export_top_urls` reproduces all 90 rows of the oracle exactly.
 
 ## Positions XLSX export (IO-19)
 
-No oracle report file exists on disk. `formats.export_positions` writes the
-vendor import schema (`Ключевое слово`, `Теги`, `Частотность`, one
-`dd.mm.yyyy` column per stored date, `Целевой URL`, `Релевантный URL`) so the
-file round-trips through `import_positions`. The vendor
-`KeyAssort.Export.ExportPositions` uses `ColumnSettings.ColumnKA` and a
-visibility coefficient `GetK(position)`; the coefficient columns are a
-documented gap until a report sample is captured.
+Two live vendor workbooks were captured from `pos-oracle.kap` on 2026-12-04
+and are now reproduced cell-for-cell:
+
+- `tests/fixtures/positions/oracle-cps1-report.xlsx` — the toolbar/history
+  report (`Ключевое слово`, `Теги`, `Частотность`, one dated `CPS_1` column,
+  `Целевой URL`, `Релевантный URL`, `Динамика`), served by
+  `PositionStore.report()` and web `GET /api/workspace/positions/history.xlsx`
+  (CLI `positions-report`);
+- `tests/fixtures/positions/oracle-file-menu-export.xlsx` and
+  `oracle-file-menu-export-2dates.xlsx` — the File-menu
+  `Файл → Экспорт (из правой части) → Позиций (*.xlsx)` variant, served by
+  `PositionStore.site_report()` and web
+  `GET /api/workspace/positions/export.xlsx`.  Sheets are engine-named
+  (`G()`/`Y()`, a second column `G() 1`), followed by eight TOP/summary rows
+  and the `Фраза / Категория / Min search volume … Vertical / <date>` header
+  with a `' '` spacer after every date.
+
+`formats.export_positions` (the round-trip import schema) is unchanged: it
+still writes `Ключевое слово`, `Теги`, `Частотность`, one `dd.mm.yyyy` column
+per stored date, `Целевой URL`, `Релевантный URL` so the file re-imports
+through `import_positions`.  The vendor `KeyAssort.Export.ExportPositions`
+also evaluates `GetK(position)`/`GetSiteVisibility(...)`; because every
+captured `Positions` row has `URLID <= 0`, «Видимость сайта» is `'-'` in all
+samples and its numeric rule remains a documented gap (`positions-niche.md`
+§6).
 
 ## Key Collector XML export (IO-17)
 

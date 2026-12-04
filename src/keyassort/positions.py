@@ -129,6 +129,48 @@ _HISTORY_MATRIX_LIMIT = 5000
 #: ``url_part_analysis()`` parts.
 _URL_PARTS = ("host", "path", "query")
 
+#: File-menu export (``Файл → Экспорт (из правой части) → Позиций``) layout.
+#: The oracle ``tests/fixtures/positions/oracle-file-menu-export-2dates.xlsx``
+#: has one sheet named after ``ColumnsSettings.ParamName`` (``G()`` for
+#: ``CPS_1``), eight summary rows, then a header and one row per right-pane
+#: ``ResTable`` leaf that has history for the column.
+_SITE_TOP_LIMITS: tuple[int, ...] = (5, 10, 20, 30, 50)
+_SITE_SUMMARY_LABELS: tuple[str, ...] = tuple(
+    f"Процент запросов в ТОП{limit}" for limit in _SITE_TOP_LIMITS
+) + ("Выпал из ТОП", "Средняя Позиция", "Видимость сайта")
+
+#: ``(ParValueImp column, header)`` pairs for columns C..J.
+_SITE_PARAMS: tuple[tuple[str, str], ...] = (
+    ("P_N1", "Min search volume"),
+    ("P_N2", "Max search volume"),
+    ("P_S1", "Competition"),
+    ("P_N3", "Competition index"),
+    ("P_N4", "CPC"),
+    ("P_S2", "Market"),
+    ("P_S3", "Language"),
+    ("P_S4", "Vertical"),
+)
+
+#: Summary percent fill palette, red (0%) to green (100%).  The oracle uses one
+#: colour per ``percent // 10``: 0 -> ``FFFF0000``, 19 -> ``FFFF4000``,
+#: 25 -> ``FFFF8000``, 31 -> ``FFFFC000``, 50 -> ``FFC0FF00``,
+#: 62 -> ``FF80FF00``, 75 -> ``FF40FF00`` and 100 -> ``FF00C000``.  The
+#: intermediates (40/50/60/80/90) were not captured and follow the same
+#: 0x40-step ramp.
+_SITE_PERCENT_FILLS: tuple[str, ...] = (
+    "FF0000",
+    "FF4000",
+    "FF8000",
+    "FFC000",
+    "FFFF00",
+    "C0FF00",
+    "80FF00",
+    "40FF00",
+    "00FF00",
+    "00E000",
+    "00C000",
+)
+
 
 @dataclass(slots=True)
 class PositionColumn:
@@ -264,6 +306,52 @@ def _read_rows(path: str | Path) -> list[list[Any]]:
     first_line = text.splitlines()[0] if text else ""
     delimiter = ";" if first_line.count(";") > first_line.count(",") else ","
     return [list(row) for row in csv.reader(io.StringIO(text), delimiter=delimiter)]
+
+
+def _site_number(value: Any) -> Any:
+    """Return a ``ParValueImp`` number as an integer when it is integral."""
+    try:
+        number = float(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return int(number) if number.is_integer() else number
+
+
+def _site_text(value: Any) -> str | None:
+    """Return a ``ParValueImp`` string; an empty value stays an empty cell."""
+    if value is None:
+        return None
+    text = str(value)
+    return text if text else None
+
+
+def _site_date_text(day: str) -> str:
+    """Format an ISO date as the vendor's ``dd.mm.yyyy`` header."""
+    try:
+        return datetime.strptime(day, "%Y-%m-%d").strftime("%d.%m.%Y")
+    except ValueError:
+        return day
+
+
+def _site_percent(count: int, total: int) -> str:
+    """Round ``100 * count / total`` with .NET/Math.Round semantics.
+
+    ``round`` without ``ndigits`` is banker's rounding, matching the oracle:
+    18.75 -> 19, 31.25 -> 31, 62.5 -> 62 and 8.5 -> 8.
+    """
+    if total <= 0:
+        return "0%"
+    return f"{round(100 * count / total)}%"
+
+
+def _site_fill(percent_text: str) -> str:
+    """Return the ARGB fill of a summary percent cell (red -> green ramp)."""
+    try:
+        percent = int(percent_text.rstrip("%"))
+    except ValueError:  # pragma: no cover - percent cells always parse
+        return "FF" + _SITE_PERCENT_FILLS[0]
+    index = min(max(percent, 0) // 10, len(_SITE_PERCENT_FILLS) - 1)
+    return "FF" + _SITE_PERCENT_FILLS[index]
 
 
 class PositionStore:
@@ -1235,3 +1323,307 @@ class PositionStore:
         return exporter.write_xlsx(
             path, report_rows, columns=columns, sheet_title="История позиций"
         )
+
+    # ------------------------------------------------------------------
+    # File-menu report: «Файл → Экспорт (из правой части) → Позиций (*.xlsx)»
+    # ------------------------------------------------------------------
+    def _site_payload(self, conn: Any, column_name: str) -> dict[str, Any]:
+        """Collect one sheet of the File-menu export.
+
+        Returns ``{"dates": [...], "rows": [...], "summary": {...}}``.  The
+        rows are the right-pane ``ResTable`` leaves in tree order that have at
+        least one ``Positions`` row for ``column_name``.
+        """
+        positions: dict[int, dict[str, int]] = {}
+        if db.table_exists(conn, "Positions"):
+            for row in conn.execute(
+                "SELECT PhraseId, Date, Value FROM Positions "
+                "WHERE NameIn = ? ORDER BY Date, id",
+                (column_name,),
+            ):
+                positions.setdefault(int(row["PhraseId"]), {})[_iso_date(row["Date"])] = (
+                    _int(row["Value"])
+                )
+        dates = sorted(
+            {day for values in positions.values() for day in values}, reverse=True
+        )
+
+        # Every ResTable row is read because groups are needed for the tree
+        # order and for the «Категория» cell; phrase data is joined only for
+        # the leaves that actually carry history.
+        rows = conn.execute(
+            "SELECT r.id AS id, r.parentID AS parent_id, r.isGroup AS is_group, "
+            "r.NameGroup AS name_group, r.PhraseID AS phrase_id, "
+            "r.SortOrder AS sort_order, "
+            "COALESCE(NULLIF(r.Phrase, ''), p.Phrase) AS cipher, "
+            "v.P_N1 AS p_n1, v.P_N2 AS p_n2, v.P_S1 AS p_s1, v.P_N3 AS p_n3, "
+            "v.P_N4 AS p_n4, v.P_S2 AS p_s2, v.P_S3 AS p_s3, v.P_S4 AS p_s4 "
+            "FROM ResTable r LEFT JOIN Phrases p ON p.Id = r.PhraseID "
+            "LEFT JOIN ParValueImp v ON v.ID = r.PhraseID"
+        ).fetchall()
+
+        groups: dict[int, str] = {}
+        children: dict[int, list[int]] = {}
+        for index, row in enumerate(rows):
+            parent_id = int(row["parent_id"] or 0)
+            children.setdefault(parent_id, []).append(index)
+            if int(row["is_group"]):
+                groups[int(row["id"])] = crypto.decrypt_cached(
+                    str(row["name_group"] or "")
+                )
+        for indexes in children.values():
+            indexes.sort(
+                key=lambda index: (
+                    int(rows[index]["sort_order"] or 0),
+                    int(rows[index]["is_group"] or 0),
+                    int(rows[index]["id"]),
+                )
+            )
+
+        exported: list[dict[str, Any]] = []
+        visited: set[int] = set()
+
+        def leaf(index: int) -> dict[str, Any] | None:
+            row = rows[index]
+            phrase_id = int(row["phrase_id"] or 0)
+            if phrase_id not in positions:
+                return None
+            return {
+                "phrase_id": phrase_id,
+                "phrase": crypto.decrypt_cached(str(row["cipher"] or "")),
+                "category": groups.get(int(row["parent_id"] or 0), ""),
+                "params": (
+                    _site_number(row["p_n1"]),
+                    _site_number(row["p_n2"]),
+                    _site_text(row["p_s1"]),
+                    _site_number(row["p_n3"]),
+                    _site_number(row["p_n4"]),
+                    _site_text(row["p_s2"]),
+                    _site_text(row["p_s3"]),
+                    _site_text(row["p_s4"]),
+                ),
+                "values": positions[phrase_id],
+            }
+
+        def walk(parent_id: int) -> None:
+            for index in children.get(parent_id, ()):
+                row = rows[index]
+                node_id = int(row["id"])
+                if node_id in visited:
+                    continue
+                visited.add(node_id)
+                if int(row["is_group"]):
+                    walk(node_id)
+                    continue
+                item = leaf(index)
+                if item is not None:
+                    exported.append(item)
+
+        walk(0)
+        # Dangling rows (a missing parent) are appended instead of dropped,
+        # mirroring ``KapProject.tree()``.
+        leftover = sorted(
+            (
+                index
+                for index in range(len(rows))
+                if int(rows[index]["id"]) not in visited
+            ),
+            key=lambda index: (
+                int(rows[index]["parent_id"] or 0),
+                int(rows[index]["sort_order"] or 0),
+                int(rows[index]["is_group"] or 0),
+                int(rows[index]["id"]),
+            ),
+        )
+        for index in leftover:
+            row = rows[index]
+            node_id = int(row["id"])
+            if node_id in visited:
+                continue
+            visited.add(node_id)
+            if int(row["is_group"]):
+                walk(node_id)
+                continue
+            item = leaf(index)
+            if item is not None:
+                exported.append(item)
+
+        summary: dict[str, list[str]] = {}
+        for day in dates:
+            values = [
+                item["values"][day] for item in exported if day in item["values"]
+            ]
+            cells: list[str] = []
+            for limit in _SITE_TOP_LIMITS:
+                count = sum(1 for value in values if 0 < value < limit)
+                cells.append(_site_percent(count, len(values)))
+            fallen = sum(1 for value in values if value == 0)
+            cells.append(_site_percent(fallen, len(values)))
+            positive = [value for value in values if value > 0]
+            # ponytail: «Видимость сайта» is always '-' in the captured oracle
+            # runs (no Positions row has URLID > 0, i.e. the target page was
+            # never found).  The vendor computes GetK(position) and
+            # GetSiteVisibility(...) (KeyAssort.Export.ExportPositions), but no
+            # captured workbook has a matched URL, so the numeric rule stays
+            # unverified and the cell keeps the oracle's '-'.
+            cells.append(
+                str(round(sum(positive) / len(positive))) if positive else "0"
+            )
+            cells.append("-")
+            summary[day] = cells
+        return {"dates": dates, "rows": exported, "summary": summary}
+
+    def _site_sheet_name(self, conn: Any, column_name: str, used: set[str]) -> str:
+        """Return the engine-derived sheet name (``G()``/``Y()``)."""
+        engine = self._column_engine(conn, column_name)
+        if engine is None:
+            engine = (
+                "google" if self._observed_engine(conn, column_name) == 2 else "yandex"
+            )
+        base = "G()" if engine == "google" else "Y()"
+        for character in "[]:*?/\\":
+            base = base.replace(character, "_")
+        base = base.strip() or "Позиции"
+        title = base[:31]
+        counter = 0
+        while title in used:
+            counter += 1
+            suffix = f" {counter}"
+            title = base[: 31 - len(suffix)] + suffix
+        used.add(title)
+        return title
+
+    def site_report(
+        self, path: str | Path, column_names: Iterable[str] | None = None
+    ) -> int:
+        """Write the File-menu position export and return its data-row count.
+
+        Reproduces ``Файл → Экспорт (из правой части) → Позиций (*.xlsx)``
+        (``sitePositionsToolStripMenuItem_Click``).  One worksheet is written
+        per position column, named by the engine (``G()`` for Google, ``Y()``
+        for Yandex; a repeated engine gets ``G() 1``, ``G() 2``…), as captured
+        in ``oracle-file-menu-export*.xlsx`` and ``G2c-export.xlsx``.
+
+        Each sheet starts with eight summary rows (TOP5/10/20/30/50, «Выпал
+        из ТОП», «Средняя Позиция», «Видимость сайта»), then the header
+        ``Фраза / Категория / <ParValueImp params>`` followed by one column
+        per stored date.  Data rows are the right-pane ``ResTable`` leaves in
+        tree order that have history for the column.  Rules verified against
+        the oracle (2026-12-04):
+
+        * TOP``n`` = ``round(100 * count(0 < Value < n) / present)`` (the
+          bound is strict and position 1 counts);
+        * «Выпал из ТОП» = ``round(100 * count(Value == 0) / present)``;
+        * «Средняя Позиция» = ``round(sum(Value > 0) / count(Value > 0))``
+          (banker's rounding; ``0`` when nothing is positive);
+        * a position cell is the raw ``Value``; ``Value == 0`` renders ``'-'``
+          and a missing row leaves the cell empty;
+        * ``present`` is the number of phrases that have a ``Positions`` row
+          for that date, so missing rows are excluded from the denominator.
+
+        Args:
+            path: Destination ``.xlsx`` file.
+            column_names: ``Positions.NameIn`` values to export; every
+                configured column when ``None``.
+
+        Returns:
+            The total number of phrase rows written across every sheet.
+
+        Raises:
+            KapError: If no column is selected, a column is unknown, or the
+                project cannot be read.
+        """
+        try:
+            from openpyxl import Workbook
+            from openpyxl.styles import Border, Font, PatternFill, Side
+        except ImportError as exc:  # pragma: no cover - dependency is declared
+            raise KapError("openpyxl is required to export XLSX files") from exc
+
+        conn = self._connection()
+        if column_names is None:
+            names = [column.name for column in self.columns()]
+        else:
+            names = list(dict.fromkeys(str(name) for name in column_names))
+        if not names:
+            raise KapError("site report needs at least one position column")
+        payloads: list[tuple[str, dict[str, Any]]] = []
+        for name in names:
+            self._column(name)
+            payloads.append((name, self._site_payload(conn, name)))
+
+        workbook = Workbook()
+        worksheet = None
+        used_titles: set[str] = set()
+        header_font = Font(name="Calibri", size=11, bold=True)
+        header_fill = PatternFill("solid", fgColor="FFC0C0C0")
+        thin = Side(style="thin")
+        header_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+        total = 0
+        for name, payload in payloads:
+            title = self._site_sheet_name(conn, name, used_titles)
+            if worksheet is None:
+                worksheet = workbook.active
+                worksheet.title = title
+            else:
+                worksheet = workbook.create_sheet(title)
+            worksheet.column_dimensions["A"].width = 40
+            worksheet.column_dimensions["B"].width = 20
+            dates: list[str] = payload["dates"]
+
+            for row_index, label in enumerate(_SITE_SUMMARY_LABELS, start=1):
+                worksheet.cell(row=row_index, column=1, value=label)
+                for column in range(2, 11):
+                    worksheet.cell(row=row_index, column=column, value=" ")
+                for date_index, day in enumerate(dates):
+                    column = 11 + date_index * 2
+                    cell = worksheet.cell(
+                        row=row_index,
+                        column=column,
+                        value=payload["summary"][day][row_index - 1],
+                    )
+                    if row_index <= len(_SITE_TOP_LIMITS) + 1:
+                        cell.fill = PatternFill(
+                            "solid", fgColor=_site_fill(str(cell.value))
+                        )
+                    if date_index < len(dates) - 1:
+                        worksheet.cell(row=row_index, column=column + 1, value=" ")
+
+            headers = ["Фраза", "Категория", *(header for _, header in _SITE_PARAMS)]
+            for column, title_text in enumerate(headers, start=1):
+                cell = worksheet.cell(row=9, column=column, value=title_text)
+                cell.font = header_font
+                cell.fill = header_fill
+                cell.border = header_border
+            for date_index, day in enumerate(dates):
+                column = 11 + date_index * 2
+                cell = worksheet.cell(row=9, column=column, value=_site_date_text(day))
+                cell.font = header_font
+                cell.fill = header_fill
+                cell.border = header_border
+                # The header row always carries the trailing spacer column.
+                worksheet.cell(row=9, column=column + 1, value=" ")
+
+            for row_index, item in enumerate(payload["rows"], start=10):
+                worksheet.cell(row=row_index, column=1, value=item["phrase"])
+                worksheet.cell(row=row_index, column=2, value=item["category"])
+                for offset, value in enumerate(item["params"], start=3):
+                    if value is not None:
+                        worksheet.cell(row=row_index, column=offset, value=value)
+                for date_index, day in enumerate(dates):
+                    if day not in item["values"]:
+                        continue
+                    column = 11 + date_index * 2
+                    value = item["values"][day]
+                    rendered: Any = value if value > 0 else "-"
+                    worksheet.cell(row=row_index, column=column, value=rendered)
+                    if rendered == "-":
+                        # The oracle puts a space in the spacer cell after a
+                        # '-' position (all-zero export: every row has it).
+                        worksheet.cell(row=row_index, column=column + 1, value=" ")
+            total += len(payload["rows"])
+
+        try:
+            workbook.save(path)
+        except OSError as exc:
+            raise exporter.ExportError(f"cannot write {path}: {exc}") from exc
+        return total

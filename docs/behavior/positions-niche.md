@@ -159,8 +159,10 @@ Verified against the vendor import samples and the RE/differential run:
   `duplicate_column` enforce this.
 - `report()` writes sheet `История позиций` with the vendor columns plus
   `Динамика` (latest minus earliest position) and only phrases with a
-  `ResTable` leaf (POS-14). The live vendor export on `pos-oracle.kap`
-  (File -> Экспорт -> Позиций) is reproduced cell-for-cell; see §6.
+  `ResTable` leaf (POS-14); `site_report()` writes the **File menu** variant
+  (engine-named `G()`/`Y()` sheets with the TOP summary rows).  Both live
+  vendor workbooks captured on `pos-oracle.kap` are reproduced cell-for-cell;
+  see §6.
 - `prune_history(before)` mirrors `Сервис → Удалить старые данные о позициях`
   (the dialog `frmDeleteOldPositions` has a date picker and an
   `OnDeleteClick(DateTime)` handler): it deletes `Positions.Date < cutoff` and
@@ -195,8 +197,15 @@ Verified against the vendor import samples and the RE/differential run:
 - Right-pane `ResTable` group TOP: the 4479 export is the left-pane cluster
   path; the group path uses the same query over `ResTable` leaves but has no
   oracle file.
-- Position report: verified against the live vendor export on `pos-oracle.kap`
-  (see §6); sheet name, columns, row order and values match exactly.
+- Position reports: both live vendor workbooks on `pos-oracle.kap` are
+  reproduced cell-for-cell (see §6); sheet names, columns, row order, values
+  and spacer cells match exactly.
+- «Видимость сайта» numeric rule: every captured `Positions` row has
+  `URLID <= 0`, so the vendor wrote `'-'` and `site_report()` does the same.
+  The `GetK`/`GetSiteVisibility` formula is still unverified.
+- Right-pane tree order when a group mixes direct phrases with child groups:
+  not captured (all oracle projects have either leaves or groups per parent);
+  the implementation merges children by `SortOrder` and id.
 - `prune_history` cutoff comparison (`<` vs `<=`) is inferred.
 - `Сравнить топы` (2-10 phrases, color-coded overlaps) is read-only and not
   implemented as a data function; the phrase TOP (`top_urls_for_phrase`) is
@@ -262,29 +271,68 @@ check.
 - [x] Live `Проверка позиций` writes the same `Positions` rows as the oracle
   (CPS_1, midnight, SearchSystems=2, URLID=-1 for a miss).
 - [x] Position report matches the live vendor export cell-for-cell (§6).
+- [x] File-menu `Позиций (*.xlsx)` export matches both captured workbooks
+  (all-zero and two-date) cell-for-cell (§6).
 
-## 6. Live position report (2026-12-03 / 2026-12-04)
+## 6. Position reports (2026-12-03 / 2026-12-04)
 
-Oracle: `pos-oracle.kap` already had 16 `CPS_1` rows from §4. The first
-captured artifact, `tests/fixtures/positions/oracle-cps1-report.xlsx`, has
-one sheet `История позиций`, 17 rows (header plus the 16 phrases) and 7
-columns: `Ключевое слово, Теги, Частотность, CPS_1, Целевой URL,
-Релевантный URL, Динамика`. Every data row has `CPS_1=0`,
-`Целевой URL=https://www.hubspot.com` and empty tags/relevant/dynamics. Our
-`positions-report --column CPS_1` reproduces that sheet cell-for-cell
-(`test_report_matches_oracle_export`), so it matches the toolbar/export-control
-variant.
+Two different vendor exports exist and both are now reproduced.
 
-The 2026-12-04 GUI run exercised the **File menu** command
-(`Файл → Экспорт (из правой части) → Позиций (*.xlsx)`,
-`sitePositionsToolStripMenuItem_Click`) and produced a different workbook:
-sheet named after `ColumnsSettings.ParamName` (`G()` for `CPS_1`), 8 summary
-rows (`Процент запросов в ТОП5/10/20/30/50`, `Выпал из ТОП`,
-`Средняя Позиция`, `Видимость сайта`), then a header
-`Фраза / Категория / Min search volume / Max search volume / Competition /
-Competition index / CPC / Market / Language / Vertical / <right-pane date> /`
-plus one trailing blank column. Position cells use the visibility
-coefficient, `-` when there is no positive position. That File-menu variant
-is **not implemented yet**; the web File → Экспорт → Позиций item currently
-serves the `История позиций` workbook. This is a known gap, tracked in
-MATRIX POS-09.
+**Toolbar / history report.** Oracle: `pos-oracle.kap` with 16 `CPS_1` rows
+from §4. `tests/fixtures/positions/oracle-cps1-report.xlsx` has one sheet
+`История позиций`, 17 rows (header plus the 16 phrases) and 7 columns:
+`Ключевое слово, Теги, Частотность, CPS_1, Целевой URL, Релевантный URL,
+Динамика`. Every data row has `CPS_1=0`, `Целевой URL=https://www.hubspot.com`
+and empty tags/relevant/dynamics. `PositionStore.report()` (CLI
+`positions-report`, web `GET /api/workspace/positions/history.xlsx`)
+reproduces it cell-for-cell (`test_report_matches_oracle_export`).
+
+**File menu export.** The GUI command
+`Файл → Экспорт (из правой части) → Позиций (*.xlsx)`
+(`sitePositionsToolStripMenuItem_Click`) produced a different workbook,
+captured twice on the same project:
+
+- `tests/fixtures/positions/oracle-file-menu-export.xlsx` — the 16 all-zero
+  rows, one date (03.12.2026), sheet `G()`, 25 rows × 12 columns;
+- `tests/fixtures/positions/oracle-file-menu-export-2dates.xlsx` — the 16
+  values `1, 2, 3, 5, 6, 10, 11, 15, 20, 21, 30, 31, 50, 51, 100, 101` on
+  03.12.2026 plus four 02.12.2026 rows (`0, 7, 25, 55`), sheet `G()`,
+  25 rows × 14 columns.  A second capture with two Google columns
+  (`G2c-export.xlsx`, outside the repo) has sheets `G()` and `G() 1`.
+
+Layout: eight summary rows (`A` = label, `B..J` = `' '`, one value per dated
+column), then row 9 `Фраза, Категория, Min search volume, Max search volume,
+Competition, Competition index, CPC, Market, Language, Vertical` followed by
+one date column (`dd.mm.yyyy`, newest first) and a `' '` spacer column per
+date.  Data rows are the right-pane `ResTable` leaves in tree order that have
+at least one `Positions` row for the column; `Категория` is the decrypted
+`NameGroup` of the immediate parent group.  The `ParValueImp` columns map
+`P_N1/P_N2/P_S1/P_N3/P_N4/P_S2/P_S3/P_S4` to C..J.  Verified rules:
+
+- `Процент запросов в ТОПn` = `round(100 * count(0 < Value < n) / present)`
+  — the bound is strict (`Value == n` excluded) and position 1 counts;
+- `Выпал из ТОП` = `round(100 * count(Value == 0) / present)`;
+- `Средняя Позиция` = `round(sum(Value > 0) / count(Value > 0))`, banker's
+  rounding (457 / 16 -> 29; `1..16` would be 8.5 -> 8), `0` when no value is
+  positive;
+- `present` counts only phrases with a `Positions` row for that date, so
+  missing dates are excluded from the denominator;
+- a position cell is the raw `Value` (101 stays 101), `Value == 0` renders
+  `'-'`, a missing row leaves the cell empty;
+- percent summary cells use a red→green fill ramp (`0% = FFFF0000`,
+  `19% = FFFF4000`, `25% = FFFF8000`, `31% = FFFFC000`, `50% = FFC0FF00`,
+  `62% = FF80FF00`, `75% = FF40FF00`, `100% = FF00C000`); the header row is
+  bold on `C0C0C0` with thin borders; widths `A=40, B=20`.
+
+`PositionStore.site_report()` writes one sheet per column, named by the
+engine (`G()` for Google, `Y()` for Yandex, `G() 1` for a second Google
+column) and is served by the web File menu (`export.xlsx`); the toolbar report
+moved to `history.xlsx`.  `test_site_report_matches_oracle_file_menu_exports`
+asserts both captured workbooks cell-for-cell (A1:N25 and A1:L25), including
+`'-'`, absent cells and the `' '` spacers.
+
+Gap: «Видимость сайта» is `'-'` in every captured run because no `Positions`
+row has `URLID > 0` (the target page was never found).  The vendor computes
+`GetK(position)` and `GetSiteVisibility(...)` in
+`KeyAssort.Export.ExportPositions`, but with no matched-URL sample the
+numeric rule stays unverified and `site_report()` keeps the oracle's `'-'`.

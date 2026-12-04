@@ -258,6 +258,49 @@
     } catch (err) {
       list.appendChild(el("div", "ka-empty", "Не удалось загрузить столбцы: " + err.message));
     }
+    loadParamsSettings();
+  }
+
+  /* --- параметры: data-type override ---------------------------------- */
+
+  async function loadParamsSettings() {
+    var host = qs("[data-params-settings-list]");
+    if (!host) return;
+    host.textContent = "";
+    try {
+      var payload = await api("/api/workspace/params-settings");
+      (payload.columns || []).forEach(function (column) {
+        var label = el("label", "");
+        label.appendChild(document.createTextNode(column.label + " (" + column.name + ") "));
+        var select = document.createElement("select");
+        select.dataset.paramType = column.name;
+        [["строковое", "строковый"], ["числовое", "числовой"]].forEach(function (pair) {
+          var option = el("option", "", pair[1]);
+          option.value = pair[0];
+          if (String(column.type) === pair[0]) option.selected = true;
+          select.appendChild(option);
+        });
+        label.appendChild(select);
+        host.appendChild(label);
+      });
+      if (!host.children.length) {
+        host.appendChild(el("span", "ka-hint", "В проекте нет параметрических столбцов."));
+      }
+    } catch (err) {
+      host.appendChild(el("span", "ka-hint", "Не удалось загрузить параметры: " + err.message));
+    }
+  }
+
+  async function saveParamsSettings() {
+    var settings = {};
+    qsa("[data-param-type]").forEach(function (select) {
+      settings[select.dataset.paramType] = select.value;
+    });
+    if (!Object.keys(settings).length) return;
+    await api("/api/workspace/params-settings", {
+      method: "POST",
+      body: formData({ settings: JSON.stringify(settings) })
+    });
   }
 
   function openColumnsDialog() {
@@ -279,6 +322,7 @@
         method: "POST",
         body: formData({ tab: columnsPane, tab_id: tabId || "", visible: keys.join(",") })
       });
+      await saveParamsSettings();
       qs('[data-modal="columns"]').hidden = true;
       setStatus("Столбцы применены");
       await KA.loadTree(columnsPane, { keepSelection: true });

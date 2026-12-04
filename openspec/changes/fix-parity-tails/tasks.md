@@ -26,13 +26,13 @@
 
 ## 3. Батч 3 — Collect (spec: collect)
 
-- [ ] 3.1 Верифицировать open question №2: где оракул хранит активный движок — дифф `Properties`/`ParValueImp` после смены движка на копии; зафиксировать
-- [ ] 3.2 Включить режимы `add`/`checked` в UI и обработку на сервере (app.py, workspace-tools.js, workspace.html)
-- [ ] 3.3 Предупреждение о незавершённом сборе: статус-счётчик обработанных фраз; тестовая фикстура-мок без сети (app.py, tests)
-- [ ] 3.4 Пустой активный движок → явная ошибка, без записи в `SprUrls`/`Clusters` (app.py, kap.py)
-- [ ] 3.5 Запись кластеров только активного движка; смена движка не пишет чужие кластеры (kap.py, app.py)
-- [ ] 3.6 Per-engine TOP/регион; персистентность выбранного движка (по итогам 3.1); scope вкладок для сбора; «Сравнить топы» не зависит от активного движка (app.py, workspace-tools.js)
-- [ ] 3.7 Тесты: targeted (`tests/test_web.py`, `tests/test_collect*` если есть), `ruff`/`node --check`
+- [x] 3.1 Вердикт: оракул не персистит движок (static GlobalParams.dataCollectionSettings.SearchSystem, decompiled:11327/12089) — клон хранит в Properties `OSS.ActiveEngine`
+- [x] 3.2 Режимы `add`/`checked` включены (serp.append + UI) — будет коммит
+- [x] 3.3 Статус-счётчик «Обработано N из M», реестр status_id, GET /collect/status
+- [x] 3.4 Пустой движок → 400 до записи (collect и cluster)
+- [x] 3.5 Кластеры engine-scoped, чужие строки не трогаются (тест)
+- [x] 3.6 Per-engine TOP/регион `OSS.CollectTop/Region_*`, движок переживает перезапуск, scope left/right/both, compare по явным sources
+- [x] 3.7 Тесты (9 новых + зона зелёная), ruff, node --check; хвост serp.py (схлопывание хостов) закрыт
 - [ ] 3.8 Smoke UI: режимы, предупреждение, смена движка; отчёт
 
 ## 4. Батч 4 — Group-operations + params (spec: group-operations, params-settings)

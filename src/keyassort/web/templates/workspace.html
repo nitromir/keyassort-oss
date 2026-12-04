@@ -480,6 +480,9 @@
     <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-open-project-title">
       <div class="ka-dialog-head"><span id="ka-open-project-title">Открыть проект</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
+        <label>Файл проекта (*.kap)
+          <input type="file" accept=".kap" data-open-project-file>
+        </label>
         <label>Путь к файлу проекта (.kap)
           <input type="text" data-open-project-path autocomplete="off" placeholder="C:\Проекты\Проект.kap или Проект.kap">
         </label>
@@ -603,8 +606,11 @@
 
   <div class="ka-overlay" data-modal="add-phrase" hidden>
     <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-add-phrase-title">
-      <div class="ka-dialog-head"><span id="ka-add-phrase-title">Импорт списка из буфера обмена</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-head"><span id="ka-add-phrase-title">Добавление фраз в правую панель</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
+        <label>Целевая группа
+          <select data-add-phrase-group></select>
+        </label>
         <label>Фразы, по одной на строку
           <textarea data-add-phrase-text rows="12" spellcheck="false"></textarea>
         </label>
@@ -633,6 +639,8 @@
         </div>
         <div class="ka-columns-list" data-columns-list></div>
         <p class="ka-hint">Список и порядок столбцов хранятся в проекте (ColumnsSettingsByTabs).</p>
+        <p class="ka-hint">Тип данных параметра (data-type override, ColumnsSettings.ParamType):</p>
+        <div class="ka-columns-params" data-params-settings-list></div>
       </div>
       <div class="ka-dialog-foot">
         <button type="button" class="ka-btn" data-close>Отмена</button>
@@ -1054,7 +1062,7 @@
     <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-positions-import-title">
       <div class="ka-dialog-head"><span id="ka-positions-import-title">Импорт позиций</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
-        <label>Файл (.xlsx, .csv) <input type="file" accept=".xlsx,.xlsm,.csv" data-positions-file></label>
+        <label>Файл (.xlsx, .csv) <input type="file" accept=".xlsx,.csv" data-positions-file></label>
         <div><button type="button" class="ka-btn" data-positions-inspect>Проверить файл</button></div>
         <div data-positions-mapping hidden>
           <p class="ka-hint">Столбец с фразой</p>

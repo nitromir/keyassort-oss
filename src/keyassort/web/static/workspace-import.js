@@ -36,7 +36,7 @@
     serp: {
       title: "Импорт данных о поисковой выдаче",
       file: true,
-      accept: ".csv,.tsv,.xlsx,.xlsm",
+      accept: ".csv,.txt",
       inspect: true,
       encoding: true,
       delimiter: true,
@@ -270,7 +270,17 @@
     columns.forEach(function (column) {
       var row = el("tr", "");
       row.appendChild(el("td", "", column.letter + ". " + (column.header || "(без заголовка)")));
-      row.appendChild(el("td", "", column.detected_type === "NUM" ? "числовой" : "строковый"));
+      var typeCell = el("td", "");
+      var typeSelect = options(
+        [
+          { value: "STR", label: "строковый" },
+          { value: "NUM", label: "числовой" }
+        ],
+        column.detected_type === "NUM" ? "NUM" : "STR"
+      );
+      typeSelect.setAttribute("data-import-type", String(column.index));
+      typeCell.appendChild(typeSelect);
+      row.appendChild(typeCell);
       row.appendChild(el("td", "", column.sample === null || column.sample === undefined
         ? ""
         : String(column.sample)));
@@ -321,6 +331,11 @@
       false
     );
     host.appendChild(updateStructure);
+    host.appendChild(check(
+      "Очистить прежние значения параметров перед добавлением (clear-append)",
+      "data-import-clear-append",
+      false
+    ));
 
     message(
       overlay,
@@ -572,9 +587,21 @@
           qs("[data-import-update-structure]", overlay).checked ? "1" : "0"
         );
         data.append("clear", state.clear ? "1" : "0");
+        data.append(
+          "clear_append",
+          qs("[data-import-clear-append]", overlay).checked ? "1" : "0"
+        );
         qsa("[data-import-mapping]", overlay).forEach(function (select) {
           if (select.disabled || select.value === "none") return;
           data.append("param_mapping", select.getAttribute("data-import-mapping") + ":" + select.value);
+        });
+        qsa("[data-import-type]", overlay).forEach(function (select) {
+          var mapping = qs('[data-import-mapping="' + select.getAttribute("data-import-type") + '"]', overlay);
+          if (!mapping || mapping.disabled || mapping.value === "none") return;
+          data.append(
+            "type_overrides",
+            select.getAttribute("data-import-type") + ":" + select.value
+          );
         });
       } else if (kind === "serp") {
         data.append("phrase_column", qs("[data-import-phrase]", overlay).value);

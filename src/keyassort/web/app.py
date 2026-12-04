@@ -1414,6 +1414,8 @@ def _workspace_columns(conn: sqlite3.Connection, tab_id: int | None) -> list[dic
                 "aggregate": metric and meta.get("param_type") == "числовое",
                 "filterable": metric,
                 "operation": meta.get("operation", ""),
+                # Data-type override из диалога параметров: числовое/строковое.
+                "param_type": meta.get("param_type", ""),
             }
         )
     columns.sort(key=lambda item: (item["position"], COLUMN_KEYS.index(item["key"])))
@@ -2252,6 +2254,49 @@ def create_app(
             _call(_write_column_operation, project.connection, key, operation)
         return {"ok": True, "key": key, "operation": operation}
 
+    @app.get("/api/workspace/params-settings")
+    def workspace_params_settings(request: Request):
+        """Список параметрических колонок с их ``ColumnsSettings.ParamType``."""
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            columns = _parameter_columns(project)
+        return {"columns": columns}
+
+    @app.post("/api/workspace/params-settings", dependencies=writable)
+    def workspace_save_params_settings(
+        request: Request,
+        settings: str = Form("{}"),
+    ):
+        """Сохранить data-type override колонок в ``ColumnsSettings.ParamType``."""
+        try:
+            payload = json.loads(settings or "{}")
+        except ValueError as exc:
+            raise WebError("Некорректные настройки параметров", 400) from exc
+        if not isinstance(payload, dict):
+            raise WebError("Некорректные настройки параметров", 400)
+        updated = 0
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            for name, raw_type in payload.items():
+                key = str(name or "").strip().upper()
+                kind = str(raw_type or "").strip().casefold()
+                if kind in ("num", "numeric", "числовое", "числовой"):
+                    param_type = "числовое"
+                elif kind in ("str", "string", "строковое", "строковый"):
+                    param_type = "строковое"
+                else:
+                    raise WebError(f"Неизвестный тип данных: {raw_type}", 400)
+                if not key:
+                    continue
+                cursor = conn.execute(
+                    "UPDATE ColumnsSettings SET ParamType = ? WHERE NameIn = ?",
+                    (param_type, key),
+                )
+                if not cursor.rowcount:
+                    raise WebError(f"Столбец {key} не найден в ColumnsSettings", 404)
+                updated += 1
+            conn.commit()
+        return {"ok": True, "updated": updated}
+
     @app.get("/api/workspace/save-as")
     def workspace_save_as(request: Request, name: str = ""):
         """Download a consistent copy of the project under ``name``.
@@ -2462,8 +2507,10 @@ def create_app(
         update_params: int = Form(0),
         update_structure: int = Form(0),
         clear: int = Form(0),
+        clear_append: int = Form(0),
         param_mapping: list[str] | None = Form(default=None),
         param_columns: list[int] | None = Form(default=None),
+        type_overrides: list[str] | None = Form(default=None),
     ):
         """Import phrases/parameters/structure from a CSV/XLSX file.
 
@@ -2473,6 +2520,10 @@ def create_app(
         slot, so existing project columns are never overwritten by accident.
         ``clear=1`` is the oracle's «Да» in the pre-import prompt and purges
         the left-pane phrases before the import (public ``add_left_phrases``).
+        ``clear_append=1`` — оракульный ``ParamsImport.IsRemoveOld``: очистить
+        прежние значения импортируемых параметров перед записью.
+        ``type_overrides`` — ``"<P_S#|P_N#>:<NUM|STR>"`` из таблицы
+        «Соответствие столбцов»; выбор сохраняется в ``ColumnsSettings``.
         """
         goal = _import_target(target)
         async with _import_source(
@@ -2574,6 +2625,27 @@ def create_app(
                         if columns[index].get("detected_type") == "NUM"
                         else "строковое"
                     )
+                forced: set[str] = set()
+                for spec in type_overrides or []:
+                    raw = _form_text(spec)
+                    if not raw:
+                        continue
+                    label, _sep, kind = raw.partition(":")
+                    label = label.strip().upper()
+                    kind_value = kind.strip().casefold()
+                    if label.isdigit() and int(label) in mapping:
+                        label = mapping[int(label)]
+                    if label not in seen:
+                        continue
+                    if kind_value in ("num", "numeric", "числовое", "числовой"):
+                        kinds[label] = "числовое"
+                    elif kind_value in ("str", "string", "строковое", "строковый"):
+                        kinds[label] = "строковое"
+                    else:
+                        raise WebError(
+                            f"Неизвестный тип данных: {kind.strip()}", 400
+                        )
+                    forced.add(label)
                 fixed_path = _form_text(structure_path)
                 rows: list[dict[str, Any]] = []
                 for raw_row in info.get("rows") or []:
@@ -2618,11 +2690,15 @@ def create_app(
                     update_structure_on_duplicate=bool(int(update_structure or 0)),
                     param_names=names,
                     param_types=kinds,
+                    clear_append=bool(int(clear_append or 0)),
+                    clear_columns=sorted(names) if bool(int(clear_append or 0)) else None,
+                    update_param_types=bool(forced),
                 )
         return {
             "ok": True,
             "target": goal,
             "cleared": cleared,
+            "clear_append": bool(int(clear_append or 0)),
             "rows": len(rows),
             **result,
         }
@@ -2644,7 +2720,7 @@ def create_app(
             file,
             path,
             prefix="keyassort-serp-",
-            allowed=(".csv", ".tsv", ".xlsx", ".xlsm"),
+            allowed=(".csv", ".txt", ".tsv", ".xlsx", ".xlsm"),
         ) as source:
             payload = _call(
                 serp.inspect_serp_file,
@@ -2695,7 +2771,7 @@ def create_app(
             file,
             path,
             prefix="keyassort-serp-",
-            allowed=(".csv", ".tsv", ".xlsx", ".xlsm"),
+            allowed=(".csv", ".txt", ".tsv", ".xlsx", ".xlsm"),
         ) as source:
             with _open(request.app.state.kap_path, readonly=False) as project:
                 summary = _call(
@@ -4275,6 +4351,60 @@ def create_app(
             else:
                 _call(project.move_phrase, int(phrase_id), int(group_id))
         return {"ok": True, "row_id": int(phrase_id), "group_id": int(group_id), "tab": tab}
+
+    @app.post("/api/workspace/group-ops", dependencies=writable)
+    def workspace_group_ops(
+        request: Request,
+        action: str = Form(...),
+        entries: str = Form("[]"),
+        target: str = Form("clusters"),
+        target_id: int = Form(0),
+    ):
+        """Групповые операции контекстных меню (батч 4).
+
+        ``action``: ``move-left`` (отметки в левое дерево), ``transfer``
+        (cut/paste в ``target``/``target_id``), ``reset-url`` (обнулить
+        ``TargetURLId``), ``reset-clusters`` (сброс кластеризации поддерева).
+        """
+        try:
+            items = json.loads(entries or "[]")
+        except ValueError as exc:
+            raise WebError("Некорректный список отмеченных строк", 400) from exc
+        if not isinstance(items, list):
+            raise WebError("Некорректный список отмеченных строк", 400)
+        clean = [
+            item
+            for item in items
+            if isinstance(item, dict) and str(item.get("kind") or "phrase") in ("group", "phrase")
+        ]
+        if not clean:
+            raise WebError("Не отмечено ни одной строки", 400)
+        kind = str(action or "").strip().lower()
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            if kind == "move-left":
+                result = _call(project.transfer_nodes, clean, "clusters", 0)
+            elif kind == "transfer":
+                if target not in TABS:
+                    raise WebError(f"Неизвестная вкладка: {target}", 400)
+                result = _call(project.transfer_nodes, clean, target, int(target_id or 0))
+            elif kind == "reset-url":
+                ids = [
+                    int(item.get("phrase_id") or item.get("id") or 0)
+                    for item in clean
+                    if str(item.get("kind") or "phrase") == "phrase"
+                ]
+                result = {"updated": _call(project.reset_target_urls, ids)}
+            elif kind == "reset-clusters":
+                ids: list[int] = []
+                for item in clean:
+                    if str(item.get("kind") or "phrase") == "group":
+                        ids.append(int(item.get("id") or 0))
+                    else:
+                        ids.append(int(item.get("cluster_id") or item.get("group_id") or 0))
+                result = _call(project.reset_cluster_subtrees, ids)
+            else:
+                raise WebError(f"Неизвестная групповая операция: {action}", 400)
+        return {"ok": True, "action": kind, **result}
 
     @app.post("/api/workspace/phrases/{phrase_id}/delete", dependencies=writable)
     def workspace_delete_phrase(

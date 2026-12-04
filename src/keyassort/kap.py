@@ -1872,6 +1872,447 @@ class KapProject:
                 self._renumber_phrases(new_group_id)
 
     # ------------------------------------------------------------------
+    # write: batch group operations (right/left context menus)
+    # ------------------------------------------------------------------
+
+    def reset_target_urls(self, phrase_ids: Iterable[int]) -> int:
+        """Обнулить ``Phrases.TargetURLId`` у фраз.
+
+        Оракул пишет ``-1`` (``NOT NULL DEFAULT -1``); если схема проекта
+        допускает NULL, пишется NULL — как в спецификации group-operations.
+        """
+        with self._lock:
+            conn = self._require_write()
+            ids = sorted({int(value) for value in phrase_ids if int(value or 0)})
+            if not ids:
+                return 0
+            info = {
+                str(row[1]): row
+                for row in conn.execute("PRAGMA table_info(Phrases)")
+            }
+            column = info.get("TargetURLId")
+            if column is None:
+                raise KapError("Phrases.TargetURLId not found")
+            value = None if not int(column[3] or 0) else -1
+            updated = 0
+            with transaction(conn):
+                for start in range(0, len(ids), 500):
+                    chunk = ids[start : start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    updated += int(
+                        conn.execute(
+                            f"UPDATE Phrases SET TargetURLId = ? WHERE Id IN ({marks})",
+                            (value, *chunk),
+                        ).rowcount
+                        or 0
+                    )
+            return updated
+
+    def reset_cluster_subtrees(self, cluster_ids: Iterable[int]) -> dict[str, int]:
+        """Сбросить кластеризацию поддеревьев: ``Cluster = -1``, строки удалить.
+
+        Фразы не теряются: остаются в левой вкладке как «НЕ СГРУППИРОВАНО».
+        Родительские уровни перепаковываются (SortOrder без дыр).
+        """
+        with self._lock:
+            conn = self._require_write()
+            roots = sorted({int(value) for value in cluster_ids if int(value or 0) > 0})
+            if not roots:
+                return {"clusters": 0, "phrases": 0}
+            ids: set[int] = set(roots)
+            frontier = list(roots)
+            while frontier:
+                marks = ",".join("?" * len(frontier))
+                children = [
+                    int(row[0])
+                    for row in conn.execute(
+                        f"SELECT Id FROM Clusters WHERE ParentID IN ({marks})", frontier
+                    )
+                ]
+                frontier = [child for child in children if child not in ids]
+                ids.update(frontier)
+            ordered = sorted(ids)
+            parents: set[int] = set()
+            for start in range(0, len(ordered), 500):
+                chunk = ordered[start : start + 500]
+                marks = ",".join("?" * len(chunk))
+                parents.update(
+                    int(row[0])
+                    for row in conn.execute(
+                        f"SELECT ParentID FROM Clusters WHERE Id IN ({marks})", chunk
+                    )
+                )
+            phrases = 0
+            clusters = 0
+            with transaction(conn):
+                for start in range(0, len(ordered), 500):
+                    chunk = ordered[start : start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    phrases += int(
+                        conn.execute(
+                            f"UPDATE Phrases SET Cluster = -1 WHERE Cluster IN ({marks})",
+                            chunk,
+                        ).rowcount
+                        or 0
+                    )
+                    clusters += int(
+                        conn.execute(
+                            f"DELETE FROM Clusters WHERE Id IN ({marks})", chunk
+                        ).rowcount
+                        or 0
+                    )
+                for parent in sorted(parents - ids):
+                    self._renumber_groups(CLUSTER_TAB, parent)
+            return {"clusters": clusters, "phrases": phrases}
+
+    def _ensure_ungrouped_cluster(self, conn: sqlite3.Connection) -> None:
+        if conn.execute("SELECT 1 FROM Clusters WHERE Id = -1").fetchone() is None:
+            conn.execute(
+                "INSERT INTO Clusters (Id, ParentID, Name, Visible, BackColor, "
+                "PhraseID, Disabled, idUrlSite, idTab, StrongClustering, SortOrder) "
+                "VALUES (-1, 0, ?, 1, -1, 0, 0, -1, ?, 0, 1)",
+                (crypto.encrypt("НЕ СГРУППИРОВАНО"), CLUSTER_TAB_ID),
+            )
+
+    def _renumber_cluster_phrases(self, cluster_id: int) -> None:
+        conn = self._connection()
+        rows = conn.execute(
+            "SELECT Id FROM Phrases WHERE Cluster = ? ORDER BY SortOrder, Id",
+            (int(cluster_id),),
+        ).fetchall()
+        for index, row in enumerate(rows):
+            conn.execute(
+                "UPDATE Phrases SET SortOrder = ? WHERE Id = ?", (index, int(row["Id"]))
+            )
+
+    def _next_cluster_phrase_sort(self, cluster_id: int) -> int:
+        row = self._connection().execute(
+            "SELECT COALESCE(MAX(SortOrder), -1) FROM Phrases WHERE Cluster = ?",
+            (int(cluster_id),),
+        ).fetchone()
+        return int(row[0]) + 1
+
+    def _mirror_result_group_to_clusters(
+        self, conn: sqlite3.Connection, group_id: int, parent_cluster: int
+    ) -> tuple[int, int]:
+        """Скопировать поддерево ResTable в Clusters и убрать правое поддерево."""
+        row = conn.execute(
+            "SELECT id, parentID, NameGroup, BackColor FROM ResTable "
+            "WHERE id = ? AND isGroup = 1",
+            (int(group_id),),
+        ).fetchone()
+        if row is None:
+            return (0, 0)
+        sort_order = self._next_group_sort(CLUSTER_TAB, parent_cluster)
+        cursor = conn.execute(
+            "INSERT INTO Clusters (ParentID, Name, Visible, BackColor, PhraseID, "
+            "Disabled, idUrlSite, idTab, StrongClustering, SortOrder) "
+            "VALUES (?, ?, 1, ?, 0, 0, -1, ?, 0, ?)",
+            (
+                int(parent_cluster),
+                row["NameGroup"],
+                int(row["BackColor"] if row["BackColor"] is not None else -1),
+                CLUSTER_TAB_ID,
+                sort_order,
+            ),
+        )
+        new_id = int(cursor.lastrowid or 0)
+        clusters = 1
+        phrases = 0
+        for child in conn.execute(
+            "SELECT id FROM ResTable WHERE isGroup = 1 AND parentID = ? ORDER BY SortOrder, id",
+            (int(group_id),),
+        ).fetchall():
+            added, moved = self._mirror_result_group_to_clusters(
+                conn, int(child["id"]), new_id
+            )
+            clusters += added
+            phrases += moved
+        for leaf in conn.execute(
+            "SELECT id, PhraseID FROM ResTable WHERE isGroup = 0 AND parentID = ? "
+            "ORDER BY SortOrder, id",
+            (int(group_id),),
+        ).fetchall():
+            phrase_id = int(leaf["PhraseID"] or 0)
+            if not phrase_id:
+                continue
+            conn.execute(
+                "UPDATE Phrases SET Cluster = ?, Visible = 1, SortOrder = ? WHERE Id = ?",
+                (new_id, self._next_cluster_phrase_sort(new_id), phrase_id),
+            )
+            phrases += 1
+        conn.execute(
+            "DELETE FROM ResTable WHERE isGroup = 0 AND parentID = ?", (int(group_id),)
+        )
+        conn.execute("DELETE FROM ResTable WHERE id = ? AND isGroup = 1", (int(group_id),))
+        return (clusters, phrases)
+
+    def _mirror_cluster_group_to_results(
+        self, conn: sqlite3.Connection, cluster_id: int, parent_group: int
+    ) -> tuple[int, int]:
+        """Скопировать поддерево Clusters в ResTable и убрать левое поддерево."""
+        row = conn.execute(
+            "SELECT Id, Name, BackColor FROM Clusters WHERE Id = ?", (int(cluster_id),)
+        ).fetchone()
+        if row is None:
+            return (0, 0)
+        sort_order = self._next_group_sort(RESULT_TAB, parent_group)
+        cursor = conn.execute(
+            "INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, "
+            "BackColor, Disabled, SortOrder, idUrlSite, idTab, Comment) "
+            "VALUES (?, 1, ?, '', 0, ?, 0, ?, -1, ?, '')",
+            (
+                int(parent_group),
+                row["Name"],
+                int(row["BackColor"] if row["BackColor"] is not None else -1),
+                sort_order,
+                RESULT_TAB_ID,
+            ),
+        )
+        new_id = int(cursor.lastrowid or 0)
+        clusters = 1
+        phrases = 0
+        for child in conn.execute(
+            "SELECT Id FROM Clusters WHERE ParentID = ? ORDER BY SortOrder, Id",
+            (int(cluster_id),),
+        ).fetchall():
+            added, moved = self._mirror_cluster_group_to_results(
+                conn, int(child["Id"]), new_id
+            )
+            clusters += added
+            phrases += moved
+        members = conn.execute(
+            "SELECT Id, Phrase FROM Phrases WHERE Cluster = ? ORDER BY SortOrder, Id",
+            (int(cluster_id),),
+        ).fetchall()
+        for member in members:
+            phrase_id = int(member["Id"])
+            conn.execute(
+                "UPDATE Phrases SET Cluster = -1, Visible = 0, SortOrder = ? WHERE Id = ?",
+                (self._next_phrase_store_sort(), phrase_id),
+            )
+            conn.execute(
+                "INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, "
+                "BackColor, Disabled, SortOrder, idUrlSite, idTab, Comment) "
+                "VALUES (?, 0, '', ?, ?, -1, 0, ?, -1, ?, '')",
+                (
+                    new_id,
+                    member["Phrase"],
+                    phrase_id,
+                    self._next_phrase_sort(new_id),
+                    RESULT_TAB_ID,
+                ),
+            )
+            phrases += 1
+        conn.execute("DELETE FROM Clusters WHERE Id = ?", (int(cluster_id),))
+        return (clusters, phrases)
+
+    def _ancestors_include(
+        self, conn: sqlite3.Connection, tab: str, start: int, needle: int
+    ) -> bool:
+        """True, если ``needle`` — предок ``start`` (защита от циклов)."""
+        current = int(start)
+        guard = 0
+        while current and guard < 512:
+            if current == int(needle):
+                return True
+            if tab == RESULT_TAB:
+                row = conn.execute(
+                    "SELECT parentID FROM ResTable WHERE id = ? AND isGroup = 1",
+                    (current,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT ParentID FROM Clusters WHERE Id = ?", (current,)
+                ).fetchone()
+            if row is None:
+                return False
+            current = int(row[0] or 0)
+            guard += 1
+        return False
+
+    def transfer_nodes(
+        self,
+        entries: Iterable[Mapping[str, Any]],
+        target_tab: str,
+        target_id: int = 0,
+    ) -> dict[str, int]:
+        """Перенести узлы между панелями/группами (cut/paste, «Перенести влево»).
+
+        ``entries``: ``{"tab", "kind", "id", "phrase_id"}``; ``tab`` — исходная
+        панель, ``id`` — ResTable-строка (правая фраза), Cluster (левая группа)
+        или Phrases.Id (левая фраза).  Перепаковка ``SortOrder`` — на выходе.
+        """
+        target = db.normalize_tab(target_tab)
+        with self._lock:
+            conn = self._require_write()
+            items = [dict(item) for item in entries or []]
+            counters = {"moved": 0, "skipped": 0, "clusters": 0, "phrases": 0}
+            with transaction(conn):
+                result_target = int(target_id or 0)
+                if target == RESULT_TAB and result_target <= 0:
+                    row = conn.execute(
+                        "SELECT id FROM ResTable WHERE isGroup = 1 AND parentID = 0 "
+                        "ORDER BY SortOrder, id LIMIT 1"
+                    ).fetchone()
+                    result_target = (
+                        int(row[0])
+                        if row is not None
+                        else self._insert_group("Новая группа", 0, RESULT_TAB)
+                    )
+                cluster_target = int(target_id or 0)
+                if cluster_target <= 0:
+                    self._ensure_ungrouped_cluster(conn)
+                    cluster_target = -1
+                group_parent_cluster = max(0, int(target_id or 0))
+                for item in items:
+                    source = db.normalize_tab(str(item.get("tab") or target))
+                    kind = str(item.get("kind") or "phrase")
+                    node_id = int(item.get("id") or 0)
+                    if not node_id:
+                        counters["skipped"] += 1
+                        continue
+                    if kind == "group":
+                        if source == target:
+                            if target == RESULT_TAB:
+                                row = conn.execute(
+                                    "SELECT parentID FROM ResTable WHERE id = ? AND isGroup = 1",
+                                    (node_id,),
+                                ).fetchone()
+                            else:
+                                row = conn.execute(
+                                    "SELECT ParentID FROM Clusters WHERE Id = ?", (node_id,)
+                                ).fetchone()
+                            if row is None or node_id == int(target_id or 0):
+                                counters["skipped"] += 1
+                                continue
+                            if int(target_id or 0) and self._ancestors_include(
+                                conn, source, int(target_id or 0), node_id
+                            ):
+                                counters["skipped"] += 1
+                                continue
+                            old_parent = int(row[0] or 0)
+                            new_parent = int(target_id or 0)
+                            sort_order = self._next_group_sort(source, new_parent)
+                            if source == RESULT_TAB:
+                                conn.execute(
+                                    "UPDATE ResTable SET parentID = ?, SortOrder = ? "
+                                    "WHERE id = ? AND isGroup = 1",
+                                    (new_parent, sort_order, node_id),
+                                )
+                            else:
+                                conn.execute(
+                                    "UPDATE Clusters SET ParentID = ?, SortOrder = ? "
+                                    "WHERE Id = ?",
+                                    (new_parent, sort_order, node_id),
+                                )
+                            self._renumber_groups(source, old_parent)
+                            self._renumber_groups(source, new_parent)
+                        elif source == RESULT_TAB:
+                            added, moved = self._mirror_result_group_to_clusters(
+                                conn, node_id, group_parent_cluster
+                            )
+                            if not added:
+                                counters["skipped"] += 1
+                                continue
+                            counters["clusters"] += added
+                            counters["phrases"] += moved
+                        else:
+                            added, moved = self._mirror_cluster_group_to_results(
+                                conn, node_id, int(target_id or 0)
+                            )
+                            if not added:
+                                counters["skipped"] += 1
+                                continue
+                            counters["clusters"] += added
+                            counters["phrases"] += moved
+                        counters["moved"] += 1
+                        continue
+                    if source == RESULT_TAB:
+                        row = conn.execute(
+                            "SELECT id, parentID, PhraseID FROM ResTable "
+                            "WHERE id = ? AND isGroup = 0",
+                            (node_id,),
+                        ).fetchone()
+                        if row is None:
+                            counters["skipped"] += 1
+                            continue
+                        phrase_id = int(row["PhraseID"] or 0)
+                        old_parent = int(row["parentID"] or 0)
+                        if target == RESULT_TAB:
+                            new_parent = result_target
+                            if old_parent != new_parent:
+                                conn.execute(
+                                    "UPDATE ResTable SET parentID = ?, SortOrder = ? "
+                                    "WHERE id = ? AND isGroup = 0",
+                                    (new_parent, self._next_phrase_sort(new_parent), node_id),
+                                )
+                                self._renumber_phrases(old_parent)
+                        else:
+                            if phrase_id and conn.execute(
+                                "SELECT 1 FROM Phrases WHERE Id = ?", (phrase_id,)
+                            ).fetchone():
+                                conn.execute(
+                                    "UPDATE Phrases SET Cluster = ?, Visible = 1, "
+                                    "SortOrder = ? WHERE Id = ?",
+                                    (
+                                        cluster_target,
+                                        self._next_cluster_phrase_sort(cluster_target),
+                                        phrase_id,
+                                    ),
+                                )
+                                self._renumber_cluster_phrases(cluster_target)
+                            conn.execute(
+                                "DELETE FROM ResTable WHERE id = ? AND isGroup = 0",
+                                (node_id,),
+                            )
+                            self._renumber_phrases(old_parent)
+                    else:
+                        row = conn.execute(
+                            "SELECT Id, Phrase, Cluster FROM Phrases WHERE Id = ?",
+                            (node_id,),
+                        ).fetchone()
+                        if row is None:
+                            counters["skipped"] += 1
+                            continue
+                        old_cluster = int(row["Cluster"] or 0)
+                        if target == CLUSTER_TAB:
+                            if old_cluster != cluster_target:
+                                conn.execute(
+                                    "UPDATE Phrases SET Cluster = ?, Visible = 1, "
+                                    "SortOrder = ? WHERE Id = ?",
+                                    (
+                                        cluster_target,
+                                        self._next_cluster_phrase_sort(cluster_target),
+                                        node_id,
+                                    ),
+                                )
+                                self._renumber_cluster_phrases(old_cluster)
+                        else:
+                            conn.execute(
+                                "UPDATE Phrases SET Cluster = -1, Visible = 0, "
+                                "SortOrder = ? WHERE Id = ?",
+                                (self._next_phrase_store_sort(), node_id),
+                            )
+                            conn.execute(
+                                "INSERT INTO ResTable (parentID, isGroup, NameGroup, "
+                                "Phrase, PhraseID, BackColor, Disabled, SortOrder, "
+                                "idUrlSite, idTab, Comment) "
+                                "VALUES (?, 0, '', ?, ?, -1, 0, ?, -1, ?, '')",
+                                (
+                                    result_target,
+                                    row["Phrase"],
+                                    node_id,
+                                    self._next_phrase_sort(result_target),
+                                    RESULT_TAB_ID,
+                                ),
+                            )
+                            self._renumber_cluster_phrases(old_cluster)
+                    counters["moved"] += 1
+                    counters["phrases"] += 1
+            return counters
+
+    # ------------------------------------------------------------------
     # write: visibility
     # ------------------------------------------------------------------
     def set_cluster_visible(self, cluster_id: int, visible: bool) -> None:
@@ -2380,8 +2821,13 @@ class KapProject:
         params: Mapping[str, Any],
         *,
         only_empty: bool,
+        clear_columns: Iterable[str] | None = None,
     ) -> int:
-        """Записать P_* в ParValueImp; ``only_empty`` не трогает непустые."""
+        """Записать P_* в ParValueImp; ``only_empty`` не трогает непустые.
+
+        ``clear_columns`` — clear-append оракула (``ParamsImport.IsRemoveOld``):
+        перед записью новые значения колонок обнуляются до дефолта.
+        """
         row = conn.execute("SELECT * FROM ParValueImp WHERE ID = ?", (int(phrase_id),)).fetchone()
         if row is None:
             conn.execute(
@@ -2392,6 +2838,23 @@ class KapProject:
                 "SELECT * FROM ParValueImp WHERE ID = ?", (int(phrase_id),)
             ).fetchone()
         available = set(row.keys())
+        clears: dict[str, Any] = {}
+        for name in clear_columns or ():
+            name = str(name).strip().upper()
+            if name not in available or name in ("ID", "PHRASE"):
+                continue
+            if name.endswith("Date"):
+                clears[name] = _PARAM_EMPTY_DATE
+            elif name.startswith("P_N"):
+                clears[name] = 0.0
+            else:
+                clears[name] = ""
+        if clears:
+            assignments = ", ".join(f'"{name}" = ?' for name in clears)
+            conn.execute(
+                f"UPDATE ParValueImp SET {assignments} WHERE ID = ?",
+                (*clears.values(), int(phrase_id)),
+            )
         updates: dict[str, Any] = {}
         for name, value in params.items():
             name = str(name).strip().upper()
@@ -2422,6 +2885,9 @@ class KapProject:
         update_structure_on_duplicate: bool = False,
         param_names: Mapping[str, str] | None = None,
         param_types: Mapping[str, str] | None = None,
+        clear_append: bool = False,
+        clear_columns: Iterable[str] | None = None,
+        update_param_types: bool = False,
     ) -> dict[str, Any]:
         """Записать «Файл с параметрами» в проект одной транзакцией.
 
@@ -2444,6 +2910,12 @@ class KapProject:
                 группу/кластер из ``structure``.
             param_names: Имя колонки файла для каждого ``P_*``.
             param_types: Тип колонки (``строковое``/``числовое``/``STR``/``NUM``).
+            clear_append: Очистить прежние значения импортируемых колонок
+                перед записью (clear-append, оракульный ``IsRemoveOld``).
+            clear_columns: Колонки для очистки; по умолчанию — все
+                задействованные в файле.
+            update_param_types: Обновить ``ColumnsSettings.ParamType`` у
+                существующих колонок (data-type override из диалога).
 
         Returns:
             Счётчики: ``added``, ``skipped``, ``duplicates``, ``empty``,
@@ -2536,8 +3008,22 @@ class KapProject:
             prepared.append(entry)
 
         conn = self._require_write()
+        wipe_columns = sorted(
+            {
+                str(name).strip().upper()
+                for name in (clear_columns or (used_columns if clear_append else ()))
+                if str(name).strip()
+            }
+        )
         with transaction(conn):
-            self._register_import_columns(conn, used_columns, names, kinds, counters)
+            self._register_import_columns(
+                conn,
+                used_columns,
+                names,
+                kinds,
+                counters,
+                update_existing=update_param_types,
+            )
             if goal == "left":
                 base_id = int(group_id) if group_id is not None else 0
                 if base_id:
@@ -2571,11 +3057,15 @@ class KapProject:
                     counters["groups_created"] += created
                 if existing is not None:
                     counters["skipped"] += 1
-                    if pr_update_params:
+                    if pr_update_params or clear_append:
                         params = dict(entry["params"])
                         params["__phrase__"] = entry["phrase"]
                         counters["updated_params"] += self._write_import_params(
-                            conn, existing, params, only_empty=True
+                            conn,
+                            existing,
+                            params,
+                            only_empty=pr_update_params and not clear_append,
+                            clear_columns=wipe_columns if clear_append else None,
                         )
                     if update_structure_on_duplicate and entry["structure"]:
                         if goal == "left":
@@ -2635,7 +3125,11 @@ class KapProject:
                 params = dict(entry["params"])
                 params["__phrase__"] = entry["phrase"]
                 counters["updated_params"] += self._write_import_params(
-                    conn, phrase_id, params, only_empty=False
+                    conn,
+                    phrase_id,
+                    params,
+                    only_empty=False,
+                    clear_columns=wipe_columns if clear_append else None,
                 )
                 if goal == "right":
                     leaf_sort = self._next_phrase_sort(target_group)
@@ -2706,8 +3200,14 @@ class KapProject:
         names: Mapping[str, str],
         kinds: Mapping[str, str],
         counters: dict[str, Any],
+        *,
+        update_existing: bool = False,
     ) -> None:
-        """Добавить новые P_* в ColumnsSettings и ColumnsSettingsByTabs."""
+        """Добавить новые P_* в ColumnsSettings и ColumnsSettingsByTabs.
+
+        ``update_existing`` — data-type override: переписать ``ParamType``
+        существующих колонок по типам из диалога импорта.
+        """
         if not columns:
             return
         if not db.table_exists(conn, "ColumnsSettings"):
@@ -2736,9 +3236,6 @@ class KapProject:
             int(row[0]) for row in conn.execute("SELECT id FROM Tabs ORDER BY id")
         ] if db.table_exists(conn, "Tabs") else []
         for name in sorted(columns):
-            if name in existing:
-                continue
-            position += 1
             raw_type = str(kinds.get(name, "")).strip().casefold()
             if raw_type in ("числовое", "num", "numeric", "number"):
                 param_type = "числовое"
@@ -2746,6 +3243,14 @@ class KapProject:
                 param_type = "строковое"
             else:
                 param_type = "числовое" if name.startswith("P_N") else "строковое"
+            if name in existing:
+                if update_existing:
+                    conn.execute(
+                        "UPDATE ColumnsSettings SET ParamType = ? WHERE NameIn = ?",
+                        (param_type, name),
+                    )
+                continue
+            position += 1
             display = str(names.get(name) or name)
             conn.execute(
                 "INSERT INTO ColumnsSettings (ParamName, ParamType, NameIn, ParamNameNew, "

@@ -910,26 +910,33 @@
     host.appendChild(table);
   }
 
-  async function loadTopics() {
-    var host = qs("[data-topics-result]");
-    var summary = qs("[data-topics-summary]");
+  function topicsQuery() {
     var scope = qs("[data-topics-scope]");
     var raw = scope.value || "";
     var parts = raw.split(":");
     var scoped = parts.length === 2;
-    var scopeLabel = scoped && scope.options[scope.selectedIndex]
-      ? scope.options[scope.selectedIndex].textContent
-      : "весь проект";
-    host.textContent = "Загрузка…";
-    summary.textContent = "";
     var params = new URLSearchParams();
     params.set("engine", topicsEngine);
     // The original project-wide window only shows sites with 10+ mentions.
     // A cluster/group holds few phrases, so its tree keeps every site.
     params.set("min_occurrences", scoped ? "1" : "10");
     if (scoped) params.set(parts[0] === "group" ? "group_id" : "cluster_id", parts[1]);
+    return { params: params, scoped: scoped, scope: scope };
+  }
+
+  async function loadTopics() {
+    var host = qs("[data-topics-result]");
+    var summary = qs("[data-topics-summary]");
+    var query = topicsQuery();
+    var scope = query.scope;
+    var scoped = query.scoped;
+    var scopeLabel = scoped && scope.options[scope.selectedIndex]
+      ? scope.options[scope.selectedIndex].textContent
+      : "весь проект";
+    host.textContent = "Загрузка…";
+    summary.textContent = "";
     try {
-      var payload = await api("/api/workspace/topics?" + params.toString());
+      var payload = await api("/api/workspace/topics?" + query.params.toString());
       summary.textContent = (payload.engine === "yandex" ? "Yandex" : "Google") +
         " · " + scopeLabel + " · " +
         (payload.min_occurrences > 1
@@ -939,6 +946,13 @@
     } catch (err) {
       host.textContent = "Ошибка: " + err.message;
     }
+  }
+
+  function exportTopics() {
+    var query = topicsQuery();
+    window.location.assign(
+      "/api/workspace/topics.xlsx?" + query.params.toString()
+    );
   }
 
   function openTopics() {
@@ -1076,6 +1090,9 @@
     });
     var topicsScope = qs("[data-topics-scope]");
     if (topicsScope) topicsScope.addEventListener("change", loadTopics);
+    qsa("[data-topics-export]").forEach(function (button) {
+      button.addEventListener("click", exportTopics);
+    });
   }
 
   function init() {

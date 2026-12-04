@@ -173,7 +173,9 @@ selected the header cell). OSS implements a practical operator+value filter
       separate URL-tree window for `UrlTreeKind` cluster/group via
       `CreateTreeTop`). Scoped mode keeps every site, because a subtree of
       2-15 phrases cannot reach 10 mentions; API parameters `cluster_id` /
-      `group_id` include subtrees.
+      `group_id` include subtrees. The `Экспорт` button downloads the current
+      tab as `.xlsx` (`/api/workspace/topics.xlsx`), like the oracle context
+      menu.
 - [x] `Сравнить топы`.
 - [x] `О программе`.
 - [x] Notifications stack (session cards, dismissible; `Сервис →

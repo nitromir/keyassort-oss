@@ -2729,6 +2729,57 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             ],
         }
 
+    @app.get("/api/workspace/topics.xlsx")
+    def workspace_topics_xlsx(
+        request: Request,
+        cluster_id: int | None = None,
+        group_id: int | None = None,
+        engine: str = "google",
+        min_occurrences: int = 10,
+        limit: int = 0,
+    ):
+        """Export the current «Топ тематики» tab, like the oracle context menu."""
+        selected = engine if engine in ("yandex", "google") else "google"
+        minimum = max(1, min(int(min_occurrences or 10), 100_000))
+        maximum = max(0, min(int(limit or 0), 100_000))
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            rows = NicheAnalysis(project).top_thematic(
+                minimum,
+                maximum,
+                engine=selected,
+                cluster_id=cluster_id,
+                group_id=group_id,
+            )
+        try:
+            from openpyxl import Workbook
+        except ImportError as exc:  # pragma: no cover - optional dependency
+            raise StarletteHTTPException(
+                status_code=500, detail="openpyxl не установлен"
+            ) from exc
+        workbook = Workbook(write_only=True)
+        sheet = workbook.create_sheet("Yandex" if selected == "yandex" else "Google")
+        sheet.append(["№", "URL", "Упоминаний в ТОП", "Запросов в ТОП"])
+        for index, (origin, mentions, phrases) in enumerate(rows, 1):
+            sheet.append([index, origin, mentions, phrases])
+        fd, tmp_name = tempfile.mkstemp(prefix="keyassort-topics-", suffix=".xlsx")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            workbook.save(tmp_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+        stem = request.app.state.kap_path.stem
+        return FileResponse(
+            tmp_path,
+            media_type=(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ),
+            filename=f"{stem}-topics-{selected}.xlsx",
+            background=BackgroundTask(_cleanup, tmp_path),
+        )
+
     # -- settings ------------------------------------------------------------
 
     @app.get("/api/workspace/settings")

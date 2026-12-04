@@ -498,6 +498,18 @@ def test_workspace_topics_api(client: TestClient, project_path: Path) -> None:
     assert global_payload["rows"][0]["url"] == global_expected[0]
     assert len(global_payload["rows"]) > len(payload["rows"])
 
+    from openpyxl import load_workbook
+
+    exported = client.get(
+        "/api/workspace/topics.xlsx", params={"engine": "google", "limit": 10000}
+    )
+    assert exported.status_code == 200
+    workbook = load_workbook(io.BytesIO(exported.content), read_only=True)
+    worksheet = workbook["Google"]
+    sheet_rows = list(worksheet.iter_rows(values_only=True))
+    assert sheet_rows[0] == ("№", "URL", "Упоминаний в ТОП", "Запросов в ТОП")
+    assert sheet_rows[1][1] == global_expected[0]
+
 
 def test_tree_unknown_tab(client: TestClient) -> None:
     response = client.get("/tree?tab=nope")

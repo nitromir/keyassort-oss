@@ -746,6 +746,33 @@ def test_report_matches_oracle_export(tmp_path: Path) -> None:
     assert rows(output) == rows(fixture / "oracle-cps1-report.xlsx")
 
 
+def _xlsx_rows(path: Path, sheet: str) -> list[tuple[object, ...]]:
+    openpyxl = pytest.importorskip("openpyxl")
+    workbook = openpyxl.load_workbook(path, data_only=True)
+    try:
+        return [tuple(cell.value for cell in row) for row in workbook[sheet].iter_rows()]
+    finally:
+        workbook.close()
+
+
+def _set_first_day(project: KapProject, values: dict[int, int], column: str = "CPS_1") -> None:
+    for phrase_id, value in values.items():
+        project.connection.execute(
+            "UPDATE Positions SET Value = ? WHERE PhraseId = ? AND NameIn = ? "
+            "AND substr(Date, 1, 10) = '2026-12-03'",
+            (value, phrase_id, column),
+        )
+
+
+def _second_day_rows(project: KapProject, values: dict[int, int], column: str = "CPS_1") -> None:
+    for phrase_id, value in values.items():
+        project.connection.execute(
+            "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+            "VALUES (?, ?, '2026-12-02 00:00:00', ?, 2, -1)",
+            (phrase_id, column, value),
+        )
+
+
 def test_site_report_matches_oracle_file_menu_exports(tmp_path: Path) -> None:
     """The File-menu «Позиций (*.xlsx)» workbook is reproduced cell-for-cell.
 
@@ -823,6 +850,95 @@ def test_site_report_matches_oracle_file_menu_exports(tmp_path: Path) -> None:
     assert values(two_out, "G()") == values(
         fixture / "oracle-file-menu-export-2dates.xlsx", "G()"
     )
+
+
+def test_site_report_matches_oracle_top_rounding(tmp_path: Path) -> None:
+    """Positions 1..16 pin the strict TOP bound and banker's rounding.
+
+    ``oracle-file-menu-export-1to16.xlsx``: TOP5 = 25% (1..4 of 16, 5
+    excluded), TOP10 = 56% (9/16 = 56.25 rounds to even), average = 8
+    (8.5 rounds to even).
+    """
+    fixture = Path(__file__).parent / "fixtures" / "positions"
+    kap_path = tmp_path / "top.kap"
+    shutil.copy2(fixture / "pos-oracle.kap", kap_path)
+    first_day = {
+        3931: 12,
+        3922: 15,
+        3921: 1,
+        3923: 14,
+        3929: 4,
+        3917: 6,
+        3916: 5,
+        3918: 9,
+        3920: 7,
+        3928: 3,
+        3925: 2,
+        3927: 8,
+        3924: 11,
+        3926: 13,
+        3930: 16,
+        3919: 10,
+    }
+    with KapProject(kap_path) as project:
+        _set_first_day(project, first_day)
+        _second_day_rows(project, {3921: 0, 3925: 7, 3928: 25, 3929: 55})
+        output = tmp_path / "top.xlsx"
+        assert PositionStore(project).site_report(output, ["CPS_1"]) == 16
+    assert _xlsx_rows(output, "G()") == _xlsx_rows(
+        fixture / "oracle-file-menu-export-1to16.xlsx", "G()"
+    )
+
+
+def test_site_report_matches_oracle_two_columns(tmp_path: Path) -> None:
+    """Two Google columns produce sheets ``G()`` and ``G() 1``.
+
+    ``oracle-file-menu-export-two-columns.xlsx`` is the same project after a
+    second Google column with positions 51..66; the first sheet keeps the
+    ``1..16`` values and the second is a fresh single-date sheet.
+    """
+    fixture = Path(__file__).parent / "fixtures" / "positions"
+    kap_path = tmp_path / "columns.kap"
+    shutil.copy2(fixture / "pos-oracle.kap", kap_path)
+    first_day = {
+        3931: 12,
+        3922: 15,
+        3921: 1,
+        3923: 14,
+        3929: 4,
+        3917: 6,
+        3916: 5,
+        3918: 9,
+        3920: 7,
+        3928: 3,
+        3925: 2,
+        3927: 8,
+        3924: 11,
+        3926: 13,
+        3930: 16,
+        3919: 10,
+    }
+    second_column = {phrase_id: 50 + value for phrase_id, value in first_day.items()}
+    with KapProject(kap_path) as project:
+        _set_first_day(project, first_day)
+        _second_day_rows(project, {3921: 0, 3925: 7, 3928: 25, 3929: 55})
+        PositionStore(project).add_column(
+            PositionColumn(name="CPS_2", top=10), engine="google"
+        )
+        for row in project.connection.execute(
+            "SELECT PhraseId FROM Positions WHERE NameIn = 'CPS_1' "
+            "AND substr(Date, 1, 10) = '2026-12-03'"
+        ):
+            project.connection.execute(
+                "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+                "VALUES (?, 'CPS_2', '2026-12-03 00:00:00', ?, 2, -1)",
+                (int(row[0]), second_column[int(row[0])]),
+            )
+        output = tmp_path / "columns.xlsx"
+        assert PositionStore(project).site_report(output) == 32
+    oracle = fixture / "oracle-file-menu-export-two-columns.xlsx"
+    assert _xlsx_rows(output, "G()") == _xlsx_rows(oracle, "G()")
+    assert _xlsx_rows(output, "G() 1") == _xlsx_rows(oracle, "G() 1")
 
 
 def test_site_report_sheet_names_follow_engine(tmp_path: Path) -> None:

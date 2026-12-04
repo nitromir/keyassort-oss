@@ -124,8 +124,10 @@ and are now reproduced cell-for-cell:
   `Целевой URL`, `Релевантный URL`, `Динамика`), served by
   `PositionStore.report()` and web `GET /api/workspace/positions/history.xlsx`
   (CLI `positions-report`);
-- `tests/fixtures/positions/oracle-file-menu-export.xlsx` and
-  `oracle-file-menu-export-2dates.xlsx` — the File-menu
+- `tests/fixtures/positions/oracle-file-menu-export.xlsx`,
+  `oracle-file-menu-export-2dates.xlsx`,
+  `oracle-file-menu-export-1to16.xlsx` and
+  `oracle-file-menu-export-two-columns.xlsx` — the File-menu
   `Файл → Экспорт (из правой части) → Позиций (*.xlsx)` variant, served by
   `PositionStore.site_report()` and web
   `GET /api/workspace/positions/export.xlsx`.  Sheets are engine-named

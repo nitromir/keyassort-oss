@@ -271,8 +271,8 @@ check.
 - [x] Live `Проверка позиций` writes the same `Positions` rows as the oracle
   (CPS_1, midnight, SearchSystems=2, URLID=-1 for a miss).
 - [x] Position report matches the live vendor export cell-for-cell (§6).
-- [x] File-menu `Позиций (*.xlsx)` export matches both captured workbooks
-  (all-zero and two-date) cell-for-cell (§6).
+- [x] File-menu `Позиций (*.xlsx)` export matches all captured workbooks
+  (all-zero, two-date, 1..16 and two-column) cell-for-cell (§6).
 
 ## 6. Position reports (2026-12-03 / 2026-12-04)
 
@@ -290,15 +290,21 @@ reproduces it cell-for-cell (`test_report_matches_oracle_export`).
 **File menu export.** The GUI command
 `Файл → Экспорт (из правой части) → Позиций (*.xlsx)`
 (`sitePositionsToolStripMenuItem_Click`) produced a different workbook,
-captured twice on the same project:
+captured several times on the same project:
 
 - `tests/fixtures/positions/oracle-file-menu-export.xlsx` — the 16 all-zero
   rows, one date (03.12.2026), sheet `G()`, 25 rows × 12 columns;
 - `tests/fixtures/positions/oracle-file-menu-export-2dates.xlsx` — the 16
   values `1, 2, 3, 5, 6, 10, 11, 15, 20, 21, 30, 31, 50, 51, 100, 101` on
   03.12.2026 plus four 02.12.2026 rows (`0, 7, 25, 55`), sheet `G()`,
-  25 rows × 14 columns.  A second capture with two Google columns
-  (`G2c-export.xlsx`, outside the repo) has sheets `G()` and `G() 1`.
+  25 rows × 14 columns;
+- `tests/fixtures/positions/oracle-file-menu-export-1to16.xlsx` — positions
+  `1..16`, which pin the strict TOP bound and banker's rounding: TOP5 = 25%
+  (1..4 of 16, position 5 excluded), TOP10 = 56% (9/16 = 56.25), average = 8
+  (8.5 rounds to even);
+- `tests/fixtures/positions/oracle-file-menu-export-two-columns.xlsx` — the
+  same project with a second Google column (`51..66`): sheets `G()` and
+  `G() 1`.
 
 Layout: eight summary rows (`A` = label, `B..J` = `' '`, one value per dated
 column), then row 9 `Фраза, Категория, Min search volume, Max search volume,
@@ -313,8 +319,8 @@ at least one `Positions` row for the column; `Категория` is the decrypt
   — the bound is strict (`Value == n` excluded) and position 1 counts;
 - `Выпал из ТОП` = `round(100 * count(Value == 0) / present)`;
 - `Средняя Позиция` = `round(sum(Value > 0) / count(Value > 0))`, banker's
-  rounding (457 / 16 -> 29; `1..16` would be 8.5 -> 8), `0` when no value is
-  positive;
+  rounding (457 / 16 -> 29; positions 1..16 -> 8.5 -> 8), `0` when no value
+  is positive;
 - `present` counts only phrases with a `Positions` row for that date, so
   missing dates are excluded from the denominator;
 - a position cell is the raw `Value` (101 stays 101), `Value == 0` renders
@@ -328,7 +334,8 @@ at least one `Positions` row for the column; `Категория` is the decrypt
 engine (`G()` for Google, `Y()` for Yandex, `G() 1` for a second Google
 column) and is served by the web File menu (`export.xlsx`); the toolbar report
 moved to `history.xlsx`.  `test_site_report_matches_oracle_file_menu_exports`
-asserts both captured workbooks cell-for-cell (A1:N25 and A1:L25), including
+(all-zero and two-date), `..._top_rounding` (1..16) and `..._two_columns`
+assert the captured workbooks cell-for-cell (A1:N25 and A1:L25), including
 `'-'`, absent cells and the `' '` spacers.
 
 Gap: «Видимость сайта» is `'-'` in every captured run because no `Positions`

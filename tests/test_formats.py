@@ -33,6 +33,7 @@ from keyassort.formats import (
     import_kc4,
     import_positions,
     import_structure_txt,
+    inspect_positions,
     merge_projects,
     read_kc4,
     write_kc_xml,
@@ -318,6 +319,110 @@ def test_positions_import_vendor_xlsx(tmp_path):
         count = import_positions(project, SAMPLES / "2.xlsx")
         assert count == 1556
         assert project.connection.execute("SELECT count(*) FROM Positions").fetchone()[0] == 1556
+
+
+def test_positions_import_manual_mapping_non_date_headers(tmp_path):
+    """Manual mapping accepts headers that are not dates (oracle Phrase tab)."""
+    source = tmp_path / "snapshot.csv"
+    source.write_text(
+        "Фраза;Позиция 1\n"
+        "купить слона;5\n"
+        "слон цена;3\n",
+        encoding="utf-8",
+    )
+    kap = build_project(tmp_path / "mapping.kap")
+    with KapProject(kap) as project:
+        PositionStore(project).add_column(PositionColumn(name="CPS_1", top=100))
+        # The wizard never invents a date for a non-dated header.
+        with pytest.raises(FormatError, match="Для столбцов без даты укажите дату импорта"):
+            import_positions(
+                project,
+                source,
+                phrase_column="Фраза",
+                position_columns=["B"],
+            )
+        assert import_positions(
+            project,
+            source,
+            phrase_column="Фраза",
+            position_columns=["B"],
+            default_date="2026-12-04",
+        ) == 2
+        rows = {
+            (decrypt(row[0]), str(row[1]), int(row[2]))
+            for row in project.connection.execute(
+                "SELECT p.Phrase, pos.Date, pos.Value FROM Positions pos "
+                "JOIN Phrases p ON p.Id = pos.PhraseId"
+            )
+        }
+        assert rows == {
+            ("купить слона", "2026-12-04 00:00:00", 5),
+            ("слон цена", "2026-12-04 00:00:00", 3),
+        }
+        # Re-import updates instead of duplicating.
+        assert import_positions(
+            project,
+            source,
+            phrase_column=0,
+            position_columns=[1],
+            default_date="2026-12-04",
+        ) == 2
+        assert project.connection.execute("SELECT count(*) FROM Positions").fetchone()[0] == 2
+
+
+def test_positions_import_manual_mapping_header_and_letter(tmp_path):
+    """Mapped columns keep their dated headers; header names and letters work."""
+    source = tmp_path / "dated.csv"
+    source.write_text(
+        "Ключевое слово;05.05.2023;04.05.2023\n"
+        "купить слона;5;7\n",
+        encoding="utf-8",
+    )
+    kap = build_project(tmp_path / "mapping-dates.kap")
+    with KapProject(kap) as project:
+        PositionStore(project).add_column(PositionColumn(name="CPS_1", top=100))
+        assert import_positions(
+            project,
+            source,
+            position_columns=["05.05.2023", "C"],
+        ) == 2
+        dates = {
+            str(row[0])
+            for row in project.connection.execute(
+                "SELECT Date FROM Positions ORDER BY Date"
+            )
+        }
+        assert dates == {"2023-05-04 00:00:00", "2023-05-05 00:00:00"}
+
+
+def test_positions_import_requires_position_columns(tmp_path):
+    """No mapped column raises the reference wizard text."""
+    source = tmp_path / "plain.csv"
+    source.write_text(
+        "Ключевое слово;Позиция 1\nкупить слона;5\n", encoding="utf-8"
+    )
+    kap = build_project(tmp_path / "mapping-empty.kap")
+    with KapProject(kap) as project:
+        PositionStore(project).add_column(PositionColumn(name="CPS_1", top=100))
+        with pytest.raises(
+            FormatError, match="Необходимо указать как минимум один столбец для импорта"
+        ):
+            import_positions(project, source, position_columns=[])
+
+
+def test_inspect_positions_vendor_xlsx():
+    info = inspect_positions(SAMPLES / "2.xlsx")
+    assert info["file"] == "2.xlsx"
+    assert info["rows"] == 389
+    assert info["columns"][0] == {
+        "index": 0,
+        "letter": "A",
+        "header": "Ключевое слово",
+        "sample": "ботинки купить детские",
+    }
+    assert [column["letter"] for column in info["columns"]] == list("ABCDEFGHI")
+    assert info["suggested_phrase_column"] == 0
+    assert info["suggested_position_columns"] == [3, 4, 5, 6]
 
 
 def test_positions_export_round_trip(tmp_path):

@@ -15,7 +15,7 @@
   var MUTATING = [
     "cluster", "new-group", "rename", "delete", "remove", "add-phrase",
     "visibility", "color", "move", "save-columns", "settings", "clear-urls",
-    "collect", "replace", "export-list"
+    "collect", "replace", "export-list", "autocheck-run", "new-project"
   ];
   var PALETTE = [
     "#fde2e2", "#fcefd2", "#fbf7c9", "#ddf3d8",
@@ -83,6 +83,7 @@
       tabs: [],
       index: 0,
       columns: [],
+      widths: {},
       colFilters: {}
     };
   }
@@ -157,18 +158,106 @@
   /* --- notifications and status --------------------------------------- */
 
   var notifications = [];
+  var notices = [];
+  var noticesAvailable = true;
+  var dismissedNotices = {};
+
+  // The vendor stores HTML in SettingsDB.Notice and renders it in a WebBrowser
+  // control.  This small allow-list sanitizer keeps links/formatting but drops
+  // scripts, frames, forms and event handlers before innerHTML.
+  function sanitizeNoticeHtml(raw) {
+    var template = document.createElement("template");
+    template.innerHTML = String(raw || "");
+    var blocked = ["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "FORM", "LINK", "META"];
+    Array.prototype.slice.call(template.content.querySelectorAll("*")).forEach(function (node) {
+      if (blocked.indexOf(node.tagName) !== -1) {
+        node.remove();
+        return;
+      }
+      Array.prototype.slice.call(node.attributes).forEach(function (attr) {
+        var name = attr.name.toLowerCase();
+        var value = String(attr.value || "").trim().toLowerCase();
+        if (name.indexOf("on") === 0 ||
+            ((name === "href" || name === "src") && value.indexOf("javascript:") === 0)) {
+          node.removeAttribute(attr.name);
+        }
+      });
+      if (node.tagName === "A") {
+        node.setAttribute("target", "_blank");
+        node.setAttribute("rel", "noopener noreferrer");
+      }
+    });
+    return template.innerHTML;
+  }
+
+  function dismissNotice(item) {
+    dismissedNotices[String(item.id)] = true;
+    if (!item.viewed) {
+      item.viewed = true;
+      api("/api/workspace/notifications/" + encodeURIComponent(item.id) + "/viewed", {
+        method: "POST",
+        body: formData({})
+      }).catch(function (err) {
+        setStatus("Ошибка уведомления: " + err.message, true);
+      });
+    }
+    renderNotifications();
+  }
 
   function renderNotifications() {
     var list = qs("[data-notifications-list]");
     if (!list) return;
     list.textContent = "";
+    var visible = notices.filter(function (item) {
+      return !dismissedNotices[String(item.id)];
+    });
+    visible.slice(0, 30).forEach(function (item) {
+      var card = el("div", "ka-notification notice" +
+        (!item.viewed ? " unread" : "") + (!item.active ? " expired" : ""));
+      var head = el("div", "ka-notice-head");
+      head.appendChild(el("span", "ka-notice-date", item.start || "Без даты"));
+      var close = el("button", "ka-icon-btn ka-notice-close", "×");
+      close.type = "button";
+      close.title = "Прочитано";
+      close.addEventListener("click", function (event) {
+        event.stopPropagation();
+        dismissNotice(item);
+      });
+      head.appendChild(close);
+      card.appendChild(head);
+      var body = el("div", "ka-notice-body");
+      body.innerHTML = sanitizeNoticeHtml(item.html);
+      card.appendChild(body);
+      list.appendChild(card);
+    });
     notifications.slice(0, 30).forEach(function (item) {
       var card = el("div", "ka-notification" + (item.kind === "error" ? " error" : ""));
       card.appendChild(el("span", "", item.message));
       card.appendChild(el("span", "ka-notification-time", item.time));
       list.appendChild(card);
     });
-    if (!notifications.length) list.appendChild(el("div", "ka-hint", "Пока пусто."));
+    if (!visible.length && !notifications.length) {
+      list.appendChild(el("div", "ka-hint", noticesAvailable
+        ? "Пока пусто."
+        : "Глобальная SettingsDB KeyAssort не найдена — архив уведомлений недоступен."));
+    }
+  }
+
+  async function loadNotices() {
+    try {
+      var payload = await api("/api/workspace/notifications");
+      noticesAvailable = payload.available !== false;
+      notices = (payload.notices || []).slice();
+      notices.sort(function (left, right) {
+        if (!!left.viewed !== !!right.viewed) return left.viewed ? 1 : -1;
+        if (!!left.active !== !!right.active) return left.active ? -1 : 1;
+        return String(right.start).localeCompare(String(left.start));
+      });
+    } catch (err) {
+      notices = [];
+      noticesAvailable = false;
+    }
+    renderNotifications();
   }
 
   function notify(message, kind) {
@@ -270,7 +359,11 @@
         operation: col.operation || ""
       });
     });
-    keys.forEach(function (item) { item.width = item.key === "name" ? "minmax(170px, 1fr)" : widthFor(item.key); });
+    var widths = data.widths || {};
+    keys.forEach(function (item) {
+      item.width = widths[item.key] ||
+        (item.key === "name" ? "minmax(170px, 1fr)" : widthFor(item.key));
+    });
     return { keys: keys, template: keys.map(function (item) { return item.width; }).join(" ") };
   }
   function renderHead(tab) {
@@ -310,9 +403,57 @@
       } else {
         span.textContent = col.label;
       }
+      var resize = el("span", "ka-col-resize");
+      resize.title = "Изменить ширину столбца";
+      resize.addEventListener("pointerdown", function (event) {
+        startColumnResize(event, tab, col.key, span);
+      });
+      span.appendChild(resize);
       head.appendChild(span);
     });
   }
+  function applyWidths(tab) {
+    var template = columnLayout(tab).template;
+    var head = qs('[data-grid-head="' + tab + '"]');
+    if (head) head.style.gridTemplateColumns = template;
+    qsa('[data-table="' + tab + '"] .ka-row').forEach(function (row) {
+      row.style.gridTemplateColumns = template;
+    });
+  }
+
+  // Widths live in the project like the vendor: WidthLeft_*/WidthRight_* in
+  // Properties.  The drag is session-local until pointerup, then one POST
+  // stores the value; read-only projects only get the local resize.
+  function startColumnResize(event, tab, key, cell) {
+    event.preventDefault();
+    event.stopPropagation();
+    var startX = event.clientX;
+    var startWidth = Math.round(cell.getBoundingClientRect().width) || 80;
+    document.body.classList.add("ka-resizing");
+    function move(moveEvent) {
+      var width = Math.max(40, Math.min(1200, Math.round(
+        startWidth + moveEvent.clientX - startX
+      )));
+      state.tabs[tab].widths[key] = width + "px";
+      applyWidths(tab);
+    }
+    function finish() {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      document.body.classList.remove("ka-resizing");
+      if (readonly) return;
+      var width = parseInt(state.tabs[tab].widths[key], 10) || startWidth;
+      api("/api/workspace/column-width", {
+        method: "POST",
+        body: formData({ tab: tab, key: key, width: width })
+      }).catch(function (err) {
+        setStatus("Ошибка сохранения ширины: " + err.message, true);
+      });
+    }
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish);
+  }
+
   async function loadColumns(tab) {
     var data = state.tabs[tab];
     try {
@@ -321,9 +462,14 @@
         (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "")
       );
       data.columns = payload.columns || [];
+      data.widths = {};
+      Object.keys(payload.widths || {}).forEach(function (key) {
+        data.widths[key] = String(payload.widths[key]) + "px";
+      });
       if (payload.tab_id) data.tabId = payload.tab_id;
     } catch (err) {
       data.columns = [];
+      data.widths = {};
     }
     renderHead(tab);
   }
@@ -445,6 +591,7 @@
       reset.addEventListener("click", function () {
         delete state.tabs[tab].colFilters[key];
         closeColumnPopup();
+        saveFilterState(tab);
         renderHead(tab);
         renderTab(tab);
       });
@@ -455,6 +602,7 @@
           delete state.tabs[tab].colFilters[key];
         }
         closeColumnPopup();
+        saveFilterState(tab);
         renderHead(tab);
         renderTab(tab);
         setStatus(input.value.trim()
@@ -641,6 +789,10 @@
     var filters = state.tabs[tab].colFilters || {};
     return Object.keys(filters).some(function (key) { return filters[key].value; });
   }
+  function filterActive(tab) {
+    var data = state.tabs[tab];
+    return !!((data.filter || "").trim() || data.words || hasColumnFilters(tab));
+  }
   function columnFilterHit(tab, kind, row) {
     var filters = state.tabs[tab].colFilters || {};
     return Object.keys(filters).every(function (key) {
@@ -670,6 +822,57 @@
     });
     return out;
   }
+  // The vendor does not persist text/funnel filters in the project; only
+  // column visibility and widths are project state.  Keeping the filter in
+  // localStorage per project makes a reload survivable without writing
+  // session UI state into the .kap file.
+  var filterStoreKey = "ka.filters:" + (app.dataset.project || location.pathname);
+
+  function saveFilterState(tab) {
+    var data = state.tabs[tab];
+    try {
+      var all = JSON.parse(localStorage.getItem(filterStoreKey) || "{}");
+      all[tab] = {
+        filter: data.filter,
+        op: data.op,
+        words: data.words,
+        colFilters: data.colFilters || {}
+      };
+      localStorage.setItem(filterStoreKey, JSON.stringify(all));
+    } catch (err) { /* ignore quota/parse errors */ }
+  }
+
+  function restoreFilters() {
+    var stored = null;
+    try {
+      stored = JSON.parse(localStorage.getItem(filterStoreKey) || "null");
+    } catch (err) {
+      stored = null;
+    }
+    if (!stored) return;
+    ["clusters", "results"].forEach(function (tab) {
+      var saved = stored[tab];
+      if (!saved) return;
+      var data = state.tabs[tab];
+      data.filter = String(saved.filter || "");
+      data.op = saved.op || "contains";
+      data.words = Math.max(0, Number(saved.words) || 0);
+      data.colFilters = saved.colFilters || {};
+      var input = qs('[data-filter="' + tab + '"]');
+      var op = qs('[data-filter-op="' + tab + '"]');
+      var words = qs('[data-words="' + tab + '"]');
+      var chip = qs('[data-filter-count="' + tab + '"]');
+      if (input) input.value = data.filter;
+      if (op) op.value = data.op;
+      if (words) words.value = data.words ? String(data.words) : "";
+      if (chip) {
+        chip.textContent = String(
+          (data.filter.trim() ? 1 : 0) + (data.words ? 1 : 0)
+        );
+      }
+    });
+  }
+
   function applyFilter(tab) {
     var input = qs('[data-filter="' + tab + '"]');
     var op = qs('[data-filter-op="' + tab + '"]');
@@ -680,6 +883,7 @@
     data.words = words ? Math.max(0, Number(words.value) || 0) : 0;
     var chip = qs('[data-filter-count="' + tab + '"]');
     if (chip) chip.textContent = String((data.filter.trim() ? 1 : 0) + (data.words ? 1 : 0));
+    saveFilterState(tab);
     renderTab(tab);
   }
   function resetFilter(tab) {
@@ -695,6 +899,7 @@
     if (op) op.value = "contains";
     if (words) words.value = "";
     if (chip) chip.textContent = "0";
+    saveFilterState(tab);
     renderTab(tab);
   }
 
@@ -724,10 +929,10 @@
       nodes = bucket.concat(nodes.filter(function (node) { return Number(node.id) !== -1; }));
     }
     if (!nodes.length) {
-      table.appendChild(el("div", "ka-empty", (needle || data.words) ? "Ничего не найдено." : "Нет данных."));
+      table.appendChild(el("div", "ka-empty", filtered ? "Ничего не найдено." : "Нет данных."));
       return;
     }
-    nodes.forEach(function (node) { renderGroup(table, tab, node, 0, needle || data.words); });
+    nodes.forEach(function (node) { renderGroup(table, tab, node, 0, !!filtered); });
     table.scrollTop = scroll;
   }
 
@@ -897,8 +1102,11 @@
     }
     if (!bucket || !bucket.items.length) return;
     var items = bucket.items;
-    if (filter) {
-      items = items.filter(function (phrase) { return matchesFilter(tab, phrase.text); });
+    if (filter || hasColumnFilters(tab)) {
+      items = items.filter(function (phrase) {
+        return matchesFilter(tab, phrase.text) &&
+          columnFilterHit(tab, "phrase", phrase);
+      });
     }
     items.forEach(function (phrase) { subtree.appendChild(buildPhraseRow(tab, phrase, depth + 1)); });
     if (!filter && bucket.total && bucket.total > bucket.items.length) {
@@ -925,7 +1133,7 @@
       var node = findNode(data.nodes, groupId);
       var row = wrap.querySelector(".ka-row");
       var depth = row ? Number(row.dataset.depth || 0) : 0;
-      fillSubtree(wrap.querySelector(".ka-subtree"), tab, node, depth, data.filter.trim() || data.words);
+      fillSubtree(wrap.querySelector(".ka-subtree"), tab, node, depth, filterActive(tab));
     }
     try {
       var payload = await api(
@@ -955,7 +1163,7 @@
     var node = findNode(state.tabs[tab].nodes, groupId);
     if (!row || !node) return;
     fillSubtree(wrap.querySelector(".ka-subtree"), tab, node, Number(row.dataset.depth),
-      state.tabs[tab].filter.trim() || state.tabs[tab].words);
+      filterActive(tab));
   }
 
   function toggleGroup(tab, node, row) {
@@ -974,7 +1182,7 @@
     subtree.hidden = false;
     if (toggle) toggle.textContent = "−";
     var depth = Number(row.dataset.depth || 0);
-    fillSubtree(subtree, tab, node, depth, data.filter.trim() || data.words);
+    fillSubtree(subtree, tab, node, depth, filterActive(tab));
     var bucket = data.phrases.get(Number(node.id));
     if (!bucket && Number(node.count || 0) > 0) loadPhrases(tab, Number(node.id), 0);
   }
@@ -1369,6 +1577,61 @@
       expandPath("results", groupId);
       renderTab("results");
       loadPhrases("results", groupId, 0);
+    } catch (err) {
+      hint.textContent = err.message;
+      hint.style.color = "#a5342a";
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function openNewProject() {
+    var overlay = qs('[data-modal="new-project"]');
+    var input = qs("[data-new-project-path]", overlay);
+    var hint = qs("[data-new-project-result]", overlay);
+    input.value = "";
+    qs("[data-new-project-overwrite]", overlay).checked = false;
+    hint.textContent = "";
+    hint.style.color = "";
+    openModal("new-project");
+    // openModal defers focus to the first control (the close button); queue
+    // ours afterwards so the path input wins.
+    setTimeout(function () { input.focus(); }, 0);
+  }
+
+  async function runNewProjectDialog() {
+    var overlay = qs('[data-modal="new-project"]');
+    var input = qs("[data-new-project-path]", overlay);
+    var overwrite = qs("[data-new-project-overwrite]", overlay);
+    var hint = qs("[data-new-project-result]", overlay);
+    var path = input.value.trim();
+    if (!path) {
+      hint.textContent = "Укажите путь к файлу проекта.";
+      hint.style.color = "#a5342a";
+      input.focus();
+      return;
+    }
+    var button = qs('[data-confirm="new-project"]', overlay);
+    button.disabled = true;
+    try {
+      var payload = await api("/api/workspace/new", {
+        method: "POST",
+        body: formData({ path: path, overwrite: overwrite.checked ? "1" : "0" })
+      });
+      overlay.hidden = true;
+      var full = String(payload.path || path);
+      var name = full.split(/[\\/]/).pop() || path;
+      var project = qs(".ka-project");
+      if (project) {
+        project.textContent = name;
+        project.title = full;
+      }
+      // Stale tab ids from the previous project would be rejected server-side
+      // anyway; dropping them keeps the first request clean.
+      state.tabs.clusters.tabId = null;
+      state.tabs.results.tabId = null;
+      setStatus("Создан проект: " + name);
+      await reloadBothTabs();
     } catch (err) {
       hint.textContent = err.message;
       hint.style.color = "#a5342a";
@@ -1836,6 +2099,15 @@
     qsa('[data-confirm="add-phrase"]').forEach(function (button) {
       button.addEventListener("click", runAddPhraseDialog);
     });
+    qsa('[data-confirm="new-project"]').forEach(function (button) {
+      button.addEventListener("click", runNewProjectDialog);
+    });
+    var newProjectInput = qs("[data-new-project-path]");
+    if (newProjectInput) {
+      newProjectInput.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") { event.preventDefault(); runNewProjectDialog(); }
+      });
+    }
     var addPhraseInput = qs("[data-add-phrase-text]");
     if (addPhraseInput) {
       addPhraseInput.addEventListener("keydown", function (event) {
@@ -1922,6 +2194,7 @@
     });
     registerAction("about", function () { openModal("about"); });
     registerAction("help", function () { openModal("help"); });
+    registerAction("new-project", function () { openNewProject(); });
     registerAction("collapse-ribbon", function (source) {
       var ribbon = qs("[data-ribbon]");
       ribbon.classList.toggle("collapsed");
@@ -1947,8 +2220,8 @@
         }
       });
     });
-    registerAction("undo", function () { setStatus("Отмена недоступна"); });
-    registerAction("redo", function () { setStatus("Повтор недоступен"); });
+    registerAction("undo", function () { setStatus("Отмена недоступна: нет стека команд"); });
+    registerAction("redo", function () { setStatus("Повтор недоступен: нет стека команд"); });
     registerAction("toggle-hidden", function () {
       state.hidden = !state.hidden;
       localStorage.setItem("ka.hidden", state.hidden ? "1" : "0");
@@ -1957,7 +2230,9 @@
     });
     registerAction("notifications", function () {
       var panel = qs("[data-notifications]");
-      panel.hidden = !panel.hidden;
+      var opening = panel.hidden;
+      panel.hidden = !opening;
+      if (opening) loadNotices();
     });
   }
 
@@ -1976,9 +2251,10 @@
     applyTooltips();
     bindEvents();
     initSplitter();
+    restoreFilters();
     updateButtons();
     renderNotifications();
-    await Promise.all([loadTree("clusters"), loadTree("results")]);
+    await Promise.all([loadTree("clusters"), loadTree("results"), loadNotices()]);
   }
 
   window.KA = {

@@ -38,6 +38,7 @@ from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from keyassort import KapError, crypto, formats
+from keyassort import autocheck, notices, settingsdb
 from keyassort.cleaning import CleaningTools
 from keyassort.clustering import ClusterEngine, apply_clusters
 from keyassort.collect import CollectionSettings, CollectionWriter, XmlRiverCollector
@@ -991,6 +992,57 @@ def _column_settings(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
     }
 
 
+def _width_property_key(tab: str, key: str) -> str:
+    """Map a workspace column key to the vendor ``WidthLeft/Right_*`` property.
+
+    The reference stores ``WidthLeft_Phrase``/``WidthLeft_StrongClustering``
+    and one ``WidthRight_<NameIn>`` per visible column in ``Properties``.  The
+    name column is ``Phrase`` there, not the UI key ``name``.
+    """
+    prefix = "WidthLeft_" if tab == "clusters" else "WidthRight_"
+    if key == "name":
+        return prefix + "Phrase"
+    if key == "strength":
+        return prefix + "StrongClustering"
+    return prefix + key
+
+
+def _workspace_widths(conn: sqlite3.Connection, tab: str) -> dict[str, int]:
+    """Read the persisted column widths of one pane (vendor ``Properties``)."""
+    keys = {"name": None, "strength": None}
+    keys.update({key: None for key in COLUMN_KEYS})
+    names = {key: _width_property_key(tab, key) for key in keys}
+    marks = ",".join("?" for _ in names)
+    try:
+        rows = conn.execute(
+            f"SELECT PropertyName, PropertyValue FROM Properties "
+            f"WHERE PropertyName IN ({marks})",
+            list(names.values()),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    stored = {str(row[0]): _as_int(row[1], 0) for row in rows}
+    widths: dict[str, int] = {}
+    for key, property_name in names.items():
+        width = stored.get(property_name, 0)
+        if 30 <= width <= 2000:
+            widths[key] = width
+    return widths
+
+
+def _write_workspace_width(
+    conn: sqlite3.Connection, tab: str, key: str, width: int
+) -> str:
+    """Persist one column width under the vendor property name."""
+    property_name = _width_property_key(tab, key)
+    conn.execute(
+        "INSERT OR REPLACE INTO Properties (PropertyName, PropertyValue) VALUES (?, ?)",
+        (property_name, str(int(width))),
+    )
+    conn.commit()
+    return property_name
+
+
 def _workspace_columns(conn: sqlite3.Connection, tab_id: int | None) -> list[dict[str, Any]]:
     """Return the column checklist of one tab, backed by ColumnsSettingsByTabs."""
     stored: dict[str, tuple[bool, int]] = {}
@@ -1378,8 +1430,17 @@ def _expand_semantics(
 # ---------------------------------------------------------------------------
 
 
-def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
-    """Build the FastAPI application for a single ``.kap`` project."""
+def create_app(
+    kap_path: str | Path,
+    readonly: bool = False,
+    settings_db: str | Path | None = None,
+) -> FastAPI:
+    """Build the FastAPI application for a single ``.kap`` project.
+
+    ``settings_db`` overrides the vendor global settings database
+    (``%LOCALAPPDATA%/KeyAssort/Settings/SettingsDB.db``).  Tests point it at
+    a temporary copy so settings/notice writes never touch the real file.
+    """
     project_path = Path(kap_path).expanduser().resolve()
     if not project_path.exists():
         raise FileNotFoundError(f"Файл проекта не найден: {project_path}")
@@ -1394,6 +1455,12 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
     )
     app.state.kap_path = project_path
     app.state.readonly = bool(readonly)
+    if settings_db is None:
+        from keyassort.collect import DEFAULT_SETTINGS_DB
+
+        app.state.settings_db = Path(DEFAULT_SETTINGS_DB)
+    else:
+        app.state.settings_db = Path(settings_db).expanduser().resolve()
     try:
         asset_mtime = max(
             (STATIC_DIR / "app.css").stat().st_mtime,
@@ -1757,7 +1824,39 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         with _open(request.app.state.kap_path, readonly=True) as project:
             resolved = _resolve_tab_id(project.connection, tab, tab_id)
             columns = _workspace_columns(project.connection, resolved)
-        return {"tab": tab, "tab_id": resolved, "columns": columns}
+            widths = _workspace_widths(project.connection, tab)
+        return {
+            "tab": tab,
+            "tab_id": resolved,
+            "columns": columns,
+            "widths": widths,
+        }
+
+    @app.post("/api/workspace/column-width", dependencies=writable)
+    def workspace_column_width(
+        request: Request,
+        tab: str = Form(...),
+        key: str = Form(...),
+        width: int = Form(...),
+    ):
+        """Persist a resized column width in the vendor ``Properties`` keys."""
+        if tab not in TABS:
+            raise WebError(f"Неизвестная вкладка: {tab}", 400)
+        if key not in set(COLUMN_KEYS) | {"name", "strength"}:
+            raise WebError(f"Неизвестный столбец: {key}", 400)
+        width = max(30, min(2000, int(width)))
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            property_name = _write_workspace_width(
+                project.connection, tab, key, width
+            )
+        return {
+            "ok": True,
+            "tab": tab,
+            "key": key,
+            "width": width,
+            "property": property_name,
+        }
+
 
     @app.post("/api/workspace/columns", dependencies=writable)
     def workspace_save_columns(
@@ -1831,6 +1930,38 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             filename=clean,
             background=BackgroundTask(_cleanup, tmp_path),
         )
+
+    @app.post("/api/workspace/new", dependencies=writable)
+    def workspace_new(
+        request: Request, path: str = Form(...), overwrite: bool = Form(False)
+    ):
+        """Create a vendor-seeded project and switch the server onto it.
+
+        ``path`` is absolute or relative to the directory of the project the
+        server was started with, so a bare file name lands next to it like the
+        oracle's «Создать новый проект» save dialog.  The endpoint creates the
+        file through :meth:`KapProject.create` (full 21-table schema plus the
+        oracle seed) and only then repoints ``app.state.kap_path``.
+        """
+        raw = path.strip().strip('"')
+        if not raw:
+            raise WebError("Укажите путь к новому проекту", 400)
+        target = Path(raw).expanduser()
+        if not target.is_absolute():
+            target = request.app.state.kap_path.parent / target
+        target = target.resolve()
+        if target.suffix.lower() != ".kap":
+            raise WebError("Файл проекта должен иметь расширение .kap", 400)
+        if not target.parent.is_dir():
+            raise WebError(f"Папка не найдена: {target.parent}", 400)
+        _call(KapProject.create, target, overwrite=overwrite).close()
+        # ponytail: the switch is process-wide (app.state.kap_path).  Every
+        # endpoint opens the file per request, so no connection leaks over; a
+        # request already in flight finishes on the old project, and the page
+        # reload is what refreshes the title bar.  Multi-client servers would
+        # need a project per session instead.
+        request.app.state.kap_path = target
+        return {"ok": True, "path": str(target)}
 
     @app.post("/api/workspace/visibility", dependencies=writable)
     def workspace_visibility(
@@ -1987,6 +2118,34 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             "total": total,
         }
 
+    @app.post("/api/workspace/positions/inspect")
+    async def workspace_positions_inspect(file: UploadFile = File(...)):
+        """Describe an uploaded history file for the mapping step.
+
+        The reference wizard reads the phrase column and the position columns
+        from the file before ``ColumnForImport`` is chosen.  This endpoint
+        returns the same column list (index, letter, header, first-row
+        sample) plus suggested phrase/date columns; it does not touch the
+        project, so the user can map a file before picking a ``CPS_*`` column.
+        """
+        suffix = Path(file.filename or "positions.xlsx").suffix.lower()
+        if suffix not in (".xlsx", ".xlsm", ".csv"):
+            raise WebError("Поддерживаются файлы .xlsx и .csv", 400)
+        fd, tmp_name = tempfile.mkstemp(prefix="keyassort-positions-", suffix=suffix)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            tmp_path.write_bytes(await file.read())
+            try:
+                inspection = formats.inspect_positions(tmp_path)
+            except formats.FormatError as exc:
+                raise WebError(str(exc), 400) from exc
+        finally:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        inspection["file"] = Path(file.filename or inspection["file"]).name
+        return inspection
+
     @app.post("/api/workspace/positions/import", dependencies=writable)
     async def workspace_positions_import(
         request: Request,
@@ -1997,6 +2156,10 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         new_top: int = Form(10),
         new_engine: str = Form("google"),
         search_system: int = Form(0),
+        mapping: int = Form(0),
+        phrase_column: str = Form(""),
+        position_columns: list[str] | None = Form(default=None),
+        default_date: str = Form(""),
     ):
         """Import a vendor position-history XLSX/CSV into one existing column.
 
@@ -2004,6 +2167,13 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         ``CPS_*`` column, only ``Positions`` is written, and the engine comes
         from the column settings.  ``new_column`` is an explicit opt-in that
         creates the column first (the oracle has a separate column dialog).
+
+        ``mapping=1`` switches to the manual mapping from the ``Phrase`` and
+        ``PositionColumns`` tabs: ``phrase_column`` carries one spec and
+        ``position_columns`` a repeated list of specs (0-based index, letter
+        or header name).  ``default_date`` supplies the snapshot date when a
+        mapped header is not a date; without it such an import is refused.
+        Without ``mapping`` the previous header auto-detection runs unchanged.
         """
         suffix = Path(file.filename or "positions.xlsx").suffix.lower()
         if suffix not in (".xlsx", ".xlsm", ".csv"):
@@ -2013,6 +2183,14 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         new_url = _form_text(new_url)
         engine = "yandex" if str(new_engine).lower() == "yandex" else "google"
         system = int(search_system) if int(search_system or 0) in (1, 2) else None
+        mapped = bool(int(mapping or 0))
+        phrase_spec = _form_text(phrase_column) or None
+        import_date = _form_text(default_date) or None
+        position_specs = [
+            _form_text(value)
+            for value in (position_columns or [])
+            if _form_text(value)
+        ]
         fd, tmp_name = tempfile.mkstemp(prefix="keyassort-positions-", suffix=suffix)
         os.close(fd)
         tmp_path = Path(tmp_name)
@@ -2045,6 +2223,9 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                         tmp_path,
                         column_name=selected,
                         search_system=system,
+                        phrase_column=phrase_spec if mapped else None,
+                        position_columns=position_specs if mapped else None,
+                        default_date=import_date if mapped else None,
                     )
                 except (KapError, formats.FormatError) as exc:
                     raise WebError(str(exc), 400) from exc
@@ -3142,7 +3323,19 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                     names,
                 )
             }
-        return {"clustering": clustering, "properties": stored}
+            auto_settings = autocheck.read_settings(project.connection)
+            auto_state = autocheck.schedule_state(auto_settings)
+            auto_columns = autocheck.available_columns(project)
+        return {
+            "clustering": clustering,
+            "properties": stored,
+            "autocheck": {
+                "settings": auto_settings.as_dict(),
+                "schedule": auto_state.as_dict(),
+                "available_columns": auto_columns,
+            },
+            "proxy": settingsdb.proxy_summary(request.app.state.settings_db),
+        }
 
     @app.post("/api/workspace/settings", dependencies=writable)
     def workspace_settings(
@@ -3166,10 +3359,25 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         auto_collect: str | None = Form(None),
         auto_time: str | None = Form(None),
         weekdays: str | None = Form(None),
+        auto_columns: str | None = Form(None),
     ):
-        """Save the workspace settings dialog (clustering + project properties)."""
+        """Save the workspace settings dialog (clustering + project properties).
+
+        ``AutoCollect*`` values go to the project ``Properties`` and, like the
+        vendor ``Parameter<T>.SaveToDb``, to the global ``SettingsDB.Params``.
+        The selected position columns go to the project ``AutoCollect`` table.
+        """
         with _open(request.app.state.kap_path, readonly=False) as project:
             conn = project.connection
+            selected_columns: list[str] | None = None
+            if auto_columns is not None:
+                wanted = [
+                    item.strip() for item in auto_columns.split(",") if item.strip()
+                ]
+                try:
+                    selected_columns = autocheck.validate_columns(conn, wanted)
+                except ValueError as exc:
+                    raise WebError(str(exc), 400) from exc
             if mode or strength or top_n:
                 mode = mode.strip() or "middle"
                 if mode not in CLUSTER_MODES:
@@ -3214,7 +3422,12 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             if auto_collect is not None:
                 properties["AutoCollectEnabled"] = "1" if auto_collect.strip() in ("1", "on", "true") else "0"
             if auto_time:
-                properties["AutoCollectTimeStart"] = f"01.01.2000 {auto_time.strip()}:00"
+                parsed_time = autocheck.parse_time(auto_time.strip())
+                if parsed_time is None:
+                    raise WebError("Время автопроверки должно быть в формате ЧЧ:ММ", 400)
+                properties["AutoCollectTimeStart"] = (
+                    f"01.01.2000 {parsed_time.strftime('%H:%M')}:00"
+                )
             if weekdays is not None:
                 wanted = {item.strip() for item in weekdays.split(",") if item.strip()}
                 for day in (
@@ -3227,7 +3440,73 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                     (key, value),
                 )
             conn.commit()
-        return {"ok": True, "saved": sorted(properties)}
+            if properties:
+                autocheck.save_global_settings(
+                    request.app.state.settings_db, properties.items()
+                )
+            if selected_columns is not None:
+                tab_id = _resolve_tab_id(conn, "results", None) or 0
+                autocheck.save_columns(conn, tab_id, selected_columns)
+        return {
+            "ok": True,
+            "saved": sorted(properties),
+            "auto_columns": selected_columns or [],
+        }
+
+    @app.post("/api/workspace/autocheck/run", dependencies=writable)
+    def workspace_autocheck_run(request: Request, force: int = Form(0)):
+        """Run the configured automatic position check once.
+
+        This is the explicit consumer of ``AutoCollect*``; there is no daemon
+        (a browser cannot keep the vendor scheduler alive).  Without ``force``
+        the run is refused unless the configured weekday/time is due now.
+        """
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            settings = autocheck.read_settings(project.connection)
+            if not settings.columns:
+                raise WebError("Не выбраны столбцы автопроверки", 400)
+            env_url = os.environ.get("XMLRIVER_URL", "").strip()
+            project_url = ""
+            row = project.connection.execute(
+                "SELECT PropertyValue FROM Properties "
+                "WHERE PropertyName = 'OSS.XmlRiverUrl'"
+            ).fetchone()
+            if row is not None:
+                project_url = str(row[0] or "").strip()
+            user = os.environ.get("XMLRIVER_USER", "").strip()
+            key = os.environ.get("XMLRIVER_KEY", "").strip()
+            stored = CollectionSettings.from_settings_db(
+                request.app.state.settings_db
+            )
+            collectors: dict[str, Any] = {}
+
+            def collector_for(engine_name: str) -> Any:
+                url = env_url or project_url
+                if not url:
+                    url = (
+                        stored.yandex_url
+                        if engine_name == "yandex"
+                        else stored.google_url
+                    )
+                if not url and not key:
+                    raise WebError(
+                        "Не настроен XMLRiver: задайте XMLRIVER_URL/XMLRIVER_KEY, "
+                        "свойство OSS.XmlRiverUrl или URL в SettingsDB",
+                        400,
+                    )
+                if engine_name not in collectors:
+                    collectors[engine_name] = XmlRiverCollector(
+                        url, user=user or None, key=key or None
+                    )
+                return collectors[engine_name]
+
+            try:
+                result = autocheck.run_autocheck(
+                    project, collector_for, settings, force=bool(force)
+                )
+            except autocheck.AutoCheckError as exc:
+                raise WebError(str(exc), 400) from exc
+        return {"ok": True, **result.as_dict()}
 
     @app.get("/settings", response_class=HTMLResponse)
     def settings_page(request: Request):
@@ -3286,6 +3565,27 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         return _redirect("/settings", "success", "Настройки сохранены")
 
     # -- notifications (SET-19) ----------------------------------------------
+
+    @app.get("/api/workspace/notifications")
+    def workspace_notifications(request: Request):
+        """Read the real notice archive from the vendor ``SettingsDB``.
+
+        The vendor downloads ``alerts.xml`` into ``SettingsDB.Notice``; this
+        endpoint exposes that local archive and never fabricates cards.  When
+        the database is absent the response says so explicitly.
+        """
+        path = request.app.state.settings_db
+        return {
+            "available": Path(path).is_file(),
+            "notices": notices.read_notices(path),
+        }
+
+    @app.post("/api/workspace/notifications/{notice_id}/viewed", dependencies=writable)
+    def workspace_notification_viewed(request: Request, notice_id: int):
+        """Mark one archived notice as viewed (vendor ``SetNoticeViewed``)."""
+        if not notices.mark_viewed(request.app.state.settings_db, notice_id):
+            raise WebError("Уведомление не найдено", 404)
+        return {"ok": True, "id": int(notice_id)}
 
     @app.get("/flash/clear")
     def flash_clear(request: Request, next: str = ""):

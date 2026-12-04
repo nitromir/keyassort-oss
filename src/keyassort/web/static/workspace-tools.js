@@ -327,6 +327,41 @@
           weekdays.appendChild(label);
         });
     }
+    fillAutoCheckColumns();
+  }
+
+  function fillAutoCheckColumns() {
+    var host = qs("[data-autocheck-columns]");
+    if (!host) return;
+    host.textContent = "";
+    var available = state.settings.autoColumnsAvailable || [];
+    var selected = state.settings.autoColumns || [];
+    if (!available.length) {
+      host.appendChild(el("span", "ka-hint", "В проекте нет столбцов позиций."));
+      return;
+    }
+    available.forEach(function (name) {
+      var label = el("label", "");
+      var input = document.createElement("input");
+      input.type = "checkbox";
+      input.dataset.autocheckColumn = name;
+      input.checked = selected.indexOf(name) !== -1;
+      label.appendChild(input);
+      label.appendChild(document.createTextNode(name));
+      host.appendChild(label);
+    });
+  }
+
+  function renderAutoCheckStatus(schedule) {
+    var node = qs("[data-autocheck-status]");
+    if (!node) return;
+    var parts = [];
+    if (schedule && schedule.reason) parts.push(schedule.reason);
+    if (schedule && schedule.due) parts.push("Расписание позволяет проверку сейчас.");
+    if (schedule && schedule.next_run) {
+      parts.push("Следующий запуск: " + String(schedule.next_run).replace("T", " "));
+    }
+    node.textContent = parts.length ? parts.join(" · ") : "Автопроверка не запланирована.";
   }
 
   async function loadServerSettings() {
@@ -361,6 +396,25 @@
       }
       state.settings.weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
         .filter(function (day) { return props["AutoCollect" + day] === "1"; });
+      var auto = payload.autocheck || {};
+      var autoSettings = auto.settings || {};
+      state.settings.autoCollect = !!autoSettings.enabled;
+      state.settings.autoCollectTime =
+        autoSettings.time || state.settings.autoCollectTime;
+      state.settings.weekdays = autoSettings.weekdays || state.settings.weekdays;
+      state.settings.autoColumns = autoSettings.columns || [];
+      state.settings.autoColumnsAvailable = auto.available_columns || [];
+      state.settings.autoCheckSchedule = auto.schedule || {};
+      renderAutoCheckStatus(auto.schedule || {});
+      var proxy = payload.proxy || {};
+      qsa("[data-proxy-count]").forEach(function (node) {
+        node.textContent = String(proxy.count || 0);
+      });
+      qsa("[data-proxy-value]").forEach(function (node) {
+        node.textContent = proxy.count
+          ? "Без прокси (пул SettingsDB не используется)"
+          : "Без прокси";
+      });
     } catch (err) {
       /* keep local settings */
     }
@@ -403,6 +457,9 @@
     });
     var weekdays = qsa("[data-weekday]:checked").map(function (input) { return input.dataset.weekday; });
     values.weekdays = weekdays;
+    var autoColumns = qsa("[data-autocheck-column]:checked")
+      .map(function (input) { return input.dataset.autocheckColumn; });
+    values.autoColumns = autoColumns;
     Object.assign(state.settings, values);
     KA.saveSettings();
     KA.applyTooltips();
@@ -430,14 +487,33 @@
           xmlriver_url: state.settings.xmlriverUrl || "",
           auto_collect: state.settings.autoCollect ? "1" : "0",
           auto_time: state.settings.autoCollectTime || "00:00",
-          weekdays: weekdays.join(",")
+          weekdays: weekdays.join(","),
+          auto_columns: autoColumns.join(",")
         })
       });
       qs('[data-modal="settings"]').hidden = true;
       syncExportLinks();
+      await loadServerSettings();
       setStatus("Настройки сохранены");
     } catch (err) {
       setStatus("Ошибка: " + err.message, true);
+    }
+  }
+
+  async function runAutoCheck() {
+    try {
+      setStatus("Автопроверка позиций…");
+      var payload = await api("/api/workspace/autocheck/run", {
+        method: "POST",
+        body: formData({})
+      });
+      setStatus(
+        "Автопроверка: записей " + (payload.written || 0) +
+        ", фраз " + (payload.phrases || 0)
+      );
+      await loadServerSettings();
+    } catch (err) {
+      setStatus("Автопроверка: " + err.message, true);
     }
   }
 
@@ -684,6 +760,83 @@
     if (hint) hint.textContent = text;
   }
 
+  function resetPositionsMapping(overlay) {
+    var mapping = qs("[data-positions-mapping]", overlay);
+    if (mapping) mapping.hidden = true;
+    var phraseHost = qs("[data-positions-phrase-options]", overlay);
+    if (phraseHost) phraseHost.textContent = "";
+    var columnHost = qs("[data-positions-column-options]", overlay);
+    if (columnHost) columnHost.textContent = "";
+    var defaultDate = qs("[data-positions-default-date]", overlay);
+    if (defaultDate) defaultDate.value = "";
+    delete overlay.dataset.positionsInspected;
+  }
+
+  function positionsColumnLabel(column) {
+    var header = column.header || "(без заголовка)";
+    var sample = column.sample ? " — " + column.sample : "";
+    return column.letter + ". " + header + sample;
+  }
+
+  function renderPositionsMapping(overlay, payload) {
+    var phraseHost = qs("[data-positions-phrase-options]", overlay);
+    var columnHost = qs("[data-positions-column-options]", overlay);
+    var suggested = payload.suggested_position_columns || [];
+    phraseHost.textContent = "";
+    columnHost.textContent = "";
+    (payload.columns || []).forEach(function (column) {
+      var phraseLabel = el("label", "ka-check");
+      var radio = el("input", "");
+      radio.type = "radio";
+      radio.name = "positions-phrase-column";
+      radio.value = String(column.index);
+      radio.checked = column.index === payload.suggested_phrase_column;
+      phraseLabel.appendChild(radio);
+      phraseLabel.appendChild(el("span", "", positionsColumnLabel(column)));
+      phraseHost.appendChild(phraseLabel);
+
+      var columnLabel = el("label", "ka-check");
+      var checkbox = el("input", "");
+      checkbox.type = "checkbox";
+      checkbox.value = String(column.index);
+      checkbox.setAttribute("data-positions-position-column", "");
+      checkbox.checked = suggested.indexOf(column.index) >= 0;
+      columnLabel.appendChild(checkbox);
+      columnLabel.appendChild(el("span", "", positionsColumnLabel(column)));
+      columnHost.appendChild(columnLabel);
+    });
+    overlay.dataset.positionsInspected = "1";
+    qs("[data-positions-mapping]", overlay).hidden = false;
+    var hint = "Строк: " + (payload.rows || 0) + ".";
+    if (!suggested.length) {
+      hint += " Даты в заголовках не найдены — отметьте столбцы вручную.";
+    }
+    positionsMessage(overlay, hint);
+  }
+
+  async function inspectPositionsFile(button) {
+    var overlay = button.closest(".ka-overlay");
+    var input = qs("[data-positions-file]", overlay);
+    var file = input.files && input.files[0];
+    if (!file) {
+      positionsMessage(overlay, "Выберите файл.");
+      return;
+    }
+    var data = new FormData();
+    data.append("file", file);
+    positionsMessage(overlay, "Проверка файла…");
+    try {
+      var payload = await api("/api/workspace/positions/inspect", {
+        method: "POST",
+        body: data
+      });
+      renderPositionsMapping(overlay, payload);
+    } catch (err) {
+      resetPositionsMapping(overlay);
+      positionsMessage(overlay, "Ошибка: " + err.message);
+    }
+  }
+
   function syncNewColumn(overlay) {
     var create = qs("[data-positions-new-toggle]", overlay).checked;
     qs("[data-positions-new]", overlay).hidden = !create;
@@ -705,6 +858,7 @@
 
   async function openPositionsImport() {
     var overlay = qs('[data-modal="positions-import"]');
+    resetPositionsMapping(overlay);
     qs("[data-positions-file]", overlay).value = "";
     qs("[data-positions-new-toggle]", overlay).checked = false;
     qs("[data-positions-new-name]", overlay).value = "";
@@ -749,6 +903,22 @@
         return;
       }
       data.append("column", column);
+    }
+    if (overlay.dataset.positionsInspected === "1") {
+      var phrase = qs('input[name="positions-phrase-column"]:checked', overlay);
+      if (phrase) data.append("phrase_column", phrase.value);
+      var picked = [];
+      qsa("[data-positions-position-column]:checked", overlay).forEach(function (box) {
+        picked.push(box.value);
+      });
+      if (!picked.length) {
+        positionsMessage(overlay, "Необходимо указать как минимум один столбец для импорта");
+        return;
+      }
+      data.append("mapping", "1");
+      picked.forEach(function (value) { data.append("position_columns", value); });
+      var defaultDate = qs("[data-positions-default-date]", overlay).value;
+      if (defaultDate) data.append("default_date", defaultDate);
     }
     positionsMessage(overlay, "Импорт…");
     try {
@@ -1188,6 +1358,7 @@
     KA.registerAction("positions-prune", openPositionsPrune);
     KA.registerAction("positions-check", openPositionsCheck);
     KA.registerAction("settings", openSettingsDialog);
+    KA.registerAction("autocheck-run", runAutoCheck);
     KA.registerAction("log", openLog);
     KA.registerAction("find-replace", openFind);
     KA.registerAction("duplicates", function () {
@@ -1274,6 +1445,14 @@
     });
     qsa("[data-positions-import-run]").forEach(function (button) {
       button.addEventListener("click", function () { runPositionsImport(button); });
+    });
+    qsa("[data-positions-inspect]").forEach(function (button) {
+      button.addEventListener("click", function () { inspectPositionsFile(button); });
+    });
+    qsa("[data-positions-file]").forEach(function (input) {
+      input.addEventListener("change", function () {
+        resetPositionsMapping(input.closest(".ka-overlay"));
+      });
     });
     qsa("[data-positions-new-toggle]").forEach(function (toggle) {
       toggle.addEventListener("change", function () {

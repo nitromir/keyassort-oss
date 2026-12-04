@@ -183,6 +183,46 @@ def test_import_history_requires_dated_columns(project: KapProject, tmp_path: Pa
         PositionStore(project).import_history(source)
 
 
+def test_import_history_manual_mapping_non_date_headers(
+    project: KapProject, tmp_path: Path
+) -> None:
+    """Mapped columns without dated headers use ``default_date``."""
+    phrase_id = _phrase_id(project, "crm for agency")
+    source = _vendor_xlsx(
+        tmp_path / "snapshot.xlsx",
+        ["Фраза", "Позиция 1"],
+        [["crm for agency", 9], ["not in project", 4]],
+    )
+    store = PositionStore(project)
+    with pytest.raises(FormatError, match="Для столбцов без даты укажите дату импорта"):
+        store.import_history(source, phrase_column="Фраза", position_columns=["B"])
+    assert (
+        store.import_history(
+            source,
+            phrase_column="Фраза",
+            position_columns=["B"],
+            default_date="2026-12-04",
+        )
+        == 2
+    )
+    points = store.history(phrase_id, "CPS_1")
+    assert [(point.date, point.value) for point in points] == [("2026-12-04", 9)]
+
+
+def test_import_history_requires_mapped_position_columns(
+    project: KapProject, tmp_path: Path
+) -> None:
+    source = _vendor_xlsx(
+        tmp_path / "plain.xlsx",
+        ["Фраза", "Позиция 1"],
+        [["crm demo", 1]],
+    )
+    with pytest.raises(
+        FormatError, match="Необходимо указать как минимум один столбец для импорта"
+    ):
+        PositionStore(project).import_history(source, position_columns=[])
+
+
 def test_left_pane_history_is_stored_but_not_reported(
     project: KapProject, tmp_path: Path
 ) -> None:

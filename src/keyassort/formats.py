@@ -80,6 +80,7 @@ import zipfile
 import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote as _url_quote
@@ -101,6 +102,7 @@ __all__ = [
     "import_kc4",
     "import_positions",
     "import_structure_txt",
+    "inspect_positions",
     "merge_projects",
     "read_kc4",
     "write_kc_xml",
@@ -1672,6 +1674,169 @@ def _header_date(value: str) -> str | None:
     return None
 
 
+#: Message shown by the reference wizard when no position column is mapped.
+POSITION_COLUMNS_REQUIRED = (
+    "Необходимо указать как минимум один столбец для импорта"
+)
+
+_PHRASE_HEADERS = ("ключевое слово", "фраза", "keyword", "phrase", "ключ")
+
+
+def _column_letter(index: int) -> str:
+    """Return the spreadsheet letter (``A``, ``B``, ... ``AA``) for a column."""
+    if index < 0:
+        raise FormatError(f"column index must be non-negative, got {index}")
+    letters = ""
+    number = index + 1
+    while number:
+        number, remainder = divmod(number - 1, 26)
+        letters = chr(ord("A") + remainder) + letters
+    return letters
+
+
+def _letter_index(value: str) -> int | None:
+    """Return a 0-based index for ``A``/``AB``-style text, else ``None``."""
+    if not re.fullmatch(r"[A-Za-z]{1,3}", value):
+        return None
+    index = 0
+    for char in value.upper():
+        index = index * 26 + (ord(char) - ord("A") + 1)
+    return index - 1
+
+
+def _phrase_column_index(header: Sequence[str]) -> int | None:
+    """Return the header index whose name means ``phrase``, if any."""
+    for index, value in enumerate(header):
+        if value.strip().casefold() in _PHRASE_HEADERS:
+            return index
+    return None
+
+
+def _resolve_column_index(
+    spec: int | str,
+    header: Sequence[str],
+    *,
+    field: str,
+) -> int:
+    """Resolve a manual mapping spec against the file header.
+
+    ``spec`` may be a 0-based index, a spreadsheet letter (``A``/``B``/``C``)
+    or an exact header name (case-insensitive).  Header names win over the
+    letter form only when the letter does not name a column of the file, so
+    short headers such as ``TOP`` still resolve by name.
+    """
+    if isinstance(spec, bool):
+        raise FormatError(f"{field}: expected an index, letter or header name")
+    if isinstance(spec, int):
+        index = spec
+    else:
+        text = str(spec).strip()
+        if not text:
+            raise FormatError(f"{field}: empty column specification")
+        if text.isdigit():
+            index = int(text)
+        else:
+            letter = _letter_index(text)
+            header_names = [value.strip().casefold() for value in header]
+            if letter is not None and 0 <= letter < len(header):
+                index = letter
+            elif text.casefold() in header_names:
+                index = header_names.index(text.casefold())
+            else:
+                raise FormatError(
+                    f"{field}: column {text!r} not found in the file header"
+                )
+    if not 0 <= index < len(header):
+        raise FormatError(
+            f"{field}: column index {index} is out of range "
+            f"(the file has {len(header)} columns)"
+        )
+    return index
+
+
+def _position_column_specs(
+    spec: int | str | Sequence[int | str],
+) -> list[int | str]:
+    """Normalize ``position_columns`` into a list of mapping specs."""
+    if isinstance(spec, str):
+        return [part.strip() for part in re.split(r"[,;]", spec) if part.strip()]
+    if isinstance(spec, int) and not isinstance(spec, bool):
+        return [spec]
+    return [item for item in spec if item is not None and str(item).strip()]
+
+
+def _default_position_date(value: date | datetime | str | None) -> str:
+    """Return the ISO date used for mapped columns without a dated header.
+
+    The mapping wizard cannot invent a snapshot date: the reference tab maps
+    only dated file columns, so a column such as ``Позиция 1`` needs an
+    explicit import date from the caller.
+    """
+    if value is None:
+        raise FormatError("Для столбцов без даты укажите дату импорта")
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    parsed = _header_date(str(value))
+    if parsed is None:
+        raise FormatError(
+            f"invalid default position date {value!r} "
+            "(expected dd.mm.yyyy or YYYY-MM-DD)"
+        )
+    return parsed
+
+
+def inspect_positions(path: str | Path) -> dict[str, Any]:
+    """Describe a position-history file for the manual mapping wizard.
+
+    Mirrors the reference ``PositionColumns`` tab: every column of the first
+    row is listed with its 0-based index, spreadsheet letter, header text and
+    a sample from the first data row.  The phrase column and the dated
+    position columns are suggested using the same rules as
+    :func:`import_positions`; the UI can pre-select them.
+
+    Args:
+        path: XLSX/XLSM or CSV file.
+
+    Returns:
+        ``{"file": str, "rows": int, "columns": [{"index": int, "letter":
+        str, "header": str, "sample": str}], "suggested_phrase_column":
+        int | None, "suggested_position_columns": [int]}``.
+
+    Raises:
+        FormatError: If the file cannot be read or has no header row.
+    """
+    target = Path(path)
+    if not target.exists():
+        raise FormatError(f"file not found: {target}")
+    rows = _read_table(target)
+    if not rows:
+        raise FormatError(f"{target.name} is empty")
+    header = rows[0]
+    sample_row = rows[1] if len(rows) > 1 else []
+    columns = [
+        {
+            "index": index,
+            "letter": _column_letter(index),
+            "header": str(value).strip(),
+            "sample": (
+                str(sample_row[index]).strip() if index < len(sample_row) else ""
+            ),
+        }
+        for index, value in enumerate(header)
+    ]
+    return {
+        "file": target.name,
+        "rows": max(0, len(rows) - 1),
+        "columns": columns,
+        "suggested_phrase_column": _phrase_column_index(header),
+        "suggested_position_columns": [
+            index for index, value in enumerate(header) if _header_date(value)
+        ],
+    }
+
+
 def _column_search_system(conn: sqlite3.Connection, column_name: str) -> int | None:
     """Return the engine stored for a collected-position column.
 
@@ -1738,10 +1903,13 @@ def import_positions(
     *,
     column_name: str | None = None,
     search_system: int | None = None,
+    phrase_column: int | str | None = None,
+    position_columns: int | str | Sequence[int | str] | None = None,
+    default_date: date | datetime | str | None = None,
 ) -> int:
     """Import a position-history table (XLSX or CSV) into one column.
 
-    The vendor samples ``2.xlsx`` and ``1.csv`` define the header:
+    The vendor samples ``2.xlsx`` and ``1.csv`` define the default header:
     ``Ключевое слово``, ``Теги``, ``Частотность``, one or more ``dd.mm.yyyy``
     columns, ``Целевой URL`` and ``Релевантный URL``.  Every dated column
     becomes a ``Positions.Date`` value under one **existing** position column
@@ -1754,6 +1922,14 @@ def import_positions(
     the column rather than from a free choice: ``ColumnsSettings.ParamName``
     is ``G()`` for Google and ``Y()`` for Yandex.
 
+    The wizard tabs ``Phrase`` and ``PositionColumns`` are exposed as
+    ``phrase_column`` and ``position_columns``.  Each spec is a 0-based
+    index, a spreadsheet letter (``A``/``B``/``C``) or a header name; when
+    omitted, the header is auto-detected exactly as before.  A mapped
+    position column whose header is not a date requires ``default_date``:
+    the wizard cannot invent a snapshot date, so files with headers such as
+    ``Позиция 1`` must name the date explicitly.
+
     Args:
         project: Open :class:`keyassort.kap.KapProject`.
         path: XLSX or CSV file.
@@ -1761,13 +1937,22 @@ def import_positions(
             configured column when ``None``.
         search_system: ``1`` for Yandex, ``2`` for Google; inferred from the
             column settings when ``None``.
+        phrase_column: Manual phrase-column mapping (index, letter or header
+            name); auto-detected when ``None``.
+        position_columns: Manual position-column mappings; the dated headers
+            are auto-detected when ``None``.
+        default_date: Date for mapped position columns whose header is not a
+            date (``dd.mm.yyyy``, ``YYYY-MM-DD`` or a ``date``); required when
+            at least one mapped header is not a date.
 
     Returns:
         Number of ``Positions`` rows inserted or updated.
 
     Raises:
-        FormatError: If the file has no dated columns, the named column does
-            not exist, or the project has no position columns at all.
+        FormatError: If no position column is mapped or detected (the
+            reference text is ``POSITION_COLUMNS_REQUIRED``), the named
+            column does not exist, a mapping spec is invalid, or the project
+            has no position columns at all.
 
     Note:
         Re-importing the same file updates matching
@@ -1785,22 +1970,40 @@ def import_positions(
     if not rows:
         raise FormatError(f"{target.name} is empty")
     header = rows[0]
-    phrase_index = None
-    for index, value in enumerate(header):
-        if value.strip().casefold() in ("ключевое слово", "фраза", "keyword", "phrase", "ключ"):
-            phrase_index = index
-            break
-    if phrase_index is None:
-        phrase_index = 0
-    date_columns: list[tuple[int, str]] = []
-    for index, value in enumerate(header):
-        date = _header_date(value)
-        if date:
-            date_columns.append((index, date))
-    if not date_columns:
-        raise FormatError(
-            f"{target.name} has no position date columns (expected dd.mm.yyyy headers)"
+    if phrase_column is None:
+        phrase_index = _phrase_column_index(header)
+        if phrase_index is None:
+            phrase_index = 0
+    else:
+        phrase_index = _resolve_column_index(
+            phrase_column, header, field="phrase_column"
         )
+    if position_columns is None:
+        date_columns: list[tuple[int, str]] = []
+        for index, value in enumerate(header):
+            date = _header_date(value)
+            if date:
+                date_columns.append((index, date))
+        if not date_columns:
+            raise FormatError(POSITION_COLUMNS_REQUIRED)
+    else:
+        specs = _position_column_specs(position_columns)
+        if not specs:
+            raise FormatError(POSITION_COLUMNS_REQUIRED)
+        fallback_date: str | None = None
+        date_columns = []
+        seen: set[int] = set()
+        for spec in specs:
+            index = _resolve_column_index(spec, header, field="position_columns")
+            if index in seen:
+                continue
+            seen.add(index)
+            date = _header_date(header[index])
+            if date is None:
+                if fallback_date is None:
+                    fallback_date = _default_position_date(default_date)
+                date = fallback_date
+            date_columns.append((index, date))
 
     conn = project._require_write()
     written = 0

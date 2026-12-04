@@ -582,6 +582,10 @@ class PositionStore:
             return "yandex"
         return None
 
+    def engine_for(self, column_name: str) -> str | None:
+        """Public wrapper around the ``ColumnsSettings`` engine lookup."""
+        return self._column_engine(self._connection(), column_name)
+
     @staticmethod
     def _register_column(conn: Any, name: str, engine: str) -> None:
         """Add the ``ColumnsSettings``/``ColumnsSettingsByTabs`` rows.
@@ -893,6 +897,9 @@ class PositionStore:
         *,
         column_name: str | None = None,
         search_system: int | None = None,
+        phrase_column: int | str | None = None,
+        position_columns: int | str | Sequence[int | str] | None = None,
+        default_date: date | datetime | str | None = None,
     ) -> int:
         """Import a position-history file into one configured column.
 
@@ -910,10 +917,16 @@ class PositionStore:
                 gets ``CPS_1`` so the legacy CLI path still works.
             search_system: ``1`` Yandex / ``2`` Google; inferred from the
                 column's ``ColumnsSettings.ParamName`` when ``None``.
+            phrase_column: Manual phrase-column spec (index, letter or header
+                name); auto-detected when ``None``.
+            position_columns: Manual position-column specs; dated headers are
+                auto-detected when ``None``.
+            default_date: Date for mapped columns whose header is not a date;
+                required when such a column is selected.
 
         Raises:
-            KapError: If the file has no dated columns or the project is
-                read-only.
+            KapError: If the file has no usable position columns or the
+                project is read-only.
         """
         from .formats import import_positions
 
@@ -936,6 +949,9 @@ class PositionStore:
             path,
             column_name=column_name,
             search_system=search_system,
+            phrase_column=phrase_column,
+            position_columns=position_columns,
+            default_date=default_date,
         )
 
     def count_history(self, before: str | date) -> int:

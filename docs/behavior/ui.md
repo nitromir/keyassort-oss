@@ -186,6 +186,12 @@ selected the header cell). OSS implements a practical operator+value filter
 - [x] `Настройки программы` with five sections; clustering and
       autocheck values are written to `Properties`, UI options to
       `localStorage`; options with no backend are disabled with a tooltip.
+      Autocheck writes the same values to the global `SettingsDB.Params`,
+      stores the checked columns in the project `AutoCollect` table, and
+      exposes them through `Проверить сейчас` (`autocheck.run_autocheck`).
+      There is no background daemon: a browser cannot keep the vendor
+      scheduler alive, so the explicit consumer is the ceiling (see
+      `autocheck.py`).
 - [x] `Настройки кластеризации`.
 - [x] `Управление столбцами` (left/right tabs, tab selector, checklist,
       apply).
@@ -207,8 +213,9 @@ selected the header cell). OSS implements a practical operator+value filter
       menu.
 - [x] `Сравнить топы`.
 - [x] `О программе`.
-- [x] Notifications stack (session cards, dismissible; `Сервис →
-      Уведомления`).
+- [x] Notifications: session cards plus the real archive from the global
+      `SettingsDB.Notice` table (`notices.read_notices`), with `Viewed`
+      updates and an explicit "no SettingsDB" hint (`Сервис → Уведомления`).
 - [x] `Лог` reads the project `Log` table; `Проверка позиций` shows the
       position columns and row count.
 

@@ -125,7 +125,7 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | POS-04 | Import position history | core | implemented | positions-niche.md §1.3 | `PositionStore.import_history`, `formats.import_positions` | RE + samples: existing CPS column, Positions only, midnight dates; oracle import completion pending |
 | POS-05 | Competitor tracking | nice | missing | positions-niche.md §1.3 | `PositionStore.competitors` | partial (derived from Positions.URLID) |
 | POS-06 | Target and relevant URL check | core | implemented | positions-niche.md §4 | `PositionStore.check`, `target_url`, `relevant_url` | verified live 2026-12-03 |
-| POS-07 | Scheduled auto-check | out-of-scope | missing | positions-niche.md §3 | — | n/a (scheduler) |
+| POS-07 | Scheduled auto-check | out-of-scope | implemented | positions-niche.md §3 | `autocheck.run_autocheck` + `/api/workspace/autocheck/run` (explicit consumer, no daemon) | unit + web tests |
 | POS-08 | Extended history view | nice | partial | positions-niche.md §1.3 | `history_matrix`, `prune_history`, `count_history` | prune preview implemented; cutoff `<` inferred |
 | POS-09 | Report export | nice | implemented | positions-niche.md §6 | `PositionStore.report` | verified live oracle export cell-for-cell |
 | POS-10 | Analysis by URL part | nice | missing | positions-niche.md §1.3 | `url_part_analysis` | partial |
@@ -193,7 +193,7 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | SET-16 | Documents-per-page options | out-of-scope | not-applicable | todo | — | — |
 | SET-17 | Colour count | nice | implemented | ui.md §columns | 8-slot palette, `BackColor` 1..8 | browser |
 | SET-18 | Sorting scopes | nice | partial | structure.md §5 | web `SORT_KEYS` / `_sort_nodes`; UI scope selects disabled | server sort API; no column sorting in workspace |
-| SET-19 | Notifications | nice | implemented | ui.md §dialogs | session notification stack, dismissible cards | browser |
+| SET-19 | Notifications | nice | implemented | ui.md §dialogs | `SettingsDB.Notice` archive + `notices.read_notices/mark_viewed`, session stack | unit + web tests |
 | SET-20 | Feature voting | out-of-scope | not-applicable | todo | — | — |
 | SET-21 | Licence | out-of-scope | not-applicable | todo | — | — |
 | SET-22 | No published runtime requirements | core | not-applicable | todo | — | — |

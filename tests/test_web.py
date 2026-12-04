@@ -68,15 +68,23 @@ def project_path(tmp_path: Path, kap_source: Path) -> Path:
 
 
 @pytest.fixture()
-def client(project_path: Path) -> Iterator[TestClient]:
-    app = create_app(project_path)
+def settings_db(tmp_path: Path) -> Path:
+    """An empty stand-in for the vendor global ``SettingsDB.db``."""
+    path = tmp_path / "SettingsDB.db"
+    sqlite3.connect(path).close()
+    return path
+
+
+@pytest.fixture()
+def client(project_path: Path, settings_db: Path) -> Iterator[TestClient]:
+    app = create_app(project_path, settings_db=settings_db)
     with TestClient(app) as test_client:
         yield test_client
 
 
 @pytest.fixture()
-def readonly_client(project_path: Path) -> Iterator[TestClient]:
-    app = create_app(project_path, readonly=True)
+def readonly_client(project_path: Path, settings_db: Path) -> Iterator[TestClient]:
+    app = create_app(project_path, readonly=True, settings_db=settings_db)
     with TestClient(app) as test_client:
         yield test_client
 
@@ -356,6 +364,22 @@ def test_overview(client: TestClient, project_path: Path) -> None:
     assert "/static/app.css" in body
 
 
+def test_overview_export_labels_match_endpoints(client: TestClient) -> None:
+    """The CSV button exports SERP rows, so it says «поисковой выдачи»."""
+    body = client.get("/overview").text
+    csv_labels = [
+        label.strip()
+        for label in re.findall(r'<a[^>]+href="/export\.csv"[^>]*>([^<]+)</a>', body)
+    ]
+    xlsx_labels = [
+        label.strip()
+        for label in re.findall(r'<a[^>]+href="/export\.xlsx"[^>]*>([^<]+)</a>', body)
+    ]
+    assert "Экспорт поисковой выдачи в CSV" in csv_labels
+    assert "Экспорт всех фраз в CSV" not in csv_labels
+    assert "Экспорт всех фраз в XLSX" in xlsx_labels
+
+
 def test_tree_results(client: TestClient, project_path: Path) -> None:
     response = client.get("/tree?tab=results")
     assert response.status_code == 200
@@ -466,6 +490,95 @@ def test_workspace_positions_actions(
     )
     assert pruned.status_code == 200, pruned.text
     assert pruned.json()["removed"] > 0
+
+
+def test_workspace_positions_inspect_and_mapping(
+    client: TestClient, project_path: Path
+) -> None:
+    """The inspect endpoint feeds the mapping step used by the import modal."""
+    body = (
+        "Фраза;Позиция 1;Позиция 2\n"
+        "купить слона;5;7\n"
+        "слон цена;3;\n"
+    ).encode("utf-8")
+    inspected = client.post(
+        "/api/workspace/positions/inspect",
+        files={"file": ("snapshot.csv", body, "text/csv")},
+    )
+    assert inspected.status_code == 200, inspected.text
+    payload = inspected.json()
+    assert payload["file"] == "snapshot.csv"
+    assert payload["rows"] == 2
+    assert payload["columns"] == [
+        {"index": 0, "letter": "A", "header": "Фраза", "sample": "купить слона"},
+        {"index": 1, "letter": "B", "header": "Позиция 1", "sample": "5"},
+        {"index": 2, "letter": "C", "header": "Позиция 2", "sample": "7"},
+    ]
+    assert payload["suggested_phrase_column"] == 0
+    assert payload["suggested_position_columns"] == []
+
+    refused = client.post(
+        "/api/workspace/positions/import",
+        files={"file": ("snapshot.csv", body, "text/csv")},
+        data={
+            "new_column": "CPS_MAP_NO_DATE",
+            "new_engine": "google",
+            "mapping": "1",
+            "phrase_column": "0",
+            "position_columns": ["1"],
+        },
+    )
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"] == "Для столбцов без даты укажите дату импорта"
+
+    imported = client.post(
+        "/api/workspace/positions/import",
+        files={"file": ("snapshot.csv", body, "text/csv")},
+        data={
+            "new_column": "CPS_MAP",
+            "new_engine": "google",
+            "mapping": "1",
+            "phrase_column": "0",
+            "position_columns": ["1"],
+            "default_date": "2026-12-04",
+        },
+    )
+    assert imported.status_code == 200, imported.text
+    assert imported.json()["imported"] == 2
+    assert imported.json()["column"] == "CPS_MAP"
+
+    from keyassort.crypto import decrypt
+
+    expected_date = "2026-12-04 00:00:00"
+    connection = sqlite3.connect(str(project_path))
+    try:
+        stored = {
+            (decrypt(row[0]), str(row[1]), int(row[2]))
+            for row in connection.execute(
+                "SELECT p.Phrase, pos.Date, pos.Value FROM Positions pos "
+                "JOIN Phrases p ON p.Id = pos.PhraseId WHERE pos.NameIn = 'CPS_MAP'"
+            )
+        }
+    finally:
+        connection.close()
+    assert stored == {
+        ("купить слона", expected_date, 5),
+        ("слон цена", expected_date, 3),
+    }
+
+
+def test_workspace_positions_import_requires_mapped_column(client: TestClient) -> None:
+    """Importing through a mapping with no position column is refused."""
+    body = "Фраза;Позиция 1\nкупить слона;5\n".encode("utf-8")
+    response = client.post(
+        "/api/workspace/positions/import",
+        files={"file": ("snapshot.csv", body, "text/csv")},
+        data={"new_column": "CPS_EMPTY_MAP", "mapping": "1", "phrase_column": "0"},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"] == (
+        "Необходимо указать как минимум один столбец для импорта"
+    )
 
 
 def test_workspace_topics_api(client: TestClient, project_path: Path) -> None:
@@ -1069,6 +1182,98 @@ def test_flash_dismiss_clears_cookie(client: TestClient) -> None:
     assert "data-flash" not in client.get("/tree?tab=results").text
 
 
+def test_workspace_notifications_read_settings_db(
+    project_path: Path, settings_db: Path
+) -> None:
+    """The archive comes from the real ``SettingsDB.Notice`` table."""
+    connection = sqlite3.connect(settings_db)
+    connection.execute(
+        "CREATE TABLE Notice (Id INTEGER PRIMARY KEY NOT NULL, Viewed INTEGER, "
+        "StartDate TEXT, EndDate TEXT, HtmlText TEXT(3000), "
+        "Recipient INTEGER DEFAULT 0 NOT NULL)"
+    )
+    connection.executemany(
+        "INSERT INTO Notice VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (
+                1,
+                0,
+                "2000-01-01 00:00:00",
+                "2000-01-02 00:00:00",
+                "<p>expired</p>",
+                0,
+            ),
+            (
+                2,
+                0,
+                "2020-01-01 00:00:00",
+                "2099-01-02 00:00:00",
+                "<p>active <strong>news</strong></p>",
+                0,
+            ),
+        ],
+    )
+    connection.commit()
+    connection.close()
+
+    app = create_app(project_path, settings_db=settings_db)
+    with TestClient(app) as test_client:
+        payload = test_client.get("/api/workspace/notifications").json()
+        assert payload["available"] is True
+        assert [item["id"] for item in payload["notices"]] == [2, 1]
+        by_id = {item["id"]: item for item in payload["notices"]}
+        assert by_id[2]["active"] is True
+        assert by_id[1]["active"] is False
+        assert by_id[2]["viewed"] is False
+        assert "active" in by_id[2]["html"]
+
+        marked = test_client.post("/api/workspace/notifications/2/viewed")
+        assert marked.status_code == 200, marked.text
+        updated = test_client.get("/api/workspace/notifications").json()
+        assert {item["id"]: item for item in updated["notices"]}[2]["viewed"] is True
+
+        missing = test_client.post("/api/workspace/notifications/999/viewed")
+        assert missing.status_code == 404
+
+
+def test_workspace_notifications_without_settings_db(
+    project_path: Path, tmp_path: Path
+) -> None:
+    app = create_app(project_path, settings_db=tmp_path / "missing-SettingsDB.db")
+    with TestClient(app) as test_client:
+        payload = test_client.get("/api/workspace/notifications").json()
+        assert payload == {"available": False, "notices": []}
+
+
+def test_workspace_proxy_summary_reports_settings_db_pool(
+    project_path: Path, settings_db: Path
+) -> None:
+    """The Proxy panel shows the real pool size without pretending to use it."""
+    connection = sqlite3.connect(settings_db)
+    connection.execute(
+        "CREATE TABLE ProxyList (ID INTEGER PRIMARY KEY AUTOINCREMENT, IP TEXT, "
+        "Port TEXT, Login TEXT, Password TEXT, TypeProxy INTEGER NOT NULL DEFAULT 0, "
+        "isWorking INTEGER NOT NULL DEFAULT 1, cntCaptchas INTEGER NOT NULL DEFAULT 0, "
+        "ReasonOff TEXT NOT NULL DEFAULT '')"
+    )
+    connection.executemany(
+        "INSERT INTO ProxyList (IP, Port, isWorking) VALUES (?, ?, ?)",
+        [("10.0.0.1", "8080", 1), ("10.0.0.2", "8080", 0)],
+    )
+    connection.commit()
+    connection.close()
+
+    app = create_app(project_path, settings_db=settings_db)
+    with TestClient(app) as test_client:
+        proxy = test_client.get("/api/workspace/settings").json()["proxy"]
+    assert proxy == {
+        "available": True,
+        "count": 2,
+        "working": 1,
+        "used_by_web": False,
+    }
+
+
 # ---------------------------------------------------------------------------
 # read-only mode and safety
 # ---------------------------------------------------------------------------
@@ -1448,6 +1653,39 @@ def test_workspace_columns_roundtrip(client: TestClient, project_path: Path) -> 
     assert bad.status_code == 400
 
 
+def test_workspace_column_width_roundtrip(
+    client: TestClient, project_path: Path
+) -> None:
+    """Widths are persisted under the vendor ``WidthLeft/Right_*`` keys."""
+    saved = client.post(
+        "/api/workspace/column-width",
+        data={"tab": "results", "key": "P_N1", "width": "123"},
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["property"] == "WidthRight_P_N1"
+    payload = client.get("/api/workspace/columns", params={"tab": "results"}).json()
+    assert payload["widths"]["P_N1"] == 123
+    assert _property(project_path, "WidthRight_P_N1") == "123"
+
+    left = client.post(
+        "/api/workspace/column-width",
+        data={"tab": "clusters", "key": "name", "width": "250"},
+    )
+    assert left.status_code == 200, left.text
+    assert left.json()["property"] == "WidthLeft_Phrase"
+    assert _property(project_path, "WidthLeft_Phrase") == "250"
+    left_payload = client.get(
+        "/api/workspace/columns", params={"tab": "clusters"}
+    ).json()
+    assert left_payload["widths"]["name"] == 250
+
+    bad = client.post(
+        "/api/workspace/column-width",
+        data={"tab": "results", "key": "Bogus", "width": "100"},
+    )
+    assert bad.status_code == 400
+
+
 def test_workspace_column_operation_aggregates(client: TestClient, project_path: Path) -> None:
     """The per-column Σ dialog stores GrOper and aggregates group rows."""
     group_id, _name = _group_with_phrases(project_path)
@@ -1586,6 +1824,116 @@ def test_workspace_settings_json(client: TestClient, project_path: Path) -> None
     read = client.get("/api/workspace/settings").json()
     assert read["clustering"]["mode"] == "hard"
     assert read["properties"]["URLRelevantPage"] == "example.com"
+
+
+def test_workspace_autocheck_consumer(
+    client: TestClient,
+    project_path: Path,
+    settings_db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AutoCollect settings get a real consumer, Log row and SettingsDB copy."""
+    import datetime as dt
+
+    import keyassort.web.app as web_app
+    from keyassort import crypto
+    from keyassort.autocheck import WEEKDAYS
+    from keyassort.positions import PositionColumn, PositionStore
+
+    with KapProject(str(project_path), readonly=False) as project:
+        PositionStore(project).add_column(
+            PositionColumn(name="CPS_AUTO", url="https://target.example", top=10)
+        )
+    connection = sqlite3.connect(settings_db)
+    connection.execute(
+        "CREATE TABLE Params (ParamName TEXT NOT NULL PRIMARY KEY, ParamValue TEXT)"
+    )
+    connection.commit()
+    connection.close()
+
+    today = WEEKDAYS[dt.datetime.now().weekday()]
+    saved = client.post(
+        "/api/workspace/settings",
+        data={
+            "auto_collect": "1",
+            "auto_time": "00:00",
+            "weekdays": today,
+            "auto_columns": "CPS_AUTO",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["auto_columns"] == ["CPS_AUTO"]
+
+    connection = sqlite3.connect(project_path)
+    try:
+        rows = connection.execute(
+            "SELECT NameIn, TabId FROM AutoCollect"
+        ).fetchall()
+    finally:
+        connection.close()
+    assert [row[0] for row in rows] == ["CPS_AUTO"]
+    assert int(rows[0][1]) > 0
+
+    # Parameter<T>.SaveToDb mirrors the value into SettingsDB.Params.
+    connection = sqlite3.connect(settings_db)
+    try:
+        params = dict(connection.execute("SELECT ParamName, ParamValue FROM Params"))
+    finally:
+        connection.close()
+    assert crypto.decrypt_text(params["AutoCollectEnabled"]) == "1"
+    assert crypto.decrypt_text(params["AutoCollectTimeStart"]) == "01.01.2000 00:00:00"
+
+    auto = client.get("/api/workspace/settings").json()["autocheck"]
+    assert auto["settings"]["enabled"] is True
+    assert auto["settings"]["time"] == "00:00"
+    assert auto["settings"]["columns"] == ["CPS_AUTO"]
+    assert auto["schedule"]["due"] is True
+    assert "CPS_AUTO" in auto["available_columns"]
+
+    monkeypatch.setenv("XMLRIVER_URL", "http://example.invalid")
+    monkeypatch.setattr(
+        web_app.XmlRiverCollector,
+        "collect_serp",
+        lambda self, phrases, **kwargs: {},
+    )
+    first = client.post("/api/workspace/autocheck/run")
+    assert first.status_code == 200, first.text
+    assert first.json()["written"] > 0
+    connection = sqlite3.connect(project_path)
+    try:
+        log = connection.execute(
+            "SELECT Message FROM Log ORDER BY Id DESC LIMIT 1"
+        ).fetchone()
+        positions = connection.execute(
+            "SELECT COUNT(*) FROM Positions WHERE NameIn = 'CPS_AUTO'"
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert log is not None and "Автопроверка" in str(log[0])
+    assert int(positions) > 0
+
+    # PositionsDAL.PositionExists semantics: a same-day rerun writes nothing.
+    second = client.post("/api/workspace/autocheck/run", data={"force": "1"})
+    assert second.status_code == 200, second.text
+    assert second.json()["written"] == 0
+    assert second.json()["skipped"] > 0
+
+    client.post(
+        "/api/workspace/settings",
+        data={
+            "auto_collect": "0",
+            "auto_time": "00:00",
+            "weekdays": today,
+            "auto_columns": "CPS_AUTO",
+        },
+    )
+    refused = client.post("/api/workspace/autocheck/run")
+    assert refused.status_code == 400
+    assert "выключена" in refused.json()["error"]
+
+    forced = client.post("/api/workspace/autocheck/run", data={"force": "1"})
+    assert forced.status_code == 200, forced.text
+    assert forced.json()["written"] == 0
 
 
 def test_workspace_settings_clustering_extras(
@@ -1899,11 +2247,137 @@ def test_workspace_save_as_works_readonly(readonly_client: TestClient) -> None:
     assert 'filename="copy.kap"' in response.headers["content-disposition"]
 
 
+def test_workspace_new_project_creates_seeded_project(
+    client: TestClient, project_path: Path, tmp_path: Path
+) -> None:
+    """«Создать новый проект» writes the vendor seed and switches the server."""
+    target = tmp_path / "nested" / "fresh.kap"
+    target.parent.mkdir()
+    response = client.post(
+        "/api/workspace/new", data={"path": str(target), "overwrite": "0"}
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["ok"] is True
+    assert Path(payload["path"]) == target.resolve()
+
+    with KapProject(str(target), readonly=True) as project:
+        tables = project.connection.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table'"
+        ).fetchone()[0]
+        properties = project.connection.execute(
+            "SELECT count(*) FROM Properties"
+        ).fetchone()[0]
+        roots = project.tree("results")
+        assert tables == 21
+        assert properties == 24
+        assert [node.name for node in roots] == ["Новая категория"]
+
+    # The workspace now reads the new file, not the project the app started on.
+    tree = client.get("/api/workspace/tree", params={"tab": "results"})
+    assert tree.status_code == 200, tree.text
+    assert [node["name"] for node in tree.json()["nodes"]] == ["Новая категория"]
+    overview = client.get("/overview")
+    assert overview.status_code == 200
+    assert target.name in overview.text
+    assert project_path.name not in overview.text
+
+
+def test_workspace_new_project_relative_path(
+    client: TestClient, project_path: Path
+) -> None:
+    """A bare name lands in the directory of the currently open project."""
+    response = client.post("/api/workspace/new", data={"path": "sibling.kap"})
+    assert response.status_code == 200, response.text
+    target = project_path.parent / "sibling.kap"
+    assert target.is_file()
+    assert Path(response.json()["path"]) == target.resolve()
+
+
+def test_workspace_new_project_validates_path(
+    client: TestClient, project_path: Path, tmp_path: Path
+) -> None:
+    wrong_suffix = client.post(
+        "/api/workspace/new", data={"path": str(tmp_path / "not-a-project.txt")}
+    )
+    assert wrong_suffix.status_code == 400
+    assert not (tmp_path / "not-a-project.txt").exists()
+
+    missing_parent = client.post(
+        "/api/workspace/new", data={"path": str(tmp_path / "none" / "x.kap")}
+    )
+    assert missing_parent.status_code == 400
+    assert not (tmp_path / "none" / "x.kap").exists()
+
+    # The failed requests must not have switched the server off the project.
+    assert project_path.is_file()
+    assert client.get("/api/workspace/tree").status_code == 200
+
+
+def test_workspace_new_project_refuses_existing_without_overwrite(
+    client: TestClient, tmp_path: Path
+) -> None:
+    target = tmp_path / "exists.kap"
+    target.write_bytes(b"keep me")
+    response = client.post("/api/workspace/new", data={"path": str(target)})
+    assert response.status_code == 400
+    assert "error" in response.json()
+    assert target.read_bytes() == b"keep me"
+
+    overwritten = client.post(
+        "/api/workspace/new", data={"path": str(target), "overwrite": "1"}
+    )
+    assert overwritten.status_code == 200, overwritten.text
+    with KapProject(str(target), readonly=True) as project:
+        assert project.tree("results")[0].name == "Новая категория"
+
+
+def test_workspace_new_project_refused_when_readonly(
+    readonly_client: TestClient, tmp_path: Path
+) -> None:
+    target = tmp_path / "readonly.kap"
+    response = readonly_client.post("/api/workspace/new", data={"path": str(target)})
+    assert response.status_code == 403
+    assert "error" in response.json()
+    assert not target.exists()
+
+
 def test_workspace_dead_controls_removed_and_add_phrase_dialog(client: TestClient) -> None:
     body = client.get("/").text
     assert "data-columns-mode" not in body
     assert 'data-modal="add-phrase"' in body
     assert "data-add-phrase-group" in body
+
+
+def test_workspace_autocheck_ui_controls(client: TestClient) -> None:
+    body = client.get("/").text
+    assert "data-autocheck-columns" in body
+    assert "data-autocheck-status" in body
+    assert 'data-action="autocheck-run"' in body
+    assert 'data-settings-panel="autocheck"' in body
+    assert "SettingsDB.Params" in body
+
+
+def test_workspace_filter_state_is_persisted(client: TestClient) -> None:
+    body = client.get("/").text
+    assert "data-project=" in body
+    script = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.js"
+    ).read_text(encoding="utf-8")
+    assert "ka.filters:" in script
+    assert "function restoreFilters" in script
+    assert "saveFilterState(tab)" in script
+
+
+def test_workspace_column_width_ui_uses_properties(client: TestClient) -> None:
+    script = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.js"
+    ).read_text(encoding="utf-8")
+    assert "ka-col-resize" in script
+    assert "/api/workspace/column-width" in script
+    body = client.get("/").text
+    assert "data-proxy-count" in body
+    assert "нет демона" in body
 
 
 def test_workspace_js_wires_stub_actions() -> None:

@@ -5,7 +5,7 @@
 {% endblock %}
 {% block body_class %}workspace-body{% endblock %}
 {% block content %}
-<div class="ka-app" data-workspace data-readonly="{{ 'true' if readonly else 'false' }}">
+<div class="ka-app" data-workspace data-readonly="{{ 'true' if readonly else 'false' }}" data-project="{{ kap_path }}">
   <div class="ka-titlebar">
     <span class="ka-logo" aria-hidden="true">K</span>
     <span class="ka-title">KeyAssort <span class="ka-version">OSS</span></span>
@@ -17,6 +17,7 @@
     <div class="ka-menu" data-menu>
       <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Файл</button>
       <div class="ka-menu-list" role="menu">
+        <button type="button" role="menuitem" data-action="new-project" data-tip="Создать пустой проект и переключить рабочее место">Создать новый проект…</button>
         <a role="menuitem" href="/overview">Обзор проекта</a>
         <button type="button" role="menuitem" data-action="save-as" data-tip="Скачать копию проекта под новым именем">Сохранить проект как…</button>
         <span class="ka-menu-sep"></span>
@@ -91,8 +92,8 @@
 
   <div class="ka-ribbon" role="toolbar" aria-label="Лента команд" data-ribbon>
     <div class="ka-ribbon-edge">
-      <button type="button" class="ka-undo" data-action="undo" disabled data-tip="Отмена">↶</button>
-      <button type="button" class="ka-undo" data-action="redo" disabled data-tip="Повтор">↷</button>
+      <button type="button" class="ka-undo" data-action="undo" disabled data-tip="Отмена недоступна: в веб-слое нет стека команд">↶</button>
+      <button type="button" class="ka-undo" data-action="redo" disabled data-tip="Повтор недоступен: в веб-слое нет стека команд">↷</button>
     </div>
     <div class="ka-ribbon-group">
       <div class="ka-ribbon-buttons">
@@ -400,6 +401,24 @@
     </div>
   </div>
 
+  <div class="ka-overlay" data-modal="new-project" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-new-project-title">
+      <div class="ka-dialog-head"><span id="ka-new-project-title">Создать новый проект</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <label>Путь к файлу проекта (.kap)
+          <input type="text" data-new-project-path autocomplete="off" placeholder="C:\Проекты\Проект.kap или Проект.kap">
+        </label>
+        <label class="ka-check"><input type="checkbox" data-new-project-overwrite> Перезаписать существующий файл</label>
+        <p class="ka-hint">Относительный путь считается от папки текущего проекта. Новый файл получает полную схему KeyAssort и стартовые данные: 21 таблица, 24 свойства, корневая группа «Новая категория».</p>
+        <p class="ka-hint" data-new-project-result></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Отмена</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="new-project">Создать</button>
+      </div>
+    </div>
+  </div>
+
   <div class="ka-overlay" data-modal="add-phrase" hidden>
     <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-add-phrase-title">
       <div class="ka-dialog-head"><span id="ka-add-phrase-title">Новая фраза</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
@@ -554,11 +573,16 @@
             <label>Время проверки
               <input type="time" data-setting="autoCollectTime" value="00:00">
             </label>
-            <p class="ka-hint">Хранится в свойствах AutoCollect* проекта; планировщик — внешний (CLI).</p>
+            <div class="ka-setting-row">Столбцы позиций для проверки:</div>
+            <div class="ka-columns-list ka-autocheck-columns" data-autocheck-columns></div>
+            <p class="ka-hint" data-autocheck-status>Загрузка…</p>
+            <button type="button" class="ka-btn ka-btn-primary" data-action="autocheck-run">Проверить сейчас</button>
+            <p class="ka-hint">AutoCollect* пишутся в Properties проекта и в SettingsDB.Params — как Parameter.SaveToDb в оригинале. Фонового планировщика нет: кнопка запускает проверку, только если сегодня выбранный день и время уже наступило (для ручного запуска вне расписания есть API force=1). Потолок: нет демона/трея, как в Windows-версии.</p>
           </section>
           <section data-settings-panel="proxy" hidden>
-            <p class="ka-hint">Пул прокси пока не используется веб-интерфейсом: коллектор ходит напрямую.</p>
+            <p class="ka-hint">Веб-клиент ходит напрямую и не ротирует прокси. Оригинал хранит пул в глобальной SettingsDB (ProxyList); эта сборка его читает только для статуса.</p>
             <div class="ka-setting-row">Прокси: <strong data-proxy-value>Без прокси</strong></div>
+            <div class="ka-setting-row">Пул в SettingsDB: <strong data-proxy-count>0</strong></div>
             <div class="ka-setting-row">Провайдер: <strong>XMLRiver.com</strong></div>
           </section>
         </div>
@@ -719,6 +743,15 @@
       <div class="ka-dialog-head"><span id="ka-positions-import-title">Импорт позиций</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
         <label>Файл (.xlsx, .csv) <input type="file" accept=".xlsx,.xlsm,.csv" data-positions-file></label>
+        <div><button type="button" class="ka-btn" data-positions-inspect>Проверить файл</button></div>
+        <div data-positions-mapping hidden>
+          <p class="ka-hint">Столбец с фразой</p>
+          <div data-positions-phrase-options></div>
+          <p class="ka-hint">Столбцы позиций</p>
+          <div data-positions-column-options></div>
+          <label>Дата для столбцов без даты <input type="date" data-positions-default-date></label>
+          <p class="ka-hint">Отметьте хотя бы один столбец позиций. Если в заголовке столбца нет даты, укажите дату импорта.</p>
+        </div>
         <label>Столбец позиций <select data-positions-column-select></select></label>
         <label class="ka-check"><input type="checkbox" data-positions-new-toggle> Создать новый столбец</label>
         <div data-positions-new hidden>

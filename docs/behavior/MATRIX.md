@@ -207,11 +207,11 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | UI-03 | Tab strip | core | implemented | ui.md §tabs | `Tabs` CRUD, new tab starts empty, rename/delete | browser |
 | UI-04 | Column manager | core | implemented | ui.md §columns | `ColumnsSettingsByTabs` checklist + `Σ▾` quick toggle + per-column Σ/funnel (`GrOper`) | browser + oracle |
 | UI-05 | Colour palette | nice | implemented | ui.md §columns | `BackColor` 1..8 on clusters/phrases/rows | browser |
-| UI-06 | Filter operators | core | partial | ui.md §checklist | `Содержит`/`Не содержит`/`Состоит из`, word count, chip, reset; client-side over loaded rows | browser |
+| UI-06 | Filter operators | core | partial | ui.md §checklist | `Содержит`/`Не содержит`/`Состоит из`, word count, chip, reset; client-side over loaded rows; state persisted per project in `localStorage` | browser + static test |
 | UI-07 | Ribbon flyouts and collection | core | implemented | ui.md §checklist | suggestions/questions/Wordstat/SERP via XMLRiver; clear error offline | browser |
 | UI-08 | Row context menus | core | implemented | ui.md §checklist | add, rename, delete, copy, move, colour, show/hide | browser |
 | UI-09 | Settings dialog | nice | implemented | ui.md §dialogs | five sections; `Properties` + `localStorage` | browser |
-| UI-10 | Notifications and log | nice | implemented | ui.md §dialogs | session cards, `Log` table viewer, positions view | browser |
+| UI-10 | Notifications and log | nice | implemented | ui.md §dialogs | session cards + `SettingsDB.Notice` archive with viewed state; `Log` table viewer; positions view | unit + web tests |
 | UI-11 | Compare tops | core | implemented | ui.md §checklist | 2-10 phrases, exact error text, overlap table | browser |
 | UI-12 | Export and trash | core | implemented | ui.md §checklist | CSV/XLSX, selection export, delete flows | browser |
 
@@ -237,7 +237,7 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | STR-16 | Auto-rename group headers | nice | missing | structure.md §5 | — | open UI experiment |
 | STR-17 | Comment column | nice | partial | todo | — | — |
 | STR-18 | Column management | core | missing | structure.md §4 | `create_tab` copies `ColumnsSettingsByTabs` | partial |
-| STR-19 | Column width persistence | nice | not-applicable | todo | — | — |
+| STR-19 | Column width persistence | nice | implemented | ui.md §columns | `WidthLeft_*`/`WidthRight_*` via `POST /api/workspace/column-width`; header drag handle | unit + web tests |
 | STR-20 | Undo and redo | core | missing | todo | — | — |
 | STR-21 | Move and delete hotkeys | nice | not-applicable | todo | — | — |
 | STR-22 | Inline group rename | nice | implemented | structure.md §5 | `rename_group` | verified |

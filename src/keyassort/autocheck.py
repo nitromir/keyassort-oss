@@ -276,16 +276,18 @@ def validate_columns(conn: sqlite3.Connection, names: Iterable[str]) -> list[str
 
 
 def save_columns(conn: sqlite3.Connection, tab_id: int, names: Iterable[str]) -> list[str]:
-    """Replace the ``AutoCollect`` rows for one tab.
+    """Replace the ``AutoCollect`` column list.
 
-    The vendor table has no primary key, so the write is delete+insert for the
-    selected tab; rows of other tabs stay untouched.
+    The settings dialog exposes one project-wide list, while the vendor table
+    can carry a ``TabId`` per row.  Rewriting the whole table keeps the UI
+    honest: deselecting a column must remove it even if an older row came
+    from another tab.  The selected rows keep the resolved right-tab id.
     """
     selected = validate_columns(conn, names)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS AutoCollect (NameIn TEXT, TabId INTEGER)"
     )
-    conn.execute("DELETE FROM AutoCollect WHERE TabId = ?", (int(tab_id),))
+    conn.execute("DELETE FROM AutoCollect")
     conn.executemany(
         "INSERT INTO AutoCollect (NameIn, TabId) VALUES (?, ?)",
         [(name, int(tab_id)) for name in selected],

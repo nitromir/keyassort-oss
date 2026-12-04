@@ -158,3 +158,7 @@ def test_run_autocheck_writes_positions_log_and_skips_same_day(project) -> None:
             ),
             now=moment,
         )
+
+    # Clearing the list in the dialog must remove the AutoCollect rows.
+    autocheck.save_columns(project.connection, 2, [])
+    assert connection.execute("SELECT COUNT(*) FROM AutoCollect").fetchone()[0] == 0

@@ -90,8 +90,11 @@ tab 2 (right) and a disabled tab 3. The workspace implements:
 `ColumnsSettingsByTabs` backs the checklist (`IdTab`, `NameIn`, `Visible`,
 `Position`); `ColumnsSettings` supplies the labels. The workspace manager
 shows the 14 catalogue columns, the pane `Σ▾` dropdown toggles the same rows,
-and `POST /api/workspace/columns` persists the selection. The colour palette
-writes `BackColor` 1..8 on `Clusters`, `Phrases` or `ResTable`
+and `POST /api/workspace/columns` persists the selection. Widths use the
+vendor property names (`WidthLeft_Phrase`, `WidthRight_P_N1`, ...): each
+header has a drag handle and `POST /api/workspace/column-width` stores the
+value in `Properties`, so a reload restores it. The colour palette writes
+`BackColor` 1..8 on `Clusters`, `Phrases` or `ResTable`
 (`POST /api/workspace/color`), matching `GlobalParams.backColor1..8`.
 
 ### Per-column Σ and funnel (right pane)
@@ -112,7 +115,9 @@ payload carries the rolled-up `agg` values for every group.
 The funnel popup could not be driven in the oracle session (clicking it only
 selected the header cell). OSS implements a practical operator+value filter
 (`содержит`, `равно`, `больше`, `больше или равно`, `меньше`, `меньше или
-равно`) over the displayed cell value; it is session state, not persisted.
+равно`) over the displayed cell value. The vendor does not persist this
+session filter; ours stores it per project in browser `localStorage`
+together with the text/word-count filter, so a page reload keeps the view.
 
 
 ## Control checklist
@@ -167,14 +172,15 @@ selected the header cell). OSS implements a practical operator+value filter
       groups are filtered by name and loaded phrases by text.
 - [x] Column settings (`Σ▾`) and `Управление столбцами`, persisted in
       `ColumnsSettingsByTabs`; per-column Σ/funnel buttons in the right pane
-      with `GrOper` persistence and a session column filter.
+      with `GrOper` persistence and a per-project column filter kept in
+      `localStorage`.
 - [x] Colour palette dropdown and row context-menu swatches (`BackColor`).
 - [x] Add-to-export button (selection list + `Файл → Экспорт выделенного
       (*.csv)`) and trash/`−` delete.
 - [x] Pane status: `Фраз/групп`, `Собрано данных`, progress percentage,
       refresh/stop round buttons and zoom.
-- [x] Column headers, sorting (stored order), horizontal scroll, resizing is
-      fixed-width per column (documented gap).
+- [x] Column headers, sorting (stored order), horizontal scroll, drag-resize;
+      widths persist under the vendor `WidthLeft_*`/`WidthRight_*` keys.
 - [x] Row context menus: add, rename, delete, copy, move, colour,
       show/hide.
 - [x] Drag between panes and rows: group→group, phrase→group within the
@@ -225,22 +231,27 @@ selected the header cell). OSS implements a practical operator+value filter
    web UI filters the groups that are loaded and the phrase pages already
    fetched (`Показать ещё` loads more). Reason: phrase texts are encrypted and
    the public `KapProject.phrases` has no `idTab` filter; the workspace SQL
-   helper scans one group per request.
-2. **Column widths are fixed per column**, not persisted per tab. The
-   reference stores `WidthLeft_*`/`WidthRight_*` in `Properties`; our header
-   and rows share one grid template.
-3. **Undo/redo are disabled.** No command stack exists in the web layer.
-4. **Import is CLI-only.** The menu shows the reference items disabled with a
+   helper scans one group per request. The filter state itself is kept in
+   browser `localStorage` per project; the vendor does not store it in `.kap`.
+2. **Undo/redo are disabled.** The vendor has `UndoDAL`/`UndoRedoMain`, but the
+   web layer has no command stack; the toolbar buttons are disabled and say so.
+3. **Import is CLI-only.** The menu shows the reference items disabled with a
    tooltip; `Ручное добавление фраз` is wired.
-5. **`Key Collector` and `Позиций (*.xlsx)` exports** are not separate
+4. **`Key Collector` and `Позиций (*.xlsx)` exports** are not separate
    endpoints; Excel/CSV and the selection export are wired.
-6. **Collection requires XMLRiver credentials** (`XMLRIVER_URL` /
+5. **Collection requires XMLRiver credentials** (`XMLRIVER_URL` /
    `XMLRIVER_USER` / `XMLRIVER_KEY` or `OSS.XmlRiverUrl`). Without them the
-   flyout dialogs show the exact error instead of doing nothing.
-7. **Cluster write policy** is the additive visible-scope run
+   flyout dialogs show the exact error instead of doing nothing. The proxy
+   pool in `SettingsDB.ProxyList` is displayed for status but the web client
+   still collects directly.
+6. **Cluster write policy** is the additive visible-scope run
    (`apply_clusters(..., visible_scope=True)`); empty old cluster rows stay
    visible after a re-run, so the list can grow until the clustering agent
    changes the prune policy.
+7. **Autocheck has no daemon.** `autocheck.run_autocheck` is the explicit
+   consumer of the vendor `AutoCollect*` schedule; a browser cannot keep the
+   original timer alive, so the UI exposes `Проверить сейчас` and the API
+   accepts `force=1` for an out-of-schedule run.
 
 ## Verification (browser run, 2026-12-03, 1536x864)
 

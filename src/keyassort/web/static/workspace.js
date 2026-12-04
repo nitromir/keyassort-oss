@@ -15,7 +15,8 @@
   var MUTATING = [
     "cluster", "new-group", "rename", "delete", "remove", "add-phrase",
     "visibility", "color", "move", "save-columns", "settings", "clear-urls",
-    "collect", "replace", "export-list", "autocheck-run", "new-project"
+    "collect", "replace", "export-list", "autocheck-run", "new-project",
+    "open-project"
   ];
   var PALETTE = [
     "#fde2e2", "#fcefd2", "#fbf7c9", "#ddf3d8",
@@ -1640,6 +1641,55 @@
     }
   }
 
+  function openProjectDialog() {
+    var overlay = qs('[data-modal="open-project"]');
+    var input = qs("[data-open-project-path]", overlay);
+    var hint = qs("[data-open-project-result]", overlay);
+    input.value = "";
+    hint.textContent = "";
+    hint.style.color = "";
+    openModal("open-project");
+    setTimeout(function () { input.focus(); }, 0);
+  }
+
+  async function runOpenProjectDialog() {
+    var overlay = qs('[data-modal="open-project"]');
+    var input = qs("[data-open-project-path]", overlay);
+    var hint = qs("[data-open-project-result]", overlay);
+    var path = input.value.trim();
+    if (!path) {
+      hint.textContent = "Укажите путь к файлу проекта.";
+      hint.style.color = "#a5342a";
+      input.focus();
+      return;
+    }
+    var button = qs('[data-confirm="open-project"]', overlay);
+    button.disabled = true;
+    try {
+      var payload = await api("/api/workspace/open", {
+        method: "POST",
+        body: formData({ path: path })
+      });
+      overlay.hidden = true;
+      var full = String(payload.path || path);
+      var name = full.split(/[\\/]/).pop() || path;
+      var project = qs(".ka-project");
+      if (project) {
+        project.textContent = name;
+        project.title = full;
+      }
+      state.tabs.clusters.tabId = null;
+      state.tabs.results.tabId = null;
+      setStatus("Открыт проект: " + name);
+      await reloadBothTabs();
+    } catch (err) {
+      hint.textContent = err.message;
+      hint.style.color = "#a5342a";
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   function openMove() {
     var entries = state.multi.slice();
     if (!entries.length) return;
@@ -2102,6 +2152,15 @@
     qsa('[data-confirm="new-project"]').forEach(function (button) {
       button.addEventListener("click", runNewProjectDialog);
     });
+    qsa('[data-confirm="open-project"]').forEach(function (button) {
+      button.addEventListener("click", runOpenProjectDialog);
+    });
+    var openProjectInput = qs("[data-open-project-path]");
+    if (openProjectInput) {
+      openProjectInput.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") { event.preventDefault(); runOpenProjectDialog(); }
+      });
+    }
     var newProjectInput = qs("[data-new-project-path]");
     if (newProjectInput) {
       newProjectInput.addEventListener("keydown", function (event) {
@@ -2195,6 +2254,7 @@
     registerAction("about", function () { openModal("about"); });
     registerAction("help", function () { openModal("help"); });
     registerAction("new-project", function () { openNewProject(); });
+    registerAction("open-project", function () { openProjectDialog(); });
     registerAction("collapse-ribbon", function (source) {
       var ribbon = qs("[data-ribbon]");
       ribbon.classList.toggle("collapsed");

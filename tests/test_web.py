@@ -2395,6 +2395,62 @@ def test_workspace_new_project_refused_when_readonly(
     assert not target.exists()
 
 
+def test_workspace_open_project_switches_server(
+    client: TestClient, tmp_path: Path
+) -> None:
+    """«Открыть проект» validates an existing .kap and repoints the server."""
+    target = tmp_path / "other.kap"
+    KapProject.create(target).close()
+    response = client.post("/api/workspace/open", data={"path": str(target)})
+    assert response.status_code == 200, response.text
+    assert Path(response.json()["path"]) == target.resolve()
+
+    tree = client.get("/api/workspace/tree", params={"tab": "results"})
+    assert tree.status_code == 200, tree.text
+    assert [node["name"] for node in tree.json()["nodes"]] == ["Новая категория"]
+    overview = client.get("/overview")
+    assert overview.status_code == 200
+    assert target.name in overview.text
+
+
+def test_workspace_open_project_rejects_bad_files(
+    client: TestClient, project_path: Path, tmp_path: Path
+) -> None:
+    wrong_suffix = client.post(
+        "/api/workspace/open", data={"path": str(tmp_path / "not-a-project.txt")}
+    )
+    assert wrong_suffix.status_code == 400
+
+    missing = client.post(
+        "/api/workspace/open", data={"path": str(tmp_path / "missing.kap")}
+    )
+    assert missing.status_code == 400
+
+    foreign = tmp_path / "foreign.kap"
+    foreign.write_bytes(b"not a database")
+    not_a_project = client.post(
+        "/api/workspace/open", data={"path": str(foreign)}
+    )
+    assert not_a_project.status_code == 400
+    assert "error" in not_a_project.json()
+
+    # Failed opens must not have switched the server off the current project.
+    tree = client.get("/api/workspace/tree", params={"tab": "results"})
+    assert tree.status_code == 200, tree.text
+    overview = client.get("/overview")
+    assert project_path.name in overview.text
+
+
+def test_workspace_open_project_refused_when_readonly(
+    readonly_client: TestClient, tmp_path: Path
+) -> None:
+    target = tmp_path / "readonly-open.kap"
+    KapProject.create(target).close()
+    response = readonly_client.post("/api/workspace/open", data={"path": str(target)})
+    assert response.status_code == 403
+    assert "error" in response.json()
+
+
 def test_workspace_dead_controls_removed_and_add_phrase_dialog(client: TestClient) -> None:
     body = client.get("/").text
     assert "data-columns-mode" not in body

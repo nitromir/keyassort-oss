@@ -209,7 +209,8 @@
   border: 1px solid #bfbfbf;
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.18);
 }
-.ka-menu.open .ka-menu-list { display: block; }
+/* Only the list owned by the opened menu; nested submenus open on hover. */
+.ka-menu.open > .ka-menu-list { display: block; }
 .ka-menu-list a, .ka-menu-list button {
   display: block;
   width: 100%;

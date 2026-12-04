@@ -139,13 +139,17 @@ together with the text/word-count filter, so a page reload keeps the view.
 - [x] Undo/redo buttons present and disabled (no undo stack in the web app;
       the reference shows them disabled in the observed project).
 - [x] Toolbar collapse/expand chevron.
-- [x] Menu `Файл`: overview, save-as (streams a consistent SQLite copy),
-      import submenu (position history maps the dated file columns onto an
-      existing `CPS_*` column; a new column is an explicit opt-in), export
-      submenu (positions `.xlsx`), recent projects, exit. `ka new` creates
-      a vendor-schema project from the CLI; the web UI opens one project per
-      server. Items whose backend is CLI-only are disabled with a tooltip
-      naming the reason.
+- [x] Menu `Файл` mirrors the reference: `Создать новый проект`, `Открыть
+      проект` (validates and switches the server onto an existing `.kap`),
+      `Сохранить проект как…` (streams a consistent SQLite copy), import
+      submenu (position history maps the dated file columns onto an existing
+      `CPS_*` column; a new column is an explicit opt-in), export submenu
+      (positions `.xlsx`), `Последние проекты`, `Выход`. Nested submenus open
+      on hover only; the top-level list is scoped with a direct-child rule so
+      they no longer overlap. `ka new` creates a vendor-schema project from
+      the CLI. Items whose backend is CLI-only are disabled with a tooltip
+      naming the reason. The separate `/overview` page is linked from the
+      site navigation, not from this menu.
 - [x] Menu `Сервис`: clear URLs, notifications, positions (prune with a
       "Будет удалено строк: N" preview), log, settings. `Проверка позиций`
       in the SERP flyout checks several columns in one run and takes each

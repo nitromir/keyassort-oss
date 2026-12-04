@@ -17,12 +17,12 @@
     <div class="ka-menu" data-menu>
       <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Файл</button>
       <div class="ka-menu-list" role="menu">
-        <button type="button" role="menuitem" data-action="new-project" data-tip="Создать пустой проект и переключить рабочее место">Создать новый проект…</button>
-        <a role="menuitem" href="/overview">Обзор проекта</a>
+        <button type="button" role="menuitem" data-action="new-project" data-tip="Создать пустой проект и переключить рабочее место">Создать новый проект</button>
+        <button type="button" role="menuitem" data-action="open-project" data-tip="Открыть существующий проект .kap">Открыть проект</button>
         <button type="button" role="menuitem" data-action="save-as" data-tip="Скачать копию проекта под новым именем">Сохранить проект как…</button>
         <span class="ka-menu-sep"></span>
         <div class="ka-menu-sub">
-          <button type="button" role="menuitem" aria-haspopup="true">Импорт ▸</button>
+          <button type="button" role="menuitem" aria-haspopup="true">Импорт</button>
           <div class="ka-menu-list" role="menu">
             <button type="button" role="menuitem" disabled data-tip="Импорт xlsx/csv выполняется через CLI">Файл с параметрами (*.xlsx, *.csv)</button>
             <button type="button" role="menuitem" disabled data-tip="Импорт xlsx/csv выполняется через CLI">С данными о поисковой выдаче (*.xlsx, *.csv)</button>
@@ -35,7 +35,7 @@
           </div>
         </div>
         <div class="ka-menu-sub">
-          <button type="button" role="menuitem" aria-haspopup="true">Экспорт ( из правой части ) ▸</button>
+          <button type="button" role="menuitem" aria-haspopup="true">Экспорт ( из правой части )</button>
           <div class="ka-menu-list" role="menu">
             <a role="menuitem" href="/export.xlsx">Excel (*.xlsx)</a>
             <button type="button" role="menuitem" disabled data-tip="Экспорт Key Collector не реализован в веб-интерфейсе">Key Collector</button>
@@ -46,7 +46,7 @@
           </div>
         </div>
         <div class="ka-menu-sub">
-          <button type="button" role="menuitem" aria-haspopup="true">Последние проекты ▸</button>
+          <button type="button" role="menuitem" aria-haspopup="true">Последние проекты</button>
           <div class="ka-menu-list" role="menu">
             <button type="button" role="menuitem" data-action="refresh" title="{{ kap_path }}">{{ kap_name }}</button>
           </div>
@@ -415,6 +415,23 @@
       <div class="ka-dialog-foot">
         <button type="button" class="ka-btn" data-close>Отмена</button>
         <button type="button" class="ka-btn ka-btn-primary" data-confirm="new-project">Создать</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="open-project" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-open-project-title">
+      <div class="ka-dialog-head"><span id="ka-open-project-title">Открыть проект</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <label>Путь к файлу проекта (.kap)
+          <input type="text" data-open-project-path autocomplete="off" placeholder="C:\Проекты\Проект.kap или Проект.kap">
+        </label>
+        <p class="ka-hint">Относительный путь считается от папки текущего проекта. Файл должен быть проектом KeyAssort.</p>
+        <p class="ka-hint" data-open-project-result></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Отмена</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="open-project">Открыть</button>
       </div>
     </div>
   </div>

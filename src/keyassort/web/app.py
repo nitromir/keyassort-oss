@@ -1963,6 +1963,34 @@ def create_app(
         request.app.state.kap_path = target
         return {"ok": True, "path": str(target)}
 
+    @app.post("/api/workspace/open", dependencies=writable)
+    def workspace_open(request: Request, path: str = Form(...)):
+        """Open an existing project and switch the server onto it.
+
+        Mirrors the oracle's «Открыть проект»: the path is absolute or
+        relative to the current project's directory.  The file is validated
+        by opening it read-only (the constructor rejects databases without
+        the vendor tables) before ``app.state.kap_path`` is repointed.
+        """
+        raw = path.strip().strip('"')
+        if not raw:
+            raise WebError("Укажите путь к проекту", 400)
+        target = Path(raw).expanduser()
+        if not target.is_absolute():
+            target = request.app.state.kap_path.parent / target
+        target = target.resolve()
+        if target.suffix.lower() != ".kap":
+            raise WebError("Файл проекта должен иметь расширение .kap", 400)
+        if not target.is_file():
+            raise WebError(f"Файл не найден: {target}", 400)
+        try:
+            with _open(target, readonly=True):
+                pass
+        except _CORE_ERRORS as exc:
+            raise WebError(_error_text(exc), 400) from exc
+        request.app.state.kap_path = target
+        return {"ok": True, "path": str(target)}
+
     @app.post("/api/workspace/visibility", dependencies=writable)
     def workspace_visibility(
         request: Request,

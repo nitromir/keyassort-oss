@@ -75,14 +75,18 @@ class NicheAnalysis:
     ) -> list[tuple[str, int, int]]:
         """Return ``(origin, mentions, phrase_count)`` for frequent sites.
 
-        ``origin`` is the vendor's site key, ``scheme://host`` (for example
-        ``https://play.google.com``).  KeyAssort groups by that key, so the
-        same host over http and https is two rows; see the module notes.
+        ``origin`` is the vendor's site key, ``Protocol || '://' || Host``
+        (for example ``https://play.google.com``), preserved exactly as stored
+        by the original query.  KeyAssort groups by that key, so the same host
+        over http and https is two rows; see the module notes.
 
         Args:
             min_occurrences: Minimum number of SERP mentions (default 10, as
                 KeyAssort only shows sites encountered 10 or more times).
-            limit: Maximum number of sites; ``0`` or negative means no limit.
+                Counts are filtered by ``s.Disabled = 0`` only; phrase
+                visibility flags do not participate, matching the original.
+            limit: Maximum number of sites; ``0`` or negative means no limit
+                (the original window has no LIMIT).
             engine: Optional ``"yandex"`` or ``"google"`` filter.  ``None``
                 counts both engines, matching a combined view.
             cluster_id: Optional ``Clusters.Id``; the whole cluster subtree is
@@ -98,10 +102,10 @@ class NicheAnalysis:
         conn = self._connection()
         if not (db.table_exists(conn, "SprUrls") and db.table_exists(conn, "UrlsAll")):
             return []
-        joins = ["JOIN UrlsAll u ON u.id = s.id_url"]
-        where = ["s.Disabled = 0", "u.host <> ''", "instr(u.url, '://') > 0"]
         params: list[Any] = []
         cte = ""
+        scope_join = ""
+        scope_where = ""
         if group_id is not None:
             if not db.table_exists(conn, "ResTable"):
                 return []
@@ -114,8 +118,8 @@ class NicheAnalysis:
                 ") "
             )
             params.append(int(group_id))
-            where.append(
-                "EXISTS (SELECT 1 FROM ResTable leaf "
+            scope_where = (
+                " AND EXISTS (SELECT 1 FROM ResTable leaf "
                 "JOIN subtree ON subtree.id = leaf.parentID "
                 "WHERE leaf.PhraseID = s.id_phrase AND leaf.isGroup = 0)"
             )
@@ -130,27 +134,42 @@ class NicheAnalysis:
                 ") "
             )
             params.append(int(cluster_id))
-            joins.append("JOIN Phrases p ON p.Id = s.id_phrase")
-            where.append("p.Cluster IN (SELECT id FROM tree)")
-        if engine is not None:
-            where.append("s.SearchSystem = ?")
-            params.append(_engine_id(engine))
+            scope_join = " JOIN Phrases p ON p.Id = s.id_phrase"
+            scope_where = " AND p.Cluster IN (SELECT id FROM tree)"
+        engine_id = _engine_id(engine) if engine is not None else None
+        engine_where = " AND s.SearchSystem = ?" if engine_id is not None else ""
+        minimum = max(1, int(min_occurrences))
+        key = "u.Protocol || '://' || u.Host"
+        # Mirrors the original CreateTreeForAll SQL: the threshold branch feeds
+        # site mentions, the phrase branch only adds distinct phrase counts for
+        # those sites (the outer SUM(cnt) > 0 drops the phrase-only rows).
         sql = (
             cte
-            + "SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) "
-            "AS origin, count(*) AS mentions, "
-            "count(DISTINCT s.id_phrase) AS phrases FROM SprUrls s "
-            + " ".join(joins)
-            + f" WHERE {' AND '.join(where)} "
-            "GROUP BY origin HAVING mentions >= ? "
-            "ORDER BY mentions DESC, origin"
+            + "SELECT url, SUM(cnt) AS mentions, SUM(cntTOP) AS phrases FROM ("
+            "  SELECT " + key + " AS url, COUNT(*) AS cnt, 0 AS cntTOP"
+            "  FROM UrlsAll u JOIN SprUrls s ON s.id_url = u.id" + scope_join +
+            "  WHERE s.Disabled = 0 AND u.Protocol != ''" + engine_where + scope_where +
+            "  GROUP BY u.Protocol, u.Host HAVING COUNT(*) >= ?"
+            "  UNION ALL"
+            "  SELECT url, 0, COUNT(*) FROM ("
+            "    SELECT MIN(s.id_phrase) AS id, " + key + " AS url, s.id_phrase"
+            "    FROM UrlsAll u JOIN SprUrls s ON s.id_url = u.id" + scope_join +
+            "    WHERE s.Disabled = 0 AND u.Protocol != ''" + engine_where + scope_where +
+            "    GROUP BY u.Protocol, u.Host, s.id_phrase"
+            "  ) tt GROUP BY url"
+            ") a GROUP BY url HAVING SUM(cnt) > 0 "
+            "ORDER BY SUM(cnt) DESC, url"
         )
-        params.append(max(1, int(min_occurrences)))
+        if engine_id is not None:
+            params.append(engine_id)
+        params.append(minimum)
+        if engine_id is not None:
+            params.append(engine_id)
         if limit and int(limit) > 0:
             sql += " LIMIT ?"
             params.append(int(limit))
         return [
-            (str(row["origin"]), int(row["mentions"]), int(row["phrases"]))
+            (str(row["url"]), int(row["mentions"]), int(row["phrases"]))
             for row in conn.execute(sql, params)
         ]
 

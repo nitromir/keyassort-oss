@@ -42,7 +42,7 @@
       {% for host, mentions, phrases in rows %}
       <tr>
         <td class="mono">{{ loop.index }}</td>
-        <td><a href="https://{{ host }}" target="_blank" rel="noopener">{{ host }}</a></td>
+        <td><a href="{{ host }}" target="_blank" rel="noopener">{{ host }}</a></td>
         <td class="mono">{{ mentions|num }}</td>
         <td class="mono">{{ phrases|num }}</td>
       </tr>

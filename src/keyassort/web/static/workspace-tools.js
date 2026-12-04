@@ -816,6 +816,8 @@
   /* --- top thematic sites ---------------------------------------------- */
 
   var topicsEngine = "google";
+  var topicsRows = [];
+  var topicsSort = null;
 
   function topicsScopeFor(tab, selected) {
     if (selected.kind !== "group" && selected.kind !== "phrase") return null;
@@ -842,7 +844,23 @@
     });
   }
 
+  function sortedTopics() {
+    var rows = topicsRows.slice();
+    if (!topicsSort) return rows;
+    var key = topicsSort.key;
+    var dir = topicsSort.dir;
+    rows.sort(function (a, b) {
+      var av = key === 1 ? String(a.url || "").toLowerCase() : Number(a[key === 2 ? "mentions" : "phrases"]);
+      var bv = key === 1 ? String(b.url || "").toLowerCase() : Number(b[key === 2 ? "mentions" : "phrases"]);
+      if (av < bv) return -1 * dir;
+      if (av > bv) return 1 * dir;
+      return 0;
+    });
+    return rows;
+  }
+
   function renderTopics(host, rows) {
+    topicsRows = rows.slice();
     host.textContent = "";
     if (!rows.length) {
       host.appendChild(el("p", "ka-hint", "Нет сайтов."));
@@ -854,12 +872,27 @@
     ["№", "URL", "Упоминаний в ТОП", "Запросов в ТОП"].forEach(function (label, index) {
       var th = el("th", "", label);
       if (index > 1) th.style.textAlign = "right";
+      if (index > 0) {
+        th.style.cursor = "pointer";
+        th.dataset.topicsSort = String(index);
+        if (topicsSort && topicsSort.key === index) {
+          th.appendChild(el("span", "ka-topics-sort", topicsSort.dir > 0 ? " ▲" : " ▼"));
+        }
+        th.addEventListener("click", function () {
+          if (topicsSort && topicsSort.key === index) {
+            topicsSort.dir = -topicsSort.dir;
+          } else {
+            topicsSort = { key: index, dir: 1 };
+          }
+          renderTopics(host, topicsRows);
+        });
+      }
       headRow.appendChild(th);
     });
     head.appendChild(headRow);
     table.appendChild(head);
     var body = el("tbody", "");
-    rows.forEach(function (row, index) {
+    sortedTopics().forEach(function (row, index) {
       var tr = el("tr", "");
       tr.appendChild(el("td", "ka-topics-num", String(index + 1)));
       var cell = el("td", "");
@@ -894,7 +927,6 @@
     // The original project-wide window only shows sites with 10+ mentions.
     // A cluster/group holds few phrases, so its tree keeps every site.
     params.set("min_occurrences", scoped ? "1" : "10");
-    params.set("limit", "10000");
     if (scoped) params.set(parts[0] === "group" ? "group_id" : "cluster_id", parts[1]);
     try {
       var payload = await api("/api/workspace/topics?" + params.toString());
@@ -912,7 +944,8 @@
   function openTopics() {
     var scope = qs("[data-topics-scope]");
     var selectedScope = topicsScope();
-    topicsEngine = "google";
+    topicsEngine = state.engine === "yandex" ? "yandex" : "google";
+    topicsSort = null;
     scope.textContent = "";
     var all = el("option", "", "Весь проект");
     all.value = "";
@@ -924,9 +957,9 @@
       option.value = selectedScope.kind + ":" + selectedScope.id;
       scope.appendChild(option);
     }
-    // Scoped view is what the user asks for after clicking a group; the
-    // project-wide list stays one dropdown step away and matches the oracle.
-    scope.value = selectedScope ? selectedScope.kind + ":" + selectedScope.id : "";
+    // The oracle ribbon button always builds the project-wide list; the
+    // selected cluster/group stays available as an explicit scope option.
+    scope.value = "";
     scope.disabled = !selectedScope;
     updateTopicsEngines();
     KA.openModal("topics");

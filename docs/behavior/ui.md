@@ -164,14 +164,16 @@ selected the header cell). OSS implements a practical operator+value filter
 - [x] `Неявные дубли` (scope, exact word form, exclusion list).
 - [x] `Стоп-слова` (list, scope, word-form dependency).
 - [x] `Топ тематики` `frmTop` popup: Yandex/Google tabs, columns
-      `№ / URL / Упоминаний в ТОП / Запросов в ТОП`. The whole-project scope
-      uses the oracle threshold of 10 mentions and reproduces
-      `play.google.com 238/105` (`CreateTreeForAll`). When a cluster or
-      right-pane group is selected, the popup opens scoped to it and keeps
-      every site, because a subtree of 2-15 phrases can never reach 10
-      mentions (`CreateTreeTop`, `UrlTreeKind`; API parameters `cluster_id` /
-      `group_id`, subtrees included). `Весь проект` in the scope selector
-      switches back to the global list.
+      `№ / URL / Упоминаний в ТОП / Запросов в ТОП`; headers sort on click.
+      The ribbon button always builds the project-wide list like the oracle
+      (`CreateTreeForAll`: `Protocol || '://' || Host`, `Disabled = 0`,
+      threshold `COUNT(*) >= 10`, no LIMIT) and reproduces
+      `play.google.com 238/105`. A selected cluster or right-pane group is
+      offered as an explicit `Область` option (extension: the oracle builds a
+      separate URL-tree window for `UrlTreeKind` cluster/group via
+      `CreateTreeTop`). Scoped mode keeps every site, because a subtree of
+      2-15 phrases cannot reach 10 mentions; API parameters `cluster_id` /
+      `group_id` include subtrees.
 - [x] `Сравнить топы`.
 - [x] `О программе`.
 - [x] Notifications stack (session cards, dismissible; `Сервис →

@@ -2695,7 +2695,7 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         group_id: int | None = None,
         engine: str = "google",
         min_occurrences: int = 10,
-        limit: int = 100,
+        limit: int = 0,
     ):
         """Top thematic sites for the workspace popup.
 
@@ -2707,7 +2707,8 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         """
         selected = engine if engine in ("yandex", "google") else "google"
         minimum = max(1, min(int(min_occurrences or 10), 100_000))
-        maximum = max(1, min(int(limit or 100), 10_000))
+        # The original popup has no LIMIT; 0 keeps the full list.
+        maximum = max(0, min(int(limit or 0), 100_000))
         with _open(request.app.state.kap_path, readonly=True) as project:
             rows = NicheAnalysis(project).top_thematic(
                 minimum,

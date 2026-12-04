@@ -396,12 +396,12 @@ def test_workspace_topics_api(client: TestClient, project_path: Path) -> None:
             "  UNION ALL"
             "  SELECT c.Id FROM Clusters c JOIN tree t ON c.ParentID = t.id"
             ") "
-            "SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) AS origin, "
+            "SELECT u.Protocol || '://' || u.Host AS origin, "
             "count(*) AS mentions, count(DISTINCT s.id_phrase) AS phrases "
             "FROM SprUrls s JOIN UrlsAll u ON u.id = s.id_url "
             "JOIN Phrases p ON p.Id = s.id_phrase "
-            "WHERE p.Cluster IN (SELECT id FROM tree) AND s.Disabled = 0 AND u.host <> '' "
-            "AND instr(u.url, '://') > 0 AND s.SearchSystem = 2 "
+            "WHERE p.Cluster IN (SELECT id FROM tree) AND s.Disabled = 0 "
+            "AND u.Protocol != '' AND s.SearchSystem = 2 "
             "GROUP BY origin HAVING mentions >= 10 "
             "ORDER BY mentions DESC, origin LIMIT 1",
             (cluster_a,),
@@ -421,21 +421,21 @@ def test_workspace_topics_api(client: TestClient, project_path: Path) -> None:
             "  SELECT r.id FROM ResTable r JOIN subtree s ON r.parentID = s.id"
             "  WHERE r.isGroup = 1"
             ") "
-            "SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) AS origin, "
+            "SELECT u.Protocol || '://' || u.Host AS origin, "
             "count(*) AS mentions, count(DISTINCT s.id_phrase) AS phrases "
             "FROM SprUrls s JOIN UrlsAll u ON u.id = s.id_url "
             "WHERE EXISTS (SELECT 1 FROM ResTable leaf JOIN subtree ON subtree.id = leaf.parentID "
             "WHERE leaf.PhraseID = s.id_phrase AND leaf.isGroup = 0) "
-            "AND s.Disabled = 0 AND u.host <> '' AND instr(u.url, '://') > 0 "
+            "AND s.Disabled = 0 AND u.Protocol != '' "
             "AND s.SearchSystem = 2 "
             "GROUP BY origin HAVING mentions >= 1 "
             "ORDER BY mentions DESC, origin LIMIT 1",
             (group_id,),
         ).fetchone()
         global_expected = conn.execute(
-            "SELECT lower(substr(u.url, 1, instr(u.url, '://') + 2)) || lower(u.host) AS origin "
+            "SELECT u.Protocol || '://' || u.Host AS origin "
             "FROM SprUrls s JOIN UrlsAll u ON u.id = s.id_url "
-            "WHERE s.Disabled = 0 AND u.host <> '' AND instr(u.url, '://') > 0 "
+            "WHERE s.Disabled = 0 AND u.Protocol != '' "
             "AND s.SearchSystem = 2 GROUP BY origin HAVING count(*) >= 10 "
             "ORDER BY count(*) DESC, origin LIMIT 1"
         ).fetchone()

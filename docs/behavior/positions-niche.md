@@ -141,7 +141,12 @@ Verified against the vendor import samples and the RE/differential run:
   `PositionsDAL.AddNewPositions` writes only `Positions`; `ImportedPosition`
   has no URL fields, so `RelevantURL`, `Phrases.TargetURLId`,
   `idUrlRelevantPage_*` and `UrlsAll` are not written. `PositionStore
-  .import_history` now delegates to the same function. Whether the wizard
+  .import_history` now delegates to the same function. The web modal
+  reproduces the mapping step: `POST /api/workspace/positions/inspect`
+  returns the file columns (letter, header, first-row sample, suggested
+  phrase/date columns), then `phrase_column`/`position_columns` are sent on
+  import. A mapped column without a dated header needs an explicit
+  `default_date`; the backend never invents today's date. Whether the wizard
   creates unknown phrases is still unconfirmed; ours creates them as
   ungrouped `Phrases` rows.
 - `add_column`/`duplicate_column` register the column where the vendor does:
@@ -196,7 +201,11 @@ Verified against the vendor import samples and the RE/differential run:
 - `Сравнить топы` (2-10 phrases, color-coded overlaps) is read-only and not
   implemented as a data function; the phrase TOP (`top_urls_for_phrase`) is
   covered by the reference-project test.
-- POS-01 (collection), POS-07 (scheduled auto-check) remain out of scope.
+- POS-07: the schedule values are consumed by `autocheck.run_autocheck` and
+  the explicit `Проверить сейчас` action; there is no background daemon
+  (the vendor timer/thread design is hidden by ILProtector, and a web
+  process should not invent it). `AutoCollect`/`Properties` are written
+  exactly like the vendor.
 
 ## 4. Live position check (2026-12-03)
 

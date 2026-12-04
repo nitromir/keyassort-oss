@@ -43,7 +43,7 @@
 - [x] 4.4 CLI `--clear` с точной семантикой «Да» — коммит 7bf249d
 - [x] 4.5 Параметры: data-type override (`ParamType`), clear-append (`IsRemoveOld`) — 6d5c955
 - [x] 4.6 Тесты (test_group_ops/test_params_settings, 134 зелёные) + node --check + ruff — 6d5c955
-- [ ] 4.7 Smoke UI — делает контролёр в финале
+- [x] 4.7 Smoke UI 8777: 0 console-ошибок, modeless-find, scope left/right/both, режимы сбора, export-меню — контролёр 2026-12-05
 
 ## 5. Батч 5 — Import-formats (spec: import-formats)
 
@@ -59,7 +59,7 @@
 ## 6. Контроль и финал (spec: test-reference-policy)
 
 - [x] 6.1 Дифф-отчёт по инциденту autosave `vikna-apk/**/bozzone.kap` (только отчёт, файл не трогать) — готово: `D:/Temp/ka-ui-test/specs/INCIDENT-autosave-bozzone.md`
-- [ ] 6.2 Тест-политика референсов: тест checksum исходников, fallback-лог в `conftest.py`, запрет записи в исходники (tests/conftest.py, tests)
-- [ ] 6.3 Синхронизация `docs/behavior/ui.md` со всеми изменениями
-- [ ] 6.4 Полный `pytest` с tee-логом (бюджет ~2x, стоп при краше/зависании), `ruff check .`, `node --check` всех правленых JS
-- [ ] 6.5 Commit по каждому батчу + `git push origin main` (делает контролёр после ревью каждого батча)
+- [x] 6.2 Тест-политика референсов: `tests/test_reference_policy.py` (sha256 исходников, frozen-приоритет), fallback-warning в `conftest.py` — eda7d41
+- [x] 6.3 `docs/behavior/ui.md`: секция волны + 4 новых known-divergence — eda7d41
+- [x] 6.4 Полный suite: 617 тестов, 0 фейлов (лог `D:/Temp/ka-ui-test/pytest-full-final2.log`), ruff чист, node --check всех JS — плюс фикс тайм-бага `check(now=moment)` — eda7d41
+- [x] 6.5 Коммиты по батчам + push: ae0d1cd, 97d5983, 7bf249d, 21a5e48, a12af6d, 281175d, eddfe7d, 6d5c955, eda7d41

@@ -10,14 +10,16 @@ from __future__ import annotations
 import csv
 import io
 from pathlib import Path
-from typing import Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 __all__ = [
     "ImportFileError",
     "detect_format",
+    "inspect_param_file",
     "iter_phrases_csv",
     "iter_phrases_xlsx",
     "normalize_phrases",
+    "read_param_rows",
     "read_phrases",
     "resolve_column",
 ]
@@ -25,6 +27,44 @@ __all__ = [
 
 class ImportFileError(ValueError):
     """Raised when an import file cannot be parsed."""
+
+
+#: Сколько непустых ячеек смотреть при определении типа колонки.
+_TYPE_SAMPLE_ROWS = 50
+
+#: Заголовки, которые предлагаются как столбец фразы.
+_PHRASE_HEADERS = frozenset(
+    {
+        "phrase",
+        "phrases",
+        "keyword",
+        "keywords",
+        "key",
+        "фраза",
+        "фразы",
+        "запрос",
+        "ключ",
+        "ключевое слово",
+        "ключевые слова",
+        "ключевая фраза",
+        "поисковый запрос",
+    }
+)
+
+#: Заголовки, которые предлагаются как столбец структуры.
+_STRUCTURE_HEADERS = frozenset(
+    {
+        "structure",
+        "path",
+        "category",
+        "group",
+        "структура",
+        "структура сайта",
+        "путь",
+        "категория",
+        "группа",
+    }
+)
 
 
 _FORMAT_ALIASES = {
@@ -105,6 +145,7 @@ def iter_phrases_csv(
     column: str | int = 0,
     delimiter: str | None = None,
     encoding: str = "utf-8-sig",
+    header: bool | None = None,
 ) -> Iterator[str]:
     """Yield phrase candidates from a CSV/TSV file, in file order.
 
@@ -113,6 +154,8 @@ def iter_phrases_csv(
         column: Zero-based index or header name of the phrase column.
         delimiter: Field delimiter; sniffed when ``None``.
         encoding: Text encoding, ``utf-8-sig`` by default so BOM files work.
+        header: ``True`` — первая строка всегда шапка; ``False`` — никогда;
+            ``None`` — старая эвристика по тексту первой строки.
 
     Yields:
         Non-empty, stripped phrase strings (duplicates are not removed here).
@@ -137,8 +180,8 @@ def iter_phrases_csv(
                     continue
                 if index is None:
                     index = resolve_column(column, row)
-                    if isinstance(column, str) or (
-                        row_number == 0 and _looks_like_header(row)
+                    if header is True or isinstance(column, str) or (
+                        header is None and row_number == 0 and _looks_like_header(row)
                     ):
                         continue  # the row we resolved against is the header
                 if index >= len(row):
@@ -154,6 +197,7 @@ def iter_phrases_xlsx(
     path: str | Path,
     column: str | int = 0,
     sheet: str | None = None,
+    header: bool | None = None,
 ) -> Iterator[str]:
     """Yield phrase candidates from an XLSX workbook, in sheet order.
 
@@ -161,6 +205,8 @@ def iter_phrases_xlsx(
         path: Workbook path.
         column: Zero-based index or header name of the phrase column.
         sheet: Sheet name; the active sheet is used when ``None``.
+        header: ``True`` — первая строка всегда шапка; ``False`` — никогда;
+            ``None`` — старая эвристика по тексту первой строки.
 
     Yields:
         Non-empty, stripped phrase strings.
@@ -187,8 +233,8 @@ def iter_phrases_xlsx(
             values = ["" if cell is None else str(cell) for cell in row]
             if index is None:
                 index = resolve_column(column, values)
-                if isinstance(column, str) or (
-                    row_number == 0 and _looks_like_header(values)
+                if header is True or isinstance(column, str) or (
+                    header is None and row_number == 0 and _looks_like_header(values)
                 ):
                     continue  # the row we resolved against is the header
             if index >= len(row):
@@ -222,6 +268,7 @@ def read_phrases(
     sheet: str | None = None,
     delimiter: str | None = None,
     encoding: str = "utf-8-sig",
+    header: bool | None = None,
 ) -> list[str]:
     """Read phrase candidates from a CSV, TXT or XLSX file.
 
@@ -236,6 +283,8 @@ def read_phrases(
         sheet: Sheet name for XLSX input.
         delimiter: CSV delimiter override.
         encoding: CSV encoding.
+        header: ``True`` — первая строка CSV/XLSX всегда шапка; ``False`` —
+            никогда; ``None`` — старая эвристика.
 
     Returns:
         Phrase strings in file order.
@@ -249,9 +298,13 @@ def read_phrases(
         return values
     kind = detect_format(path, fmt)
     if kind == "xlsx":
-        return list(iter_phrases_xlsx(path, column=column, sheet=sheet))
+        return list(iter_phrases_xlsx(path, column=column, sheet=sheet, header=header))
     delimiter = delimiter or ("\t" if kind == "tsv" else None)
-    return list(iter_phrases_csv(path, column=column, delimiter=delimiter, encoding=encoding))
+    return list(
+        iter_phrases_csv(
+            path, column=column, delimiter=delimiter, encoding=encoding, header=header
+        )
+    )
 
 
 def normalize_phrases(phrases: Iterable[str], *, case_insensitive: bool = False) -> list[str]:
@@ -291,3 +344,295 @@ def read_csv_bytes(data: bytes, column: str | int = 0, encoding: str = "utf-8-si
     start = 1 if isinstance(column, str) or _looks_like_header(header) else 0
     values = [row[index] for row in rows[start:] if index < len(row)]
     return normalize_phrases(values)
+
+
+# --- Разбор «Файла с параметрами» (столбцы, типы, строки) ------------------
+
+
+def _cell_value(value: Any) -> Any:
+    """Ячейка -> None/str/int/float; пробелы и пустые строки -> None."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, (int, float)):
+        return int(value) if float(value).is_integer() else float(value)
+    text = str(value).replace("\u00a0", " ").strip()
+    return text or None
+
+
+def _number(value: Any) -> float | None:
+    """Число из ячейки; текст, который не парсится, -> None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).replace("\u00a0", " ").strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _column_letter(index: int) -> str:
+    """0 -> A, 25 -> Z, 26 -> AA (как в Excel)."""
+    letter = ""
+    number = index + 1
+    while number:
+        number, remainder = divmod(number - 1, 26)
+        letter = chr(ord("A") + remainder) + letter
+    return letter
+
+
+def _trim_rows(rows: Sequence[Sequence[Any]]) -> list[list[Any]]:
+    """Убрать пустые хвостовые ячейки в каждой строке."""
+    result: list[list[Any]] = []
+    for row in rows:
+        values = list(row)
+        while values and _cell_value(values[-1]) is None:
+            values.pop()
+        result.append(values)
+    return result
+
+
+def _is_empty_row(row: Sequence[Any]) -> bool:
+    return all(_cell_value(value) is None for value in row)
+
+
+def _read_csv_param_table(
+    path: Path, delimiter: str | None, encoding: str
+) -> list[list[Any]]:
+    if delimiter is None:
+        with path.open("r", encoding=encoding, newline="") as handle:
+            sample = handle.read(8192)
+        try:
+            delimiter = csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+        except csv.Error:
+            delimiter = ";"
+    try:
+        with path.open("r", encoding=encoding, newline="") as handle:
+            return [list(row) for row in csv.reader(handle, delimiter=delimiter)]
+    except UnicodeDecodeError as exc:
+        raise ImportFileError(f"cannot decode {path} as {encoding}: {exc}") from exc
+
+
+def _read_xlsx_param_table(path: Path) -> tuple[str, list[list[Any]]]:
+    try:
+        from openpyxl import load_workbook
+    except ImportError as exc:  # pragma: no cover - dependency is declared
+        raise ImportFileError("openpyxl is required to import XLSX files") from exc
+
+    try:
+        workbook = load_workbook(filename=path, read_only=True, data_only=True)
+    except Exception as exc:  # openpyxl raises a variety of exception types
+        raise ImportFileError(f"cannot read workbook {path}: {exc}") from exc
+    try:
+        worksheet = workbook.worksheets[0]  # оракул читает только первый лист
+        return worksheet.title, [list(row) for row in worksheet.iter_rows(values_only=True)]
+    finally:
+        workbook.close()
+
+
+def _read_param_table(
+    path: str | Path, fmt: str | None, delimiter: str | None, encoding: str
+) -> tuple[str | None, list[list[Any]]]:
+    kind = detect_format(path, fmt)
+    if kind == "xlsx":
+        return _read_xlsx_param_table(Path(path))
+    return None, _read_csv_param_table(Path(path), delimiter, encoding)
+
+
+def _split_table(
+    rows: Sequence[Sequence[Any]], header: bool
+) -> tuple[list[Any], list[list[Any]]]:
+    """Отделить шапку от данных и выкинуть пустые строки данных."""
+    if not rows:
+        return [], []
+    header_row = list(rows[0]) if header else []
+    data_rows = [list(row) for row in (rows[1:] if header else rows)]
+    return header_row, [row for row in data_rows if not _is_empty_row(row)]
+
+
+def _table_width(header_row: Sequence[Any], data_rows: Sequence[Sequence[Any]]) -> int:
+    return max((len(row) for row in [header_row, *data_rows]), default=0)
+
+
+def _column_names(header_row: Sequence[Any], width: int) -> list[str]:
+    """Имена колонок; пустая ячейка шапки -> ColumnN."""
+    names: list[str] = []
+    for index in range(width):
+        value = _cell_value(header_row[index]) if index < len(header_row) else None
+        names.append(str(value) if value is not None else f"Column{index + 1}")
+    return names
+
+
+def _detect_types(data_rows: Sequence[Sequence[Any]], width: int) -> list[str]:
+    """Тип колонки по первым 50 непустым значениям: NUM или STR."""
+    types: list[str] = []
+    for index in range(width):
+        samples: list[Any] = []
+        for row in data_rows:
+            if index >= len(row):
+                continue
+            value = _cell_value(row[index])
+            if value is None:
+                continue
+            samples.append(value)
+            if len(samples) >= _TYPE_SAMPLE_ROWS:
+                break
+        types.append("NUM" if samples and all(_number(v) is not None for v in samples) else "STR")
+    return types
+
+
+def _suggest_column(headers: Sequence[str], candidates: frozenset[str], default: int | None) -> int | None:
+    for index, name in enumerate(headers):
+        if name.strip().casefold() in candidates:
+            return index
+    return default
+
+
+def _typed_value(value: Any, detected_type: str) -> Any:
+    """Значение по типу колонки: NUM -> int/float, STR -> str, пусто -> None."""
+    cell = _cell_value(value)
+    if cell is None:
+        return None
+    if detected_type == "NUM":
+        number = _number(cell)
+        if number is None:
+            return None
+        return int(number) if number.is_integer() else number
+    return str(cell)
+
+
+def inspect_param_file(
+    path: str | Path,
+    *,
+    fmt: str | None = None,
+    delimiter: str | None = ";",
+    encoding: str = "utf-8-sig",
+    header: bool = True,
+) -> dict[str, Any]:
+    """Прочитать «Файл с параметрами» без записи в БД.
+
+    Args:
+        path: CSV или XLSX.
+        fmt: ``csv``/``xlsx``; ``None`` — по расширению.
+        delimiter: Разделитель CSV; ``";"`` по умолчанию, sniff только при
+            ``None``.
+        encoding: Кодировка CSV (``utf-8-sig``, ``cp1251``, ``utf-16``).
+        header: ``True`` — первая строка шапка; ``False`` — шапки нет,
+            имена колонок ``Column1..N``.
+
+    Returns:
+        ``columns`` (index/letter/header/sample/detected_type), ``rows``
+        (данные с типами), ``suggested_phrase_column``,
+        ``suggested_structure_column``, ``sheet`` (имя листа XLSX).
+    """
+    sheet, raw_rows = _read_param_table(path, fmt, delimiter, encoding)
+    header_row, data_rows = _split_table(_trim_rows(raw_rows), header)
+    width = _table_width(header_row, data_rows)
+    headers = _column_names(header_row, width)
+    types = _detect_types(data_rows, width)
+
+    columns: list[dict[str, Any]] = []
+    for index in range(width):
+        sample = None
+        for row in data_rows:
+            if index < len(row) and _cell_value(row[index]) is not None:
+                sample = _typed_value(row[index], types[index])
+                break
+        columns.append(
+            {
+                "index": index,
+                "letter": _column_letter(index),
+                "header": headers[index],
+                "sample": sample,
+                "detected_type": types[index],
+            }
+        )
+
+    preview = [
+        [_typed_value(row[i], types[i]) if i < len(row) else None for i in range(width)]
+        for row in data_rows
+    ]
+    return {
+        "columns": columns,
+        "rows": preview,
+        "suggested_phrase_column": _suggest_column(
+            headers, _PHRASE_HEADERS, 0 if width else None
+        ),
+        "suggested_structure_column": _suggest_column(headers, _STRUCTURE_HEADERS, None),
+        "sheet": sheet,
+    }
+
+
+def read_param_rows(
+    path: str | Path,
+    *,
+    phrase_column: str | int,
+    param_columns: Mapping[int, str],
+    header: bool = True,
+    delimiter: str | None = ";",
+    encoding: str = "utf-8-sig",
+    fmt: str | None = None,
+) -> list[dict[str, Any]]:
+    """Прочитать фразы и параметры файла без записи в БД.
+
+    Args:
+        path: CSV или XLSX.
+        phrase_column: Индекс (или имя при ``header=True``) столбца фразы.
+        param_columns: ``{индекс столбца файла: имя P_S#/P_N#}``.
+        header: ``True`` — первая строка шапка; ``False`` — шапки нет.
+        delimiter: Разделитель CSV; ``";"`` по умолчанию.
+        encoding: Кодировка CSV.
+        fmt: ``csv``/``xlsx``; ``None`` — по расширению.
+
+    Returns:
+        Список ``{"phrase": str, "params": {P_*: str | float | None}}``.
+        Строки с пустой фразой пропускаются.
+
+    Raises:
+        ImportFileError: Если столбца нет в файле или файл пуст.
+    """
+    for index in param_columns:
+        if not isinstance(index, int) or index < 0:
+            raise ImportFileError(f"column index must be >= 0, got {index!r}")
+
+    _sheet, raw_rows = _read_param_table(path, fmt, delimiter, encoding)
+    header_row, data_rows = _split_table(_trim_rows(raw_rows), header)
+    width = _table_width(header_row, data_rows)
+    headers = _column_names(header_row, width)
+
+    if isinstance(phrase_column, int):
+        if phrase_column < 0 or phrase_column >= width:
+            raise ImportFileError(
+                f"phrase column {phrase_column} is outside the file ({width} columns)"
+            )
+        phrase_index = phrase_column
+    else:
+        phrase_index = resolve_column(phrase_column, headers)
+    for source in param_columns:
+        if source >= width:
+            raise ImportFileError(
+                f"parameter column {source} is outside the file ({width} columns)"
+            )
+
+    types = _detect_types(data_rows, width)
+    result: list[dict[str, Any]] = []
+    for row in data_rows:
+        if phrase_index >= len(row):
+            continue
+        phrase = _cell_value(row[phrase_index])
+        if phrase is None:
+            continue
+        params: dict[str, Any] = {}
+        for source, target in param_columns.items():
+            value = _typed_value(row[source], types[source]) if source < len(row) else None
+            if types[source] == "NUM":
+                params[target] = _number(value)
+            else:
+                params[target] = value
+        result.append({"phrase": str(phrase), "params": params})
+    return result

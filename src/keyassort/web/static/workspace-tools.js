@@ -1038,52 +1038,6 @@
     host.appendChild(list);
   }
 
-  function openFind() {
-    var query = KA.selectedEntries("phrase")[0];
-    qs("[data-find-query]").value = query ? query.text : "";
-    qs("[data-find-replace]").value = "";
-    qs("[data-find-result]").textContent = "";
-    KA.openModal("find");
-  }
-
-  async function runFind() {
-    var query = qs("[data-find-query]").value.trim();
-    try {
-      var payload = await api("/api/workspace/find", {
-        method: "POST",
-        body: formData({
-          query: query,
-          scope: qs("[data-find-scope]").value,
-          case_sensitive: qs("[data-find-case]").checked ? 1 : 0
-        })
-      });
-      renderRows(qs("[data-find-result]"), payload.rows, "Совпадений нет.");
-      setStatus("Найдено: " + payload.count);
-    } catch (err) {
-      setStatus("Ошибка: " + err.message, true);
-    }
-  }
-
-  async function runReplace() {
-    var query = qs("[data-find-query]").value.trim();
-    var replacement = qs("[data-find-replace]").value;
-    try {
-      var payload = await api("/api/workspace/replace", {
-        method: "POST",
-        body: formData({
-          query: query,
-          replacement: replacement,
-          scope: qs("[data-find-scope]").value,
-          case_sensitive: qs("[data-find-case]").checked ? 1 : 0
-        })
-      });
-      setStatus("Заменено: " + payload.replaced);
-      await KA.reloadBothTabs();
-    } catch (err) {
-      setStatus("Ошибка: " + err.message, true);
-    }
-  }
-
   async function runDuplicates() {
     var host = qs("[data-duplicates-result]");
     host.textContent = "Поиск…";
@@ -1360,7 +1314,6 @@
     KA.registerAction("settings", openSettingsDialog);
     KA.registerAction("autocheck-run", runAutoCheck);
     KA.registerAction("log", openLog);
-    KA.registerAction("find-replace", openFind);
     KA.registerAction("duplicates", function () {
       qs("[data-duplicates-result]").textContent = "";
       KA.openModal("duplicates");
@@ -1418,12 +1371,6 @@
     });
     qsa('[data-cancel="collect"]').forEach(function (button) {
       button.addEventListener("click", cancelCollect);
-    });
-    qsa('[data-confirm="find"]').forEach(function (button) {
-      button.addEventListener("click", runFind);
-    });
-    qsa('[data-confirm="replace"]').forEach(function (button) {
-      button.addEventListener("click", runReplace);
     });
     qsa('[data-confirm="duplicates"]').forEach(function (button) {
       button.addEventListener("click", runDuplicates);

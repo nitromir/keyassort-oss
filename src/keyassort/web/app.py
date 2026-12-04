@@ -2507,20 +2507,55 @@ def create_app(
         scope: str = Form("all"),
         case_sensitive: int = Form(0),
         regex: int = Form(0),
+        match: str = Form("part"),
+        area: str = Form(""),
+        tabs: str = Form("all"),
+        left_tab_id: int | None = Form(None),
+        right_tab_id: int | None = Form(None),
     ):
+        """Find phrases and return per-pane table rows.
+
+        ``scope`` is the legacy ``all``/``clusters``/``results`` selector;
+        ``area`` accepts the oracle labels/values (``both``/``left``/``right``)
+        and wins when provided.  ``tabs=current`` limits the search to the
+        active tab of each pane.
+        """
         if not query.strip():
             raise WebError("Запрос не может быть пустым", 400)
+        if (area or scope).strip().lower() not in (
+            "all", "both", "left", "clusters", "right", "results",
+        ):
+            raise WebError("Неизвестная область поиска", 400)
+        if tabs not in ("all", "current"):
+            raise WebError("Неизвестный режим вкладок", 400)
+        if match not in ("part", "word", "phrase"):
+            raise WebError("Неизвестный режим слов", 400)
         with _open(request.app.state.kap_path, readonly=True) as project:
-            ids = CleaningTools(project).find(
-                query,
-                regex=bool(regex),
-                case_sensitive=bool(case_sensitive),
-                scope=scope,
-            )
-            texts = _phrase_texts(project, ids)
+            try:
+                rows = CleaningTools(project).find_rows(
+                    query,
+                    regex=bool(regex),
+                    case_sensitive=bool(case_sensitive),
+                    area=area or scope,
+                    tabs=tabs,
+                    match=match,
+                    left_tab_id=left_tab_id,
+                    right_tab_id=right_tab_id,
+                )
+            except KapError as exc:
+                if "regular expression" in str(exc):
+                    raise WebError("Некорректное регулярное выражение", 400) from exc
+                raise WebError(f"Ошибка поиска: {exc}", 400) from exc
+            left_id = _resolve_tab_id(project.connection, "clusters", left_tab_id)
+            right_id = _resolve_tab_id(project.connection, "results", right_tab_id)
         return {
-            "count": len(ids),
-            "rows": [{"id": item, "text": texts.get(item, "")} for item in ids[:200]],
+            "count": len(rows),
+            "count_text": f"Найдено фраз: {len(rows)}",
+            "rows": rows,
+            "total": len(rows),
+            "truncated": False,
+            "left_tab_id": left_id,
+            "right_tab_id": right_id,
         }
 
     @app.post("/api/workspace/replace", dependencies=writable)
@@ -2531,18 +2566,58 @@ def create_app(
         scope: str = Form("all"),
         case_sensitive: int = Form(0),
         regex: int = Form(0),
+        match: str = Form("part"),
+        area: str = Form(""),
+        tabs: str = Form("all"),
+        left_tab_id: int | None = Form(None),
+        right_tab_id: int | None = Form(None),
+        ids: str = Form(""),
+        selected_ids: str = Form(""),
     ):
+        """Replace matching phrases; ``ids``/``selected_ids`` restrict the set.
+
+        Returns the replacement count, the oracle's message text, changed ids
+        (for the reparse prompt) and the skipped rows with duplicate/empty
+        reasons.
+        """
         if not query.strip():
             raise WebError("Запрос не может быть пустым", 400)
+        if (area or scope).strip().lower() not in (
+            "all", "both", "left", "clusters", "right", "results",
+        ):
+            raise WebError("Неизвестная область поиска", 400)
+        if tabs not in ("all", "current"):
+            raise WebError("Неизвестный режим вкладок", 400)
+        if match not in ("part", "word", "phrase"):
+            raise WebError("Неизвестный режим слов", 400)
+        raw_ids = (selected_ids or ids or "").replace(" ", "")
+        try:
+            phrase_ids = [int(item) for item in raw_ids.split(",") if item]
+        except ValueError as exc:
+            raise WebError("Некорректный список фраз для замены", 400) from exc
+        if raw_ids and not phrase_ids:
+            raise WebError("Некорректный список фраз для замены", 400)
         with _open(request.app.state.kap_path, readonly=False) as project:
-            count = CleaningTools(project).replace(
-                query,
-                replacement,
-                regex=bool(regex),
-                case_sensitive=bool(case_sensitive),
-                scope=scope,
-            )
-        return {"ok": True, "replaced": int(count)}
+            try:
+                payload = CleaningTools(project).replace_phrases(
+                    query,
+                    replacement,
+                    regex=bool(regex),
+                    case_sensitive=bool(case_sensitive),
+                    area=area or scope,
+                    tabs=tabs,
+                    match=match,
+                    left_tab_id=left_tab_id,
+                    right_tab_id=right_tab_id,
+                    phrase_ids=phrase_ids if raw_ids else None,
+                )
+            except KapError as exc:
+                if "regular expression" in str(exc):
+                    raise WebError("Некорректное регулярное выражение", 400) from exc
+                raise WebError(f"Ошибка замены: {exc}", 400) from exc
+        payload["ok"] = True
+        payload["count_text"] = f"Было произведено замен {payload['replaced']}"
+        return payload
 
     @app.post("/api/workspace/duplicates")
     def workspace_duplicates(

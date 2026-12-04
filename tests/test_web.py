@@ -603,7 +603,7 @@ def test_workspace_positions_inspect_and_mapping(
 
     from keyassort.crypto import decrypt
 
-    expected_date = "2026-12-04 00:00:00"
+    expected_date = "2026-12-04"
     connection = sqlite3.connect(str(project_path))
     try:
         stored = {
@@ -2138,6 +2138,141 @@ def test_workspace_find_and_replace(client: TestClient, project_path: Path) -> N
     assert replaced.json()["replaced"] >= 1
     texts = [phrase.text for phrase in _phrases(project_path, group_id)]
     assert "oss replaced token phrase" in texts
+
+
+def test_workspace_find_rows_metadata(client: TestClient) -> None:
+    """Find returns per-pane rows with area/tab/group and no silent cap."""
+    group_id = _create_group(client, "OSS metadata group")
+    client.post(
+        "/api/workspace/phrases",
+        data={"group_id": str(group_id), "text": "oss metadata token"},
+    )
+    found = client.post(
+        "/api/workspace/find",
+        data={
+            "query": "oss metadata token",
+            "match": "phrase",
+            "area": "right",
+            "tabs": "all",
+        },
+    )
+    assert found.status_code == 200, found.text
+    payload = found.json()
+    assert payload["count"] == 1
+    assert payload["count_text"] == "Найдено фраз: 1"
+    assert payload["total"] == payload["count"]
+    assert payload["truncated"] is False
+    row = payload["rows"][0]
+    assert row["area"] == "right"
+    assert row["tab_id"] == payload["right_tab_id"]
+    assert row["tab_name"]
+    assert row["group"] == "OSS metadata group"
+    assert row["phrase_id"] > 0
+    assert row["record_id"] > 0
+    assert row["text"] == "oss metadata token"
+
+    partial = client.post(
+        "/api/workspace/find", data={"query": "oss metadata", "match": "phrase"}
+    )
+    assert partial.json()["count"] == 0
+
+    exact_case = client.post(
+        "/api/workspace/find",
+        data={
+            "query": "OSS METADATA TOKEN",
+            "match": "phrase",
+            "case_sensitive": "1",
+        },
+    )
+    assert exact_case.json()["count"] == 0
+
+    bad = client.post(
+        "/api/workspace/find", data={"query": "metadata", "match": "sentence"}
+    )
+    assert bad.status_code == 400
+    assert "режим слов" in bad.json()["error"]
+
+    bad_regex = client.post(
+        "/api/workspace/find", data={"query": "(", "regex": "1"}
+    )
+    assert bad_regex.status_code == 400
+    assert "регулярное" in bad_regex.json()["error"]
+
+    empty = client.post("/api/workspace/find", data={"query": "  "})
+    assert empty.status_code == 400
+    assert "Запрос" in empty.json()["error"]
+
+
+def test_workspace_replace_ids_and_skipped(
+    client: TestClient, project_path: Path
+) -> None:
+    """Replace one by ids, duplicate warnings and Russian 400 errors."""
+    group_id = _create_group(client, "OSS replace ids")
+    client.post(
+        "/api/workspace/phrases",
+        data={"group_id": str(group_id), "text": "oss unique alpha"},
+    )
+    client.post(
+        "/api/workspace/phrases",
+        data={"group_id": str(group_id), "text": "oss unique beta"},
+    )
+    found = client.post(
+        "/api/workspace/find", data={"query": "unique", "area": "right"}
+    )
+    rows = found.json()["rows"]
+    assert len(rows) == 2
+    phrase_id = rows[0]["phrase_id"]
+
+    replaced = client.post(
+        "/api/workspace/replace",
+        data={
+            "query": "unique",
+            "replacement": "shared",
+            "area": "right",
+            "ids": str(phrase_id),
+        },
+    )
+    assert replaced.status_code == 200, replaced.text
+    payload = replaced.json()
+    assert payload["replaced"] == 1
+    assert payload["changed_ids"] == [phrase_id]
+    assert payload["count_text"] == "Было произведено замен 1"
+    texts = [phrase.text for phrase in _phrases(project_path, group_id)]
+    assert "oss shared alpha" in texts
+    assert "oss unique beta" in texts
+
+    client.post(
+        "/api/workspace/phrases",
+        data={"group_id": str(group_id), "text": "oss dup one"},
+    )
+    client.post(
+        "/api/workspace/phrases",
+        data={"group_id": str(group_id), "text": "oss dup two"},
+    )
+    two = client.post("/api/workspace/find", data={"query": "dup two"}).json()["rows"][0]
+    collision = client.post(
+        "/api/workspace/replace",
+        data={
+            "query": "dup two",
+            "replacement": "dup one",
+            "ids": str(two["phrase_id"]),
+        },
+    ).json()
+    assert collision["replaced"] == 0
+    assert collision["skipped"][0]["reason"] == "duplicate"
+    assert "уже существует" in collision["skipped"][0]["message"]
+
+    bad_ids = client.post(
+        "/api/workspace/replace", data={"query": "unique", "ids": "abc"}
+    )
+    assert bad_ids.status_code == 400
+    assert "Некорректный" in bad_ids.json()["error"]
+
+    bad_area = client.post(
+        "/api/workspace/find", data={"query": "unique", "area": "middle"}
+    )
+    assert bad_area.status_code == 400
+    assert "область поиска" in bad_area.json()["error"]
 
 
 def test_workspace_duplicates_and_stopwords(client: TestClient) -> None:

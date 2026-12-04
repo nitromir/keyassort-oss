@@ -423,6 +423,115 @@ def test_replace_regex_and_scope(project: KapProject) -> None:
         tools.replace("(crm)", r"\9", regex=True)
 
 
+def test_find_phrase_case_sensitive(project: KapProject) -> None:
+    """D8: «Фраза целиком» must honour «Учитывать регистр» like replace does."""
+    tools = CleaningTools(project)
+    demo = _phrase_id(project, "crm demo")
+    assert tools.find("CRM demo", match="phrase") == [demo]
+    assert tools.find("CRM demo", match="phrase", case_sensitive=True) == []
+    assert tools.find("crm demo", match="phrase", case_sensitive=True) == [demo]
+    assert tools.replace("CRM demo", "x", match="phrase", case_sensitive=True) == 0
+
+
+def test_find_rows_area_tabs_metadata(project: KapProject) -> None:
+    """Rows are per pane/tab/group and carry the oracle's table metadata."""
+    tools = CleaningTools(project)
+    rows = tools.find_rows("crm")
+    assert len(rows) == 14
+    assert {row["area"] for row in rows} == {"right"}
+    assert all(row["tab_id"] == 2 and row["tab_name"] == "Вкладка" for row in rows)
+    assert all(row["record_id"] > 0 and row["phrase_id"] > 0 for row in rows)
+    assert rows[0]["group"].startswith("АНГЛИЙСКИЙ / agency")
+    assert [row["order"] for row in rows] == list(range(14))
+
+    left = tools.find_rows("cluster")
+    assert [row["area"] for row in left] == ["left", "left"]
+    assert {row["group"] for row in left} == {"купить", "заказать"}
+    assert tools.find_rows("cluster", area="right") == []
+
+    # A second left tab filters the working set by Phrases.idTab.
+    tab_id = project.create_tab("Левая 2")
+    project.connection.execute(
+        "UPDATE Phrases SET idTab = ? WHERE Id = ?", (tab_id, left[0]["phrase_id"])
+    )
+    project.connection.commit()
+    assert len(tools.find_rows("cluster", area="left")) == 2
+    current = tools.find_rows("cluster", area="left", tabs="current")
+    assert [row["phrase_id"] for row in current] == [left[1]["phrase_id"]]
+    chosen = tools.find_rows(
+        "cluster", area="left", tabs="current", left_tab_id=tab_id
+    )
+    assert [row["phrase_id"] for row in chosen] == [left[0]["phrase_id"]]
+
+    with pytest.raises(KapError):
+        tools.find_rows("crm", area="middle")
+    with pytest.raises(KapError):
+        tools.find_rows("crm", tabs="some")
+
+
+def test_replace_regex_dotnet_replacement(project: KapProject) -> None:
+    """CORE-06: .NET ``$1``/``${name}``/``$&`` and Python ``\\1`` both work."""
+    tools = CleaningTools(project)
+    demo = _phrase_id(project, "crm demo")
+    report = tools.replace_phrases(
+        r"(crm)\s+(demo)", "$1-$2", regex=True, phrase_ids=[demo]
+    )
+    assert report["replaced"] == 1
+    assert report["changed_ids"] == [demo]
+    assert _master_text(project, demo) == "crm-demo"
+
+    report = tools.replace_phrases(r"crm-demo", "[$&]", regex=True, phrase_ids=[demo])
+    assert report["replaced"] == 1
+    assert _master_text(project, demo) == "[crm-demo]"
+
+    named = _add(project, "agency", "alpha beta")
+    report = tools.replace_phrases(
+        r"(?P<first>alpha) beta", "${first}-beta", regex=True, phrase_ids=[named]
+    )
+    assert report["replaced"] == 1
+    assert _master_text(project, named) == "alpha-beta"
+
+    python_style = _add(project, "agency", "gamma delta")
+    report = tools.replace_phrases(
+        r"(gamma) delta", r"\1-delta", regex=True, phrase_ids=[python_style]
+    )
+    assert report["replaced"] == 1
+    assert _master_text(project, python_style) == "gamma-delta"
+
+    with pytest.raises(KapError):
+        tools.replace_phrases("(crm)", r"\9", regex=True, phrase_ids=[demo])
+    with pytest.raises(KapError):
+        tools.replace_phrases("(crm)", "$9", regex=True, phrase_ids=[demo])
+
+
+def test_replace_phrases_selection_and_skipped(project: KapProject) -> None:
+    """Replace one/all use ids and report duplicate/empty skips."""
+    tools = CleaningTools(project)
+    demo = _phrase_id(project, "crm demo")
+    pricing = _phrase_id(project, "crm pricing")
+
+    report = tools.replace_phrases("crm", "CRM", phrase_ids=[demo])
+    assert report["replaced"] == 1
+    assert report["changed_ids"] == [demo]
+    assert _master_text(project, demo) == "CRM demo"
+    assert _master_text(project, pricing) == "crm pricing"
+
+    two = _add(project, "agency", "crm demo two")
+    report = tools.replace_phrases("demo two", "demo", phrase_ids=[two])
+    assert report["replaced"] == 0
+    assert report["skipped"][0]["reason"] == "duplicate"
+    assert "уже существует" in report["skipped"][0]["message"]
+    assert _master_text(project, two) == "crm demo two"
+
+    empty = _add(project, "agency", "crm demo three")
+    report = tools.replace_phrases(
+        "crm demo three", "", match="phrase", phrase_ids=[empty]
+    )
+    assert report["replaced"] == 0
+    assert report["skipped"][0]["reason"] == "empty"
+    assert _master_text(project, empty) == "crm demo three"
+
+
 # ----------------------------------------------------------------------
 # filters
 # ----------------------------------------------------------------------

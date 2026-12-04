@@ -212,6 +212,41 @@ _MATCH_MODES = {
     "phrase": "phrase",
     "фраза": "phrase",
 }
+#: Search area: both panes, left working set or right result tree.
+_AREAS = {
+    "both": "both",
+    "all": "both",
+    "все": "both",
+    "left": "left",
+    "clusters": "left",
+    "cluster": "left",
+    "слева": "left",
+    "только слева": "left",
+    "right": "right",
+    "results": "right",
+    "result": "right",
+    "справа": "right",
+    "только справа": "right",
+}
+#: Tab scope: active tab of each pane or every tab.
+_TAB_MODES = {
+    "all": "all",
+    "all_tabs": "all",
+    "все": "all",
+    "все вкладки": "all",
+    "current": "current",
+    "current_tab": "current",
+    "текущая": "current",
+    "текущая вкладка": "current",
+}
+_AREA_SCOPE = {"all": "both", "clusters": "left", "results": "right"}
+#: KeyAssort's caption for phrases without a cluster/group.
+_UNGROUPED = "НЕ СГРУППИРОВАНО"
+
+#: .NET replacement tokens (``$1``, ``${name}``, ``$&``) used by the oracle.
+_DOTNET_REPLACEMENT_RE = re.compile(
+    r"\$(?:(\$)|(&)|(?:\{([A-Za-z_][A-Za-z0-9_]*)\})|(\d+))"
+)
 _INLINE_OPERATORS = {
     "contains": "contains",
     "содержит": "contains",
@@ -360,6 +395,25 @@ def _normalize_choice(value: str, table: dict[str, str], label: str) -> str:
     if key not in table:
         raise KapError(f"unknown {label} {value!r}; expected one of {sorted(set(table.values()))}")
     return table[key]
+
+
+def _dotnet_replacement(value: str) -> str:
+    """Translate .NET replacement tokens to Python ``re.sub`` syntax.
+
+    The oracle uses ``Regex.Replace``: ``$1``/``${name}`` are groups, ``$&``
+    is the whole match and ``$$`` is a literal dollar.  Python spells the same
+    things ``\\g<1>``/``\\g<name>``/``\\g<0>``.
+    """
+
+    def swap(match: "re.Match[str]") -> str:
+        if match.group(1):
+            return "$"
+        if match.group(2):
+            return r"\g<0>"
+        name = match.group(3) or match.group(4)
+        return rf"\g<{name}>"
+
+    return _DOTNET_REPLACEMENT_RE.sub(swap, value)
 
 
 # ----------------------------------------------------------------------
@@ -1137,6 +1191,20 @@ class CleaningTools:
     # ------------------------------------------------------------------
     # find / replace
     # ------------------------------------------------------------------
+    def _compile_regex(
+        self, query: str, case_sensitive: bool, match: str = "part"
+    ) -> Any:
+        """Compile the user query with the oracle's word-mode wrappers."""
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            if match == "phrase":
+                return re.compile(f"^(?:{query})$", flags)
+            if match == "word":
+                return re.compile(f"(?<!\\w)(?:{query})(?!\\w)", flags)
+            return re.compile(query, flags)
+        except re.error as exc:
+            raise KapError(f"invalid regular expression: {exc}") from exc
+
     def _matcher(
         self, query: str, regex: bool, case_sensitive: bool, match: str = "part"
     ) -> Any:
@@ -1145,17 +1213,12 @@ class CleaningTools:
         match = _normalize_choice(match, _MATCH_MODES, "match mode")
         flags = 0 if case_sensitive else re.IGNORECASE
         if regex:
-            try:
-                if match == "phrase":
-                    pattern = re.compile(f"^(?:{query})$", flags)
-                elif match == "word":
-                    pattern = re.compile(f"(?<!\\w)(?:{query})(?!\\w)", flags)
-                else:
-                    pattern = re.compile(query, flags)
-            except re.error as exc:
-                raise KapError(f"invalid regular expression: {exc}") from exc
+            pattern = self._compile_regex(query, case_sensitive, match)
             return lambda text: pattern.search(text) is not None
         if match == "phrase":
+            # The oracle honours «Учитывать регистр» in every words mode.
+            if case_sensitive:
+                return lambda text: text.strip() == query.strip()
             return lambda text: text.strip().casefold() == query.strip().casefold()
         if match == "word":
             try:
@@ -1167,6 +1230,145 @@ class CleaningTools:
             return lambda text: query in text
         needle = query.casefold()
         return lambda text: needle in text.casefold()
+
+    def _tab_names(self) -> dict[int, str]:
+        """Return ``{tab_id: name}`` for the project's tab registry."""
+        if not db.table_exists(self._conn, "Tabs"):
+            return {}
+        return {
+            int(row[0]): str(row[1] or "")
+            for row in self._conn.execute("SELECT id, Name FROM Tabs")
+        }
+
+    def _active_tab_id(self, pane: str, requested: int | None = None) -> int | None:
+        """Return the active tab id of ``pane`` (``left``/``right``).
+
+        Mirrors the web workspace: the requested id is honoured when it is an
+        enabled tab of that pane, otherwise the first enabled tab wins.
+        """
+        if not db.table_exists(self._conn, "Tabs"):
+            return None
+        # Tabs.TypeTab: 0 = clusters (left), 1 = results (right).
+        type_tab = 0 if pane == "left" else 1
+        rows = self._conn.execute(
+            "SELECT id, Disabled FROM Tabs WHERE TypeTab = ? ORDER BY Position, id",
+            (type_tab,),
+        ).fetchall()
+        enabled = [int(row[0]) for row in rows if not row[1]]
+        if requested is not None and int(requested) in enabled:
+            return int(requested)
+        return enabled[0] if enabled else None
+
+    def find_rows(
+        self,
+        query: str,
+        regex: bool = False,
+        case_sensitive: bool = False,
+        area: str = "both",
+        tabs: str = "all",
+        match: str = "part",
+        left_tab_id: int | None = None,
+        right_tab_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return per-pane/per-tab found rows, like the oracle's ``List<Found>``.
+
+        One row is produced for every left working-set phrase and every right
+        ``ResTable`` leaf, so a phrase present in both panes yields two rows.
+        Each row carries ``id``/``phrase_id``, ``record_id`` (the ``ResTable``
+        leaf id, ``0`` on the left), ``area`` (``left``/``right``), ``tab_id``,
+        ``tab_name``, ``group``, ``text`` and ``order``.
+
+        Args:
+            query: Literal substring or regular expression.
+            regex: Treat ``query`` as a regular expression.
+            case_sensitive: Disable case folding.
+            area: ``"both"``, ``"left"`` or ``"right"``.  Legacy ``scope``
+                aliases (``all``/``clusters``/``results``) are accepted.
+            tabs: ``"all"`` or ``"current"``.
+            match: ``"part"``, ``"word"`` or ``"phrase"``.
+            left_tab_id: Active left tab for ``tabs="current"``.
+            right_tab_id: Active right tab for ``tabs="current"``.
+
+        Raises:
+            KapError: If the query is empty, the regex is invalid, or the
+                area/tabs/match mode is unknown.
+        """
+        matcher = self._matcher(query, regex, case_sensitive, match)
+        area = _normalize_choice(area, _AREAS, "area")
+        tabs = _normalize_choice(tabs, _TAB_MODES, "tabs")
+        left_id = self._active_tab_id("left", left_tab_id) if tabs == "current" else None
+        right_id = self._active_tab_id("right", right_tab_id) if tabs == "current" else None
+        tab_names = self._tab_names()
+        found: list[dict[str, Any]] = []
+        conn = self._conn
+
+        if area in ("both", "left"):
+            cluster_paths = self._group_paths("clusters")
+            sql = (
+                "SELECT p.Id, p.Phrase, p.Cluster, p.idTab FROM Phrases p "
+                "WHERE p.Disabled = 0 AND p.Visible = 1"
+            )
+            params: list[Any] = []
+            if left_id is not None:
+                sql += " AND p.idTab = ?"
+                params.append(int(left_id))
+            sql += " ORDER BY p.idTab, p.SortOrder, p.Id"
+            for row in conn.execute(sql, params):
+                text = crypto.decrypt_cached(str(row[1] or ""))
+                if not matcher(text):
+                    continue
+                tab_id = int(row[3] or db.CLUSTER_TAB_ID)
+                found.append(
+                    {
+                        "id": int(row[0]),
+                        "phrase_id": int(row[0]),
+                        "record_id": 0,
+                        "area": "left",
+                        "tab_id": tab_id,
+                        "tab_name": tab_names.get(tab_id, f"Вкладка {tab_id}"),
+                        "group": cluster_paths.get(int(row[2] or 0)) or _UNGROUPED,
+                        "text": text,
+                    }
+                )
+
+        if area in ("both", "right"):
+            group_paths = self._group_paths("results")
+            sql = (
+                "SELECT r.id, r.PhraseID, r.Phrase, r.parentID, r.idTab, "
+                "p.Phrase AS master, p.Disabled AS pdisabled "
+                "FROM ResTable r LEFT JOIN Phrases p ON p.Id = r.PhraseID "
+                "WHERE r.isGroup = 0 AND p.Id IS NOT NULL"
+            )
+            params = []
+            if right_id is not None:
+                sql += " AND r.idTab = ?"
+                params.append(int(right_id))
+            sql += " ORDER BY r.idTab, r.parentID, r.SortOrder, r.id"
+            for row in conn.execute(sql, params):
+                if row["master"] is not None and int(row["pdisabled"] or 0):
+                    continue
+                text = crypto.decrypt_cached(
+                    str(row["master"] if row["master"] is not None else row["Phrase"] or "")
+                )
+                if not matcher(text):
+                    continue
+                tab_id = int(row["idTab"] or db.RESULT_TAB_ID)
+                found.append(
+                    {
+                        "id": int(row["PhraseID"]),
+                        "phrase_id": int(row["PhraseID"]),
+                        "record_id": int(row["id"]),
+                        "area": "right",
+                        "tab_id": tab_id,
+                        "tab_name": tab_names.get(tab_id, f"Вкладка {tab_id}"),
+                        "group": group_paths.get(int(row["parentID"] or 0)) or _UNGROUPED,
+                        "text": text,
+                    }
+                )
+
+        for index, row in enumerate(found):
+            row["order"] = index
+        return found
 
     def find(
         self,
@@ -1210,30 +1412,20 @@ class CleaningTools:
     ) -> int:
         """Replace text in every matching phrase and return the change count.
 
-        The new ciphertext is written to ``Phrases.Phrase`` and every
-        ``ResTable.Phrase`` leaf that references the phrase, in one
-        transaction.  ``ParValueImp.Phrase`` is **not** rewritten: the
-        reference leaves it stale (verified on ``clean-fixture-work.kap``,
-        2026-12-02).  Group names (``ResTable`` rows with ``isGroup = 1``)
-        and ``Clusters.Name`` are not touched either.
-
-        A replacement that would create a second phrase with the same text
-        (case-insensitive) is skipped, which is what the reference does: it
-        warns "фраза … уже существует", continues with the remaining rows and
-        reports the number of successful replacements (25 of 29 in the
-        experiment).  Two phrases that become identical are therefore never
-        merged by this method; run :meth:`find_duplicates` afterwards.
+        Thin backwards-compatible wrapper around :meth:`replace_phrases`; the
+        oracle's «Заменить всё» uses the structured result.  See that method
+        for the duplicate/empty rules.
 
         Args:
             query: Literal substring or regular expression.
-            replacement: Replacement text.  In regex mode Python
-                backreferences (``\\1``) are supported.
-            regex: Treat ``query`` as a Python regular expression.
+            replacement: Replacement text.  In regex mode both Python
+                backreferences (``\\1``) and .NET tokens (``$1``, ``${name}``,
+                ``$&``) are accepted.
+            regex: Treat ``query`` as a regular expression.
             case_sensitive: Disable case folding.
             scope: ``"all"`` (both panes), ``"results"`` (right) or
                 ``"clusters"`` (left working set).
-            match: ``"part"`` (part of a phrase), ``"word"`` (whole word) or
-                ``"phrase"`` (whole phrase).
+            match: ``"part"``, ``"word"`` or ``"phrase"``.
 
         Returns:
             Number of phrases whose text changed.
@@ -1243,24 +1435,77 @@ class CleaningTools:
                 scope/match is unknown, or the project is read-only.
         """
         scope = _normalize_choice(scope, _SCOPES, "scope")
+        return self.replace_phrases(
+            query,
+            replacement,
+            regex=regex,
+            case_sensitive=case_sensitive,
+            area=_AREA_SCOPE[scope],
+            tabs="all",
+            match=match,
+        )["replaced"]
+
+    def replace_phrases(
+        self,
+        query: str,
+        replacement: str,
+        regex: bool = False,
+        case_sensitive: bool = False,
+        area: str = "both",
+        tabs: str = "all",
+        match: str = "part",
+        left_tab_id: int | None = None,
+        right_tab_id: int | None = None,
+        phrase_ids: Sequence[int] | None = None,
+    ) -> dict[str, Any]:
+        """Replace matching phrase texts and return a structured report.
+
+        Only ``Phrases.Phrase`` and the ``ResTable`` leaves that reference the
+        phrase are rewritten; ``ParValueImp.Phrase``, group names and
+        ``Clusters.Name`` stay stale (verified against the oracle).
+
+        A replacement that would create a second phrase with the same text
+        (case-insensitive) is skipped and reported in ``skipped`` with the
+        oracle's warning text; processing continues.  An empty result is
+        skipped the same way.  ``phrase_ids`` restricts the operation to the
+        found rows selected in the UI (``Заменить (F1)``); ``None`` means every
+        phrase matching the search parameters.
+
+        Args:
+            query: Literal substring or regular expression.
+            replacement: Replacement text; .NET ``$1``/``${name}``/``$&`` work
+                in regex mode.
+            regex: Treat ``query`` as a regular expression.
+            case_sensitive: Disable case folding.
+            area: ``"both"``, ``"left"`` or ``"right"``.
+            tabs: ``"all"`` or ``"current"``.
+            match: ``"part"``, ``"word"`` or ``"phrase"``.
+            left_tab_id: Active left tab for ``tabs="current"``.
+            right_tab_id: Active right tab for ``tabs="current"``.
+            phrase_ids: Optional master ids to restrict the replacement.
+
+        Returns:
+            ``{"replaced": int, "results": [...], "skipped": [...],
+            "changed_ids": [...]}``.
+
+        Raises:
+            KapError: If the query is empty, the regex is invalid, a mode is
+                unknown, or the project is read-only.
+        """
+        area = _normalize_choice(area, _AREAS, "area")
+        tabs = _normalize_choice(tabs, _TAB_MODES, "tabs")
         match = _normalize_choice(match, _MATCH_MODES, "match mode")
         if not isinstance(query, str) or not query:
             raise KapError("search query must not be empty")
         replacement = "" if replacement is None else str(replacement)
         flags = 0 if case_sensitive else re.IGNORECASE
+
         if regex:
-            try:
-                if match == "phrase":
-                    pattern = re.compile(f"^(?:{query})$", flags)
-                elif match == "word":
-                    pattern = re.compile(f"(?<!\\w)(?:{query})(?!\\w)", flags)
-                else:
-                    pattern = re.compile(query, flags)
-            except re.error as exc:
-                raise KapError(f"invalid regular expression: {exc}") from exc
+            pattern = self._compile_regex(query, case_sensitive, match)
+            template = _dotnet_replacement(replacement)
 
             def new_text(text: str) -> str:
-                return pattern.sub(replacement, text)
+                return pattern.sub(template, text)
 
         elif match == "phrase":
             if case_sensitive:
@@ -1291,41 +1536,117 @@ class CleaningTools:
                 # A lambda keeps backslashes in ``replacement`` literal.
                 return pattern.sub(lambda _match: replacement, text)
 
+        if phrase_ids is None:
+            wanted = sorted(
+                {
+                    int(row["phrase_id"])
+                    for row in self.find_rows(
+                        query,
+                        regex=regex,
+                        case_sensitive=case_sensitive,
+                        area=area,
+                        tabs=tabs,
+                        match=match,
+                        left_tab_id=left_tab_id,
+                        right_tab_id=right_tab_id,
+                    )
+                }
+            )
+        else:
+            wanted = list(dict.fromkeys(int(item) for item in phrase_ids))
+
+        texts: dict[int, str] = {}
+        for chunk in _chunks(wanted):
+            marks = ",".join("?" * len(chunk))
+            for row in self._conn.execute(
+                f"SELECT Id, Phrase FROM Phrases WHERE Id IN ({marks})", tuple(chunk)
+            ):
+                texts[int(row[0])] = crypto.decrypt_text(str(row[1] or ""))
+
         existing: dict[str, set[int]] = defaultdict(set)
         for record in self._iter_phrases("all"):
             existing[record.text.strip().casefold()].add(record.pid)
         taken: set[str] = set()
+        results: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        updates: list[tuple[int, str]] = []
         try:
-            updates: list[tuple[int, str]] = []
-            for record in self._iter_phrases(scope):
-                updated = new_text(record.text)
-                if updated == record.text:
+            for phrase_id in wanted:
+                text = texts.get(phrase_id)
+                if text is None:
+                    skipped.append(
+                        {
+                            "phrase_id": phrase_id,
+                            "phrase": "",
+                            "replacement": "",
+                            "reason": "missing",
+                            "message": f"Фраза #{phrase_id} не найдена",
+                        }
+                    )
+                    continue
+                updated = new_text(text)
+                if updated == text:
                     continue
                 if not updated.strip():
+                    skipped.append(
+                        {
+                            "phrase_id": phrase_id,
+                            "phrase": text,
+                            "replacement": updated,
+                            "reason": "empty",
+                            "message": f'Замена фразы "{text}" пропущена: пустой результат',
+                        }
+                    )
                     continue
                 key = updated.strip().casefold()
                 # The reference refuses to create a duplicate phrase; the
                 # phrase's own old text is not a conflict.
-                if key in taken or existing.get(key, set()) - {record.pid}:
+                if key in taken or existing.get(key, set()) - {phrase_id}:
+                    skipped.append(
+                        {
+                            "phrase_id": phrase_id,
+                            "phrase": text,
+                            "replacement": updated,
+                            "reason": "duplicate",
+                            "message": (
+                                f'Замена фразы "{text}" на фразу "{updated}" не может '
+                                f'быть произведена, так как фраза "{updated}" уже существует'
+                            ),
+                        }
+                    )
                     continue
                 taken.add(key)
-                updates.append((record.pid, updated))
+                updates.append((phrase_id, updated))
+                results.append(
+                    {
+                        "phrase_id": phrase_id,
+                        "old_phrase": text,
+                        "new_phrase": updated,
+                        "replaced": True,
+                    }
+                )
         except re.error as exc:
             raise KapError(f"invalid regular expression replacement: {exc}") from exc
-        if not updates:
-            return 0
-        conn = self._write_conn()
-        with self._lock, transaction(conn):
-            for phrase_id, text in updates:
-                encrypted = crypto.encrypt(text)
-                conn.execute(
-                    "UPDATE Phrases SET Phrase = ? WHERE Id = ?", (encrypted, phrase_id)
-                )
-                conn.execute(
-                    "UPDATE ResTable SET Phrase = ? WHERE isGroup = 0 AND PhraseID = ?",
-                    (encrypted, phrase_id),
-                )
-        return len(updates)
+
+        if updates:
+            conn = self._write_conn()
+            with self._lock, transaction(conn):
+                for phrase_id, text in updates:
+                    encrypted = crypto.encrypt(text)
+                    conn.execute(
+                        "UPDATE Phrases SET Phrase = ? WHERE Id = ?",
+                        (encrypted, phrase_id),
+                    )
+                    conn.execute(
+                        "UPDATE ResTable SET Phrase = ? WHERE isGroup = 0 AND PhraseID = ?",
+                        (encrypted, phrase_id),
+                    )
+        return {
+            "replaced": len(updates),
+            "results": results,
+            "skipped": skipped,
+            "changed_ids": [phrase_id for phrase_id, _text in updates],
+        }
 
     # ------------------------------------------------------------------
     # filters

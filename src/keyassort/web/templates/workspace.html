@@ -2,6 +2,30 @@
 {% block title %}Рабочее место{% endblock %}
 {% block head %}
 <link rel="stylesheet" href="/static/workspace.css?v={{ asset_version }}">
+<style>
+  .ka-find-dialog { width: min(900px, 96vw); }
+  .ka-find-tabs { display: flex; gap: 2px; border-bottom: 1px solid #cfcfcf; }
+  .ka-find-tab { padding: 4px 14px; border: 1px solid #c2c2c2; border-bottom: 0;
+    border-radius: 3px 3px 0 0; background: #f2f2f2; color: #333; font: inherit;
+    font-size: 12px; cursor: pointer; }
+  .ka-find-tab.active { background: #fff; color: #145c33; font-weight: 600; }
+  .ka-find-row { display: flex; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+  .ka-find-row label { flex: 1 1 260px; }
+  .ka-find-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 20px; }
+  .ka-find-grid label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+  .ka-find-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .ka-find-count { font-size: 12px; white-space: nowrap; }
+  .ka-find-message { flex: 1 1 220px; color: #9c3127; font-size: 12px; }
+  .ka-find-table-wrap { max-height: 300px; overflow: auto; border: 1px solid #d5d5d5;
+    background: #fff; }
+  .ka-find-table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  .ka-find-table th, .ka-find-table td { padding: 2px 6px; border-bottom: 1px solid #eee;
+    text-align: left; white-space: nowrap; }
+  .ka-find-table th { position: sticky; top: 0; background: #f3f3f3; }
+  .ka-find-table tbody tr:hover { background: #f1f7f3; }
+  .ka-find-table tbody tr.selected { background: #dcefe2; }
+  .ka-find-table td.ka-find-phrase { white-space: normal; }
+</style>
 {% endblock %}
 {% block body_class %}workspace-body{% endblock %}
 {% block content %}
@@ -703,27 +727,133 @@
   </div>
 
   <div class="ka-overlay" data-modal="find" hidden>
-    <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-find-title">
+    <div class="ka-dialog ka-find-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-find-title">
       <div class="ka-dialog-head"><span id="ka-find-title">Найти и заменить</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
-        <div class="ka-row-inline">
-          <label>Найти <input type="text" data-find-query autocomplete="off"></label>
-          <label>Заменить <input type="text" data-find-replace autocomplete="off"></label>
+        <div class="ka-find-tabs" role="tablist" aria-label="Найти и заменить">
+          <button type="button" class="ka-find-tab active" role="tab" aria-selected="true" data-find-tab="find">Найти</button>
+          <button type="button" class="ka-find-tab" role="tab" aria-selected="false" data-find-tab="replace">Заменить</button>
         </div>
-        <label class="ka-check"><input type="checkbox" data-find-case> Учитывать регистр</label>
-        <label>Область поиска
-          <select data-find-scope>
-            <option value="all">Слева и справа</option>
-            <option value="clusters">Текущая левая вкладка</option>
-            <option value="results">Текущая правая вкладка</option>
-          </select>
-        </label>
-        <div class="ka-collect-result" data-find-result></div>
+
+        <section data-find-panel="find">
+          <div class="ka-find-row">
+            <label>Найти <input type="text" data-find-query autocomplete="off"></label>
+            <label class="ka-check"><input type="checkbox" data-find-case> Учитывать регистр</label>
+          </div>
+          <div class="ka-find-grid">
+            <label>Область поиска
+              <select data-find-area>
+                <option value="both">Слева и справа</option>
+                <option value="left">Только слева</option>
+                <option value="right">Только справа</option>
+              </select>
+            </label>
+            <label>Вкладки
+              <select data-find-tabs>
+                <option value="all">Все вкладки</option>
+                <option value="current">Текущая вкладка</option>
+              </select>
+            </label>
+            <label>Режим поиска
+              <select data-find-mode>
+                <option value="normal">Обычный</option>
+                <option value="regex">Регулярное выражение</option>
+              </select>
+            </label>
+            <label>Режим слов
+              <select data-find-words>
+                <option value="part">Часть фразы</option>
+                <option value="word">Слово целиком</option>
+                <option value="phrase">Фраза целиком</option>
+              </select>
+            </label>
+          </div>
+          <a class="ka-hint" href="https://support.google.com/a/answer/1371415?hl=ru" target="_blank" rel="noopener">Регулярное выражение</a>
+          <div class="ka-find-foot">
+            <span class="ka-find-count" data-find-count>Найдено фраз: 0</span>
+            <span class="ka-find-message" data-find-message></span>
+            <button type="button" class="ka-btn ka-btn-primary" data-find-run>Найти всё (Ent)</button>
+          </div>
+        </section>
+
+        <section data-find-panel="replace" hidden>
+          <div class="ka-find-row">
+            <label>Найти <input type="text" data-find-query-replace autocomplete="off"></label>
+            <label class="ka-check"><input type="checkbox" data-find-case-replace> Учитывать регистр</label>
+          </div>
+          <label>Заменить <input type="text" data-find-replace autocomplete="off"></label>
+          <div class="ka-find-grid">
+            <label>Область поиска
+              <select data-find-area-replace>
+                <option value="both">Слева и справа</option>
+                <option value="left">Только слева</option>
+                <option value="right">Только справа</option>
+              </select>
+            </label>
+            <label>Вкладки
+              <select data-find-tabs-replace>
+                <option value="all">Все вкладки</option>
+                <option value="current">Текущая вкладка</option>
+              </select>
+            </label>
+            <label>Режим поиска
+              <select data-find-mode-replace>
+                <option value="normal">Обычный</option>
+                <option value="regex">Регулярное выражение</option>
+              </select>
+            </label>
+            <label>Режим слов
+              <select data-find-words-replace>
+                <option value="part">Часть фразы</option>
+                <option value="word">Слово целиком</option>
+                <option value="phrase">Фраза целиком</option>
+              </select>
+            </label>
+          </div>
+          <a class="ka-hint" href="https://support.google.com/a/answer/1371415?hl=ru" target="_blank" rel="noopener">Регулярное выражение</a>
+          <div class="ka-find-foot">
+            <span class="ka-find-count" data-find-count-replace>Найдено фраз: 0</span>
+            <span class="ka-find-message" data-find-message-replace></span>
+            <button type="button" class="ka-btn" data-find-replace-one>Заменить (F1)</button>
+            <button type="button" class="ka-btn" data-find-replace-all>Заменить всё</button>
+            <button type="button" class="ka-btn ka-btn-primary" data-find-run-replace>Найти всё (Ent)</button>
+          </div>
+        </section>
+
+        <div class="ka-find-table-wrap">
+          <table class="ka-find-table">
+            <thead>
+              <tr>
+                <th aria-label="Выбор"></th>
+                <th>Область</th>
+                <th>Вкладка</th>
+                <th>Группа</th>
+                <th>Найденая фраза</th>
+              </tr>
+            </thead>
+            <tbody data-find-rows></tbody>
+          </table>
+        </div>
       </div>
       <div class="ka-dialog-foot">
         <button type="button" class="ka-btn" data-close>Закрыть</button>
-        <button type="button" class="ka-btn" data-confirm="find">Найти всё</button>
-        <button type="button" class="ka-btn ka-btn-primary" data-confirm="replace">Заменить</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="reparse" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-reparse-title">
+      <div class="ka-dialog-head"><span id="ka-reparse-title">Внимание!</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <p>После переименования, выдача по новым фразам будет отличаться. Пересобрать выдачу по фразам?</p>
+        <label class="ka-check"><input type="radio" name="ka-reparse-engine" value="yandex"> Только Яндекс</label>
+        <label class="ka-check"><input type="radio" name="ka-reparse-engine" value="google" checked> Только Google</label>
+        <label class="ka-check"><input type="radio" name="ka-reparse-engine" value="both"> Обе поисковые системы</label>
+        <p class="ka-hint" data-reparse-status></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-reparse-cancel>Отмена</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-reparse-run>Пересобрать</button>
       </div>
     </div>
   </div>
@@ -921,4 +1051,5 @@
 </div>
 <script src="/static/workspace.js?v={{ asset_version }}" defer></script>
 <script src="/static/workspace-tools.js?v={{ asset_version }}" defer></script>
+<script src="/static/workspace-find.js?v={{ asset_version }}" defer></script>
 {% endblock %}

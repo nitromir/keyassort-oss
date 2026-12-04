@@ -28,6 +28,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
@@ -42,7 +43,12 @@ from keyassort import KapError, crypto, db, formats
 from keyassort import autocheck, importer, notices, serp, settingsdb
 from keyassort.cleaning import CleaningTools
 from keyassort.clustering import ClusterEngine, apply_clusters
-from keyassort.collect import CollectionSettings, CollectionWriter, XmlRiverCollector
+from keyassort.collect import (
+    CollectError,
+    CollectionSettings,
+    CollectionWriter,
+    XmlRiverCollector,
+)
 from keyassort.kap import KapProject
 from keyassort.niche import NicheAnalysis
 from keyassort.positions import PositionStore
@@ -105,6 +111,15 @@ SETTINGS_BOOL_KEYS = tuple(
     for key in SETTINGS_KEYS
     if key not in ("mode", "strength", "top_n", "custom_urls")
 )
+
+#: 3.1 verdict: the oracle keeps the active engine only in the static
+#: ``GlobalParams.dataCollectionSettings.SearchSystem`` (decompiled.cs:11327,
+#: initialised at :12089); no ``Properties`` key was found in the vendor
+#: autosave diff (only ``WidthLeft_*`` keys).  The clone therefore persists it
+#: explicitly in ``Properties`` with the documented default storage.
+ACTIVE_ENGINE_KEY = "OSS.ActiveEngine"
+COLLECT_ENGINE_SUFFIX = {"google": "Google", "yandex": "Yandex"}
+COLLECT_DEFAULTS = {"top_n": 20, "region": "-1"}
 
 
 # ---------------------------------------------------------------------------
@@ -1006,6 +1021,98 @@ def _normalize_engine(engine: Any) -> str:
     return "yandex" if text in ("yandex", "яндекс", "ya", "y", "1") else "google"
 
 
+def _require_engine(engine: Any) -> str:
+    """Strict engine parse for collection/clustering (3.4).
+
+    An empty or unknown active engine must fail before any ``SprUrls`` or
+    ``Clusters`` write, instead of silently falling back to Google.
+    """
+    text = str(engine or "").strip().casefold()
+    if not text:
+        raise WebError("Не выбран активный движок", 400)
+    if text in ("yandex", "яндекс", "ya", "y", "1"):
+        return "yandex"
+    if text in ("google", "гугл", "go", "g", "2"):
+        return "google"
+    raise WebError(f"Неизвестный движок: {engine}", 400)
+
+
+def _read_active_engine(conn: sqlite3.Connection) -> str:
+    try:
+        row = conn.execute(
+            "SELECT PropertyValue FROM Properties WHERE PropertyName = ?",
+            (ACTIVE_ENGINE_KEY,),
+        ).fetchone()
+    except sqlite3.Error:
+        return "google"
+    value = str(row[0] or "").strip() if row else ""
+    if value.casefold() in ("google", "yandex"):
+        return value.casefold()
+    return "google"
+
+
+def _write_active_engine(conn: sqlite3.Connection, engine: str) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO Properties (PropertyName, PropertyValue) VALUES (?, ?)",
+        (ACTIVE_ENGINE_KEY, engine),
+    )
+
+
+def _read_collect_preferences(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    """Read per-engine TOP/region from ``Properties`` (spec 3.6)."""
+    names = [
+        f"OSS.Collect{suffix}_{field}"
+        for suffix in COLLECT_ENGINE_SUFFIX.values()
+        for field in ("Top", "Region")
+    ]
+    try:
+        stored = {
+            str(row[0]): str(row[1])
+            for row in conn.execute(
+                "SELECT PropertyName, PropertyValue FROM Properties "
+                f"WHERE PropertyName IN ({','.join('?' for _ in names)})",
+                names,
+            )
+        }
+    except sqlite3.Error:
+        stored = {}
+    result: dict[str, dict[str, Any]] = {}
+    for engine, suffix in COLLECT_ENGINE_SUFFIX.items():
+        top = _as_int(stored.get(f"OSS.Collect{suffix}_Top"), 0)
+        region = stored.get(f"OSS.Collect{suffix}_Region", "").strip()
+        result[engine] = {
+            "top_n": top if top > 0 else COLLECT_DEFAULTS["top_n"],
+            "region": region or COLLECT_DEFAULTS["region"],
+        }
+    return result
+
+
+def _write_collect_preferences(
+    conn: sqlite3.Connection, engine: str, top_n: int, region: str
+) -> None:
+    suffix = COLLECT_ENGINE_SUFFIX[engine]
+    conn.execute(
+        "INSERT OR REPLACE INTO Properties (PropertyName, PropertyValue) VALUES (?, ?)",
+        (f"OSS.Collect{suffix}_Top", str(int(top_n))),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO Properties (PropertyName, PropertyValue) VALUES (?, ?)",
+        (f"OSS.Collect{suffix}_Region", str(region)),
+    )
+
+
+def _collect_status_set(app: FastAPI, status_id: str, **fields: Any) -> None:
+    """Store the processed-phrase counter of a collection run (3.3)."""
+    with app.state.collect_status_lock:
+        slot = app.state.collect_status.setdefault(str(status_id or ""), {})
+        slot.update(fields)
+
+
+def _collect_status_get(app: FastAPI, status_id: str) -> dict[str, Any]:
+    with app.state.collect_status_lock:
+        return dict(app.state.collect_status.get(str(status_id or ""), {}))
+
+
 def _engine_code(engine: Any) -> int:
     """Return the ``SprUrls.SearchSystem`` value for a normalized engine."""
     return 1 if _normalize_engine(engine) == "yandex" else 2
@@ -1688,6 +1795,11 @@ def create_app(
     )
     app.state.kap_path = project_path
     app.state.readonly = bool(readonly)
+    #: Process-local progress of running collection requests (3.3).  The
+    #: collector is synchronous, so the UI polls this while the POST is open
+    #: and after an abort/error.
+    app.state.collect_status: dict[str, dict[str, Any]] = {}
+    app.state.collect_status_lock = threading.Lock()
     if settings_db is None:
         from keyassort.collect import DEFAULT_SETTINGS_DB
 
@@ -2889,18 +3001,46 @@ def create_app(
         ids: str = Form(...),
         top_n: int = Form(10),
         engine: str = Form("google"),
+        sources: str = Form(""),
     ):
-        """Compare the SERP tops of 2-10 selected phrases (CLU-13)."""
+        """Compare the SERP tops of 2-10 selected phrases (CLU-13).
+
+        ``sources`` is the explicit list chosen in the dialog
+        (``google,yandex``); the comparison never depends on the currently
+        active engine.  The legacy single ``engine`` field is kept for old
+        callers and used only when ``sources`` is empty.
+        """
         phrase_ids = [int(item) for item in ids.replace(" ", "").split(",") if item]
         phrase_ids = list(dict.fromkeys(phrase_ids))
         if not 2 <= len(phrase_ids) <= 10:
             raise WebError("Фраз для сравнения должно быть минимум 2 и максимум 10.", 400)
+        depth = max(1, min(int(top_n or 10), 100))
+        chosen: list[str] = []
+        for token in str(sources or "").replace(" ", "").split(","):
+            value = token.strip().casefold()
+            if not value or value in chosen:
+                continue
+            if value not in ("google", "yandex"):
+                raise WebError(f"Неизвестный источник сравнения: {token}", 400)
+            chosen.append(value)
         with _open(request.app.state.kap_path, readonly=True) as project:
-            result = ClusterEngine(project).compare_tops(
-                phrase_ids,
-                max(1, min(int(top_n or 10), 100)),
-                engine=engine if engine in ("yandex", "google") else None,
-            )
+            engine_obj = ClusterEngine(project)
+            if chosen:
+                results = {
+                    name: engine_obj.compare_tops(phrase_ids, depth, engine=name)
+                    for name in chosen
+                }
+                payload: dict[str, Any] = {
+                    "top_n": depth,
+                    "sources": chosen,
+                    "by_source": results,
+                }
+                if len(chosen) == 1:
+                    payload.update(results[chosen[0]])
+                return payload
+            engine_filter = engine if engine in ("yandex", "google") else None
+            result = engine_obj.compare_tops(phrase_ids, depth, engine=engine_filter)
+        result["sources"] = [engine_filter or "both"]
         return result
 
     @app.get("/api/workspace/positions")
@@ -3483,15 +3623,43 @@ def create_app(
             removed = SerpRepository(project).clear()
         return {"ok": True, "removed": int(removed)}
 
+    @app.get("/api/workspace/engine")
+    def workspace_engine_read(request: Request):
+        """Return the persisted active engine and per-engine collect defaults.
+
+        3.1: the vendor keeps the choice in memory only
+        (``GlobalParams.dataCollectionSettings.SearchSystem``); the clone
+        stores it in ``Properties`` (``OSS.ActiveEngine``) so it survives a
+        restart.
+        """
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            conn = project.connection
+            engine = _read_active_engine(conn)
+            collect = _read_collect_preferences(conn)
+        return {"engine": engine, "collect": collect}
+
+    @app.post("/api/workspace/engine", dependencies=writable)
+    def workspace_engine_write(request: Request, engine: str = Form("")):
+        engine_name = _require_engine(engine)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            _write_active_engine(project.connection, engine_name)
+            project.connection.commit()
+        return {"ok": True, "engine": engine_name}
+
+    @app.get("/api/workspace/collect/status")
+    def workspace_collect_status(request: Request, status_id: str = ""):
+        """Processed/total counter of the last collection run (3.3)."""
+        return _collect_status_get(request.app, status_id)
+
     @app.post("/api/workspace/collect", dependencies=writable)
     def workspace_collect(
         request: Request,
         kind: str = Form(...),
         ids: str = Form(""),
         text: str = Form(""),
-        engine: str = Form("google"),
-        top_n: int = Form(10),
-        region: str = Form(""),
+        engine: str = Form(""),
+        top_n: int | None = Form(None),
+        region: str | None = Form(None),
         domain: str = Form(""),
         language: str = Form(""),
         device: str = Form(""),
@@ -3500,6 +3668,7 @@ def create_app(
         tab: str = Form("clusters"),
         tab_id: int | None = Form(None),
         group_id: int = Form(0),
+        status_id: str = Form(""),
     ):
         """Collect suggestions, Wordstat frequency or SERP through XMLRiver.
 
@@ -3509,11 +3678,19 @@ def create_app(
           the engine; nothing is deleted.
         * ``mode=all`` - re-collect; only the target engine's rows are
           replaced, the other engine's block is untouched.
+        * ``mode=add`` - collect every phrase and append new URLs; previous
+          rows are kept.
+        * ``mode=checked`` - only the phrases marked in the dialog (``ids``).
         * when ``mode`` is omitted the legacy replace path is kept (``all``),
           so the find/reparse caller needs no change.
 
         ``scope`` selects the phrase set for SERP: ``selected`` (the ``ids``
         form field), ``pane`` (``tab``), ``left``/``right`` or ``both``.
+        An empty engine is rejected before any write (3.4); TOP and region
+        are stored per engine and reused when the request omits them (3.6).
+        ``status_id`` names the progress slot polled through
+        ``/api/workspace/collect/status`` (3.3).
+
         Credentials come from ``XMLRIVER_URL`` / ``XMLRIVER_USER`` /
         ``XMLRIVER_KEY``, the ``OSS.XmlRiverUrl`` project property or the
         vendor's global ``SettingsDB``.  Without them the endpoint answers 400
@@ -3521,10 +3698,96 @@ def create_app(
         """
         if kind not in ("suggestions", "questions", "wordstat", "serp"):
             raise WebError(f"Неизвестный тип сбора: {kind}", 400)
-        engine_name = _normalize_engine(engine)
+        engine_name = _require_engine(engine)
+        collect_mode = (mode or "").strip().lower()
+        if not collect_mode:
+            collect_mode = "all" if kind == "serp" else "new"
+        if collect_mode not in ("new", "all", "add", "checked"):
+            raise WebError(
+                f"Неизвестный режим сбора: {mode}. Ожидается new, all, add или checked",
+                400,
+            )
         phrase_ids = [int(item) for item in ids.replace(" ", "").split(",") if item]
         phrase_ids = list(dict.fromkeys(phrase_ids))
-        with _open(request.app.state.kap_path, readonly=False) as project:
+        if kind == "serp" and collect_mode == "checked" and not phrase_ids:
+            raise WebError("Режим «Только отмеченные»: отметьте фразы", 400)
+        _collect_status_set(
+            request.app,
+            status_id,
+            state="running",
+            processed=0,
+            total=0,
+            engine=engine_name,
+            mode=collect_mode,
+        )
+        try:
+            payload = _collect_payload(
+                project_path=request.app.state.kap_path,
+                kind=kind,
+                engine_name=engine_name,
+                collect_mode=collect_mode,
+                phrase_ids=phrase_ids,
+                seed=text.strip(),
+                scope=scope,
+                tab=tab,
+                tab_id=tab_id,
+                group_id=int(group_id or 0),
+                top_n=top_n,
+                region=region,
+                domain=domain,
+                language=language,
+                device=device,
+                status_id=status_id,
+                app=request.app,
+            )
+        except WebError as exc:
+            _collect_status_set(
+                request.app,
+                status_id,
+                state="error",
+                message=exc.message,
+            )
+            raise
+        except (_CORE_ERRORS + (CollectError,)) as exc:
+            _collect_status_set(
+                request.app,
+                status_id,
+                state="error",
+                message=_error_text(exc),
+            )
+            raise WebError(_error_text(exc), 502) from exc
+        _collect_status_set(
+            request.app,
+            status_id,
+            state="done",
+            processed=int(payload.get("collected") or 0),
+            total=int(payload.get("phrases") or payload.get("collected") or 0),
+            urls=int(payload.get("urls_written") or 0),
+        )
+        return payload
+
+    def _collect_payload(
+        *,
+        project_path: Path,
+        kind: str,
+        engine_name: str,
+        collect_mode: str,
+        phrase_ids: list[int],
+        seed: str,
+        scope: str,
+        tab: str,
+        tab_id: int | None,
+        group_id: int,
+        top_n: int | None,
+        region: str | None,
+        domain: str,
+        language: str,
+        device: str,
+        status_id: str,
+        app: FastAPI,
+    ) -> dict[str, Any]:
+        """Body of the collection endpoint, split out for the 3.3 status hook."""
+        with _open(project_path, readonly=False) as project:
             conn = project.connection
             text_rows: list[tuple[int, str]] = []
             for phrase_id in phrase_ids:
@@ -3533,9 +3796,12 @@ def create_app(
                 ).fetchone()
                 if row is not None:
                     text_rows.append((phrase_id, _decrypt(row[0])))
-            seed = text.strip()
-            if kind == "serp" and str(scope).strip().lower() != "selected":
-                scoped = _collect_scope_ids(conn, scope, tab, tab_id, int(group_id or 0))
+            if (
+                kind == "serp"
+                and collect_mode != "checked"
+                and str(scope).strip().lower() != "selected"
+            ):
+                scoped = _collect_scope_ids(conn, scope, tab, tab_id, group_id)
                 scoped_texts: dict[int, str] = {}
                 for start in range(0, len(scoped), 500):
                     chunk = scoped[start : start + 500]
@@ -3557,20 +3823,6 @@ def create_app(
             if not text_rows:
                 raise WebError("Не выбраны фразы для сбора", 400)
 
-            collect_mode = (mode or "").strip().lower()
-            if not collect_mode:
-                collect_mode = "all" if kind == "serp" else "new"
-            if collect_mode not in ("new", "all", "add", "checked"):
-                raise WebError(
-                    f"Неизвестный режим сбора: {mode}. Ожидается new или all", 400
-                )
-            if collect_mode in ("add", "checked"):
-                raise WebError(
-                    "Режимы «Добавить» и «Только отмеченные» ещё не подтверждены "
-                    "оракулом; доступны «Собрать все» и «Только новые»",
-                    400,
-                )
-
             targets = text_rows
             skipped = 0
             if kind == "serp" and all(phrase_id for phrase_id, _text in text_rows):
@@ -3587,6 +3839,33 @@ def create_app(
                     if phrase_id in target_set
                 ]
                 skipped = len(text_rows) - len(targets)
+
+            preferences = _read_collect_preferences(conn)
+            if kind == "serp":
+                top_value = (
+                    int(top_n) if top_n is not None and int(top_n) > 0
+                    else preferences[engine_name]["top_n"]
+                )
+                region_value = (
+                    str(region).strip() if region is not None and str(region).strip()
+                    else preferences[engine_name]["region"]
+                )
+                # Per-engine TOP/region live in Properties and are reused when
+                # the caller omits the form fields (3.6).
+                _write_collect_preferences(conn, engine_name, top_value, region_value)
+                conn.commit()
+            else:
+                top_value = int(top_n) if top_n and int(top_n) > 0 else 10
+                region_value = str(region).strip() if region is not None else ""
+            _collect_status_set(
+                app,
+                status_id,
+                state="running",
+                processed=0,
+                total=len(targets),
+                engine=engine_name,
+                mode=collect_mode,
+            )
 
             if kind == "serp" and not targets:
                 # Everything already has rows for this engine in ``new`` mode.
@@ -3630,8 +3909,19 @@ def create_app(
             collector = XmlRiverCollector(
                 url, user=user or None, key=key or None
             )
+
+            def progress(done: int, total: int, phrase: str) -> None:
+                _collect_status_set(
+                    app,
+                    status_id,
+                    state="running",
+                    processed=int(done),
+                    total=int(total),
+                    phrase=phrase,
+                )
+
             options = {
-                "region": region.strip() or None,
+                "region": region_value or None,
                 "language": language.strip() or None,
             }
             if kind in ("suggestions", "questions"):
@@ -3639,7 +3929,7 @@ def create_app(
                     "", " как", " что", " почему", " где", " когда", " сколько", " какой",
                 )
                 suggestions: list[str] = []
-                for _phrase_id, phrase_text in text_rows[:20]:
+                for index, (_phrase_id, phrase_text) in enumerate(text_rows[:20], start=1):
                     suggestions.extend(
                         collector.collect_suggestions(
                             phrase_text,
@@ -3648,6 +3938,7 @@ def create_app(
                             **options,
                         )
                     )
+                    progress(index, min(len(text_rows), 20), phrase_text)
                 payload: dict[str, Any] = {
                     "kind": kind,
                     "engine": engine_name,
@@ -3657,6 +3948,7 @@ def create_app(
             elif kind == "wordstat":
                 frequencies, edges = collector.collect_wordstat_with_edges(
                     text_rows[0][1] if len(text_rows) == 1 else [t for _i, t in text_rows],
+                    progress=progress,
                     **options,
                 )
                 writer = CollectionWriter(project)
@@ -3682,9 +3974,10 @@ def create_app(
                 serp_data = collector.collect_serp(
                     [t for _i, t in targets],
                     engine=engine_name,
-                    top_n=max(1, min(int(top_n or 10), 100)),
+                    top_n=max(1, min(int(top_value), 100)),
                     domain=domain.strip() or None,
                     device=device.strip() or None,
+                    progress=progress,
                     **options,
                 )
                 store = SerpRepository(project)
@@ -3693,7 +3986,11 @@ def create_app(
                 for phrase_id, phrase_text in targets:
                     if phrase_id:
                         written += store.set_phrase_urls(
-                            phrase_id, engine_name, serp_data.get(phrase_text, [])
+                            phrase_id,
+                            engine_name,
+                            serp_data.get(phrase_text, []),
+                            top_n=top_value,
+                            append=collect_mode == "add",
                         )
                         collected += 1
                 payload = {
@@ -3706,6 +4003,8 @@ def create_app(
                     "skipped": skipped,
                     "urls": written,
                     "urls_written": written,
+                    "top_n": top_value,
+                    "region": region_value,
                 }
         return payload
 
@@ -3743,13 +4042,13 @@ def create_app(
         mode: str = Form("middle"),
         strength: int = Form(3),
         top_n: int = Form(10),
-        engine: str = Form("google"),
+        engine: str = Form(""),
         migration: str = Form("1"),
         tab_id: int | None = Form(None),
     ):
         if mode not in ("soft", "middle", "hard"):
             raise WebError(f"Неизвестный режим кластеризации: {mode}", 400)
-        engine_name = _normalize_engine(engine)
+        engine_name = _require_engine(engine)
         with _open(request.app.state.kap_path, readonly=False) as project:
             # The oracle clusters the visible working set of the active tab
             # (Phrases.Visible = 1) and binds the run to one engine; phrases

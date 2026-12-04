@@ -778,6 +778,10 @@
       <div class="ka-dialog-head"><span id="ka-compare-title">Сравнить топы</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
         <p class="ka-hint" data-compare-hint></p>
+        <p class="ka-hint">Источники сравнения:
+          <label><input type="checkbox" data-compare-source value="google" checked> Google</label>
+          <label><input type="checkbox" data-compare-source value="yandex"> Yandex</label>
+        </p>
         <div class="ka-compare-grid" data-compare-grid></div>
       </div>
       <div class="ka-dialog-foot">
@@ -800,9 +804,15 @@
             <select data-collect-mode>
               <option value="new" selected>Только новые</option>
               <option value="all">Собрать все</option>
-              <option value="add" disabled>Добавить (недоступно)</option>
-              <option value="checked" disabled>Только отмеченные (недоступно)</option>
+              <option value="add">Добавить</option>
+              <option value="checked">Только отмеченные</option>
             </select>
+          </label>
+          <label>TOP
+            <input type="number" min="1" max="100" data-collect-top value="20">
+          </label>
+          <label>Регион
+            <input type="text" data-collect-region value="-1">
           </label>
           <label>Область сбора
             <select data-collect-scope>

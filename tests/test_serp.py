@@ -398,9 +398,13 @@ def test_collect_targets_skip_and_replace_one_engine(project: KapProject) -> Non
     assert repo.has_rows(crm_id, "yandex") is True
     assert repo.has_rows(other_id, "google") is True
 
-    for mode in ("add", "checked"):
-        with pytest.raises(NotImplementedError):
-            repo.collect_targets([crm_id], "google", mode)
+    # add/checked keep the ids; add writes append, checked is caller-scoped.
+    assert repo.collect_targets([crm_id], "google", "add") == [crm_id]
+    assert repo.collect_targets([crm_id], "google", "checked") == [crm_id]
+    assert set(repo.collect_targets([crm_id, demo_id], "google", "checked")) == {
+        crm_id,
+        demo_id,
+    }
     with pytest.raises(SerpError):
         repo.collect_targets([crm_id], "google", "bogus")
 

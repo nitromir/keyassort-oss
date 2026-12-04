@@ -567,22 +567,59 @@ class SerpRepository:
         engine: str,
         urls: Sequence[str],
         top_n: int | None = None,
+        *,
+        append: bool = False,
     ) -> int:
-        """Replace one phrase's SERP rows for ``engine`` with ``urls``.
+        """Write one phrase's SERP rows for ``engine`` from ``urls``.
 
-        This is the write path used by the collector.  Existing rows for the
-        same phrase and engine are deleted first, so a re-collection replaces
-        the snapshot instead of appending duplicates.
+        This is the write path used by the collector.  By default existing
+        rows for the same phrase and engine are deleted first, so a
+        re-collection replaces the snapshot.  ``append=True`` (the ``add``
+        collection mode) keeps the previous rows and appends only URLs that
+        are not stored yet; ``npp`` continues after the current maximum.
         """
         conn = self._require_write()
         code = _engine_id(engine)
         limit = len(urls) if top_n is None else max(1, int(top_n))
         normalized: list[tuple[str, str, str, str]] = []
+        seen: set[str] = set()
         for raw in urls[:limit]:
             item = _normalize_url(str(raw))
-            if item is not None:
-                normalized.append(item)
+            if item is None or item[0] in seen:
+                continue
+            seen.add(item[0])
+            normalized.append(item)
         with self._lock, transaction(conn):
+            if append:
+                existing = {
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT u.url FROM SprUrls s JOIN UrlsAll u ON u.id = s.id_url "
+                        "WHERE s.id_phrase = ? AND s.SearchSystem = ?",
+                        (int(phrase_id), code),
+                    )
+                }
+                start = int(
+                    conn.execute(
+                        "SELECT COALESCE(MAX(npp), 0) FROM SprUrls "
+                        "WHERE id_phrase = ? AND SearchSystem = ?",
+                        (int(phrase_id), code),
+                    ).fetchone()[0]
+                ) + 1
+                fresh = [item for item in normalized if item[0] not in existing]
+                if not fresh:
+                    return 0
+                ids = self._url_ids(conn, fresh)
+                rows = [
+                    (int(phrase_id), start + offset, ids[item[0]], code)
+                    for offset, item in enumerate(fresh)
+                ]
+                conn.executemany(
+                    "INSERT INTO SprUrls (id_phrase, npp, id_url, SearchSystem) "
+                    "VALUES (?, ?, ?, ?)",
+                    rows,
+                )
+                return len(rows)
             conn.execute(
                 "DELETE FROM SprUrls WHERE id_phrase = ? AND SearchSystem = ?",
                 (int(phrase_id), code),
@@ -615,12 +652,13 @@ class SerpRepository:
           rows for the engine; nothing is deleted.
         * ``"all"`` - keep every phrase and delete only this engine's rows
           before the write; the other engine's block is untouched.
-        * ``"add"`` / ``"checked"`` - not implemented until the oracle's exact
-          semantics are confirmed.
+        * ``"add"`` - keep every phrase; the write appends new URLs to the
+          existing block instead of replacing it.
+        * ``"checked"`` - only the phrases the caller marked (the ``ids``
+          list); this repository returns them unchanged.
 
         Raises:
             SerpError: For an unknown mode or engine.
-            NotImplementedError: For ``"add"`` / ``"checked"``.
             KapError: If ``"all"`` runs on a read-only project.
         """
         value = str(mode).strip().lower()
@@ -631,9 +669,7 @@ class SerpRepository:
         search_system = _engine_id(engine)
         ids = list(dict.fromkeys(int(phrase_id) for phrase_id in phrase_ids))
         if value in {"add", "checked"}:
-            raise NotImplementedError(
-                f"collection mode {value!r} is not confirmed by the oracle yet"
-            )
+            return ids
         if not ids or not self._has_serp():
             return ids
         if value == "new":
@@ -1076,7 +1112,10 @@ def import_serp_urls(
     Новые фразы пишутся в левую вкладку (``Cluster=0``, ``Visible=1``,
     ``idTab=1``) вместе с ``ParValueImp``.  ``replace=True`` удаляет блок
     только выбранного движка; без него уже собранные фразы пропускаются.
-    Повторные хосты не схлопываются, ``npp`` идёт 1..N в порядке файла.
+    Хосты схлопываются как в ``formats.write_serp``: остаётся лучшая позиция
+    хоста (первая в файле), повторы URL отбрасываются.  ``npp`` идёт 1..N
+    после схлопывания; ``nps``/``prSpectr``/``prNewRes`` пишутся нулями, как
+    в файле без этих полей.
 
     Raises:
         SerpError: Плохой движок/файл или нет таблиц SERP.
@@ -1145,15 +1184,19 @@ def import_serp_urls(
         for entry in rows:
             phrase_id = existing[cipher[entry["phrase"]]]
             normalized: list[tuple[str, str, str, str]] = []
-            seen: set[str] = set()
+            seen_hosts: set[str] = set()
+            seen_urls: set[str] = set()
             for raw in entry["urls"]:
                 item = _normalize_url(raw)
                 if item is None:
                     summary["invalid_urls"] += 1
                     continue
-                if item[0] in seen:
+                host_key = _host_key(item[1])
+                if item[0] in seen_urls or (host_key and host_key in seen_hosts):
                     continue
-                seen.add(item[0])
+                seen_urls.add(item[0])
+                if host_key:
+                    seen_hosts.add(host_key)
                 normalized.append(item)
                 if limit is not None and len(normalized) >= limit:
                     break

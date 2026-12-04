@@ -521,9 +521,45 @@
 
   var collectContext = { kind: "suggestions", engine: "google" };
   var collectController = null;
+  var collectPrefs = null;
 
   function cancelCollect() {
     if (collectController) collectController.abort();
+  }
+
+  async function loadEngineState() {
+    try {
+      var payload = await api("/api/workspace/engine");
+      collectPrefs = payload.collect || null;
+      if (payload.engine && payload.engine !== state.engine) {
+        KA.setEngine(payload.engine);
+      }
+      return payload;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function collectPrefsFor(engine) {
+    var prefs = collectPrefs && collectPrefs[engine];
+    return prefs || {
+      top_n: state.settings.collectTop || 20,
+      region: state.settings.collectRegion || "-1"
+    };
+  }
+
+  async function collectStatusText(statusId) {
+    try {
+      var payload = await api(
+        "/api/workspace/collect/status?status_id=" + encodeURIComponent(statusId)
+      );
+      if (payload && payload.total) {
+        return "Обработано " + (payload.processed || 0) + " из " + payload.total + ".";
+      }
+    } catch (err) {
+      /* статус недоступен — не мешаем сообщению об ошибке */
+    }
+    return "";
   }
 
   function selectedPhraseIds() {
@@ -558,8 +594,9 @@
     }
   }
 
-  function openCollect(kind, engine) {
+  async function openCollect(kind, engine) {
     collectContext = { kind: kind, engine: engine || state.engine };
+    if (!collectPrefs) await loadEngineState();
     var titles = {
       suggestions: "Сбор подсказок",
       questions: "Сбор похожих вопросов",
@@ -577,6 +614,11 @@
       qs("[data-collect-engine]").textContent = engineText(collectContext.engine);
       qs("[data-collect-mode]").value = "new";
       qs("[data-collect-scope]").value = ids.length ? "selected" : "left";
+      var prefs = collectPrefsFor(collectContext.engine);
+      var topNode = qs("[data-collect-top]");
+      if (topNode) topNode.value = String(prefs.top_n);
+      var regionNode = qs("[data-collect-region]");
+      if (regionNode) regionNode.value = String(prefs.region);
       qs("[data-collect-collected]").textContent = collectCountersText();
     }
     updateCollectHint(ids);
@@ -603,6 +645,12 @@
       groupId = state.selected.id;
     }
     if (isSerp && scope !== "selected") ids = [];
+    var prefs = collectPrefsFor(collectContext.engine);
+    var topNode = qs("[data-collect-top]");
+    var regionNode = qs("[data-collect-region]");
+    var topValue = topNode ? (Number(topNode.value) || prefs.top_n) : prefs.top_n;
+    var regionValue = regionNode ? regionNode.value.trim() : prefs.region;
+    var statusId = "collect-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
     var button = qs('[data-confirm="collect"]');
     var cancel = qs('[data-cancel="collect"]');
     collectController = new AbortController();
@@ -624,10 +672,11 @@
           tab: scopeTab,
           tab_id: scopeTabId || "",
           group_id: groupId,
-          top_n: state.settings.collectTop || 20,
-          region: state.settings.collectRegion || "",
+          top_n: topValue,
+          region: regionValue,
           domain: state.settings.collectDomain || "",
-          device: state.settings.collectDevice || ""
+          device: state.settings.collectDevice || "",
+          status_id: statusId
         })
       });
       var result = qs("[data-collect-result]");
@@ -658,18 +707,29 @@
           " (" + engineText(payload.engine || collectContext.engine) + ")";
         result.textContent = summary;
         setStatus("Поисковая выдача: " + summary);
+        if (collectPrefs) {
+          collectPrefs[collectContext.engine] = {
+            top_n: payload.top_n || topValue,
+            region: payload.region || regionValue
+          };
+        }
         await KA.reloadBothTabs();
         var counter = qs("[data-collect-collected]");
         if (counter) counter.textContent = collectCountersText();
       }
     } catch (err) {
       var box = qs("[data-collect-result]");
+      var processed = await collectStatusText(statusId);
       if (err && err.name === "AbortError") {
-        box.textContent = "Сбор отменён.";
+        box.textContent = "Сбор отменён. " + processed;
         setStatus("Сбор отменён");
       } else {
         setStatus("Ошибка сбора: " + err.message, true);
-        box.textContent = err.message;
+        box.textContent = err.message + (processed ? ". " + processed : "");
+        if (processed) {
+          box.textContent = "Предупреждение: сбор не завершён. " + processed +
+            " " + err.message;
+        }
       }
     } finally {
       collectController = null;
@@ -708,45 +768,73 @@
       setStatus("Фраз для сравнения должно быть минимум 2 и максимум 10.", true);
       return;
     }
+    qsa("[data-compare-source]").forEach(function (input) {
+      input.checked = input.value === state.engine;
+    });
     var hint = qs("[data-compare-hint]");
     var grid = qs("[data-compare-grid]");
-    hint.textContent = "Сравнение TOP " + (state.settings.collectTop || 10) + " для " + ids.length + " фраз.";
+    hint.textContent = "Сравнение TOP " + (state.settings.collectTop || 10) +
+      " для " + ids.length + " фраз. Источники выбираются явно.";
     grid.textContent = "Загрузка…";
     KA.openModal("compare");
+    await runCompare(ids);
+  }
+
+  function renderCompareResult(result, grid) {
+    (result.phrases || []).forEach(function (phrase) {
+      var card = el("div", "ka-compare-card");
+      card.appendChild(el("h4", "", phrase.text || ("#" + phrase.phrase_id)));
+      var list = el("ol", "");
+      (phrase.urls || []).forEach(function (url) {
+        var item = el("li", "", url.url);
+        item.title = url.url;
+        list.appendChild(item);
+      });
+      card.appendChild(list);
+      grid.appendChild(card);
+    });
+    if (result.overlaps && result.overlaps.length) {
+      var overlapCard = el("div", "ka-compare-card");
+      overlapCard.appendChild(el("h4", "", "Пересечения"));
+      var lines = el("ul", "");
+      result.overlaps.forEach(function (item) {
+        lines.appendChild(el("li", "", "#" + item.left + " ↔ #" + item.right + ": " + item.count));
+      });
+      overlapCard.appendChild(lines);
+      grid.appendChild(overlapCard);
+    }
+    if (result.missing && result.missing.length) {
+      grid.appendChild(el("p", "ka-hint", "Без выдачи: " + result.missing.length));
+    }
+  }
+
+  async function runCompare(ids) {
+    var grid = qs("[data-compare-grid]");
+    var sources = qsa("[data-compare-source]:checked").map(function (input) {
+      return input.value;
+    });
+    if (!sources.length) {
+      grid.textContent = "Выберите хотя бы один источник сравнения.";
+      return;
+    }
+    grid.textContent = "Загрузка…";
     try {
       var payload = await api("/api/workspace/compare", {
         method: "POST",
         body: formData({
           ids: ids.join(","),
           top_n: state.settings.collectTop || 10,
-          engine: state.engine
+          sources: sources.join(",")
         })
       });
       grid.textContent = "";
-      (payload.phrases || []).forEach(function (phrase) {
-        var card = el("div", "ka-compare-card");
-        card.appendChild(el("h4", "", phrase.text || ("#" + phrase.phrase_id)));
-        var list = el("ol", "");
-        (phrase.urls || []).forEach(function (url) {
-          var item = el("li", "", url.url);
-          item.title = url.url;
-          list.appendChild(item);
+      if (payload.by_source) {
+        Object.keys(payload.by_source).forEach(function (source) {
+          grid.appendChild(el("h3", "", engineText(source)));
+          renderCompareResult(payload.by_source[source], grid);
         });
-        card.appendChild(list);
-        grid.appendChild(card);
-      });
-      if (payload.overlaps && payload.overlaps.length) {
-        var overlapCard = el("div", "ka-compare-card");
-        overlapCard.appendChild(el("h4", "", "Пересечения"));
-        var lines = el("ul", "");
-        payload.overlaps.forEach(function (item) {
-          lines.appendChild(el("li", "", "#" + item.left + " ↔ #" + item.right + ": " + item.count));
-        });
-        overlapCard.appendChild(lines);
-        grid.appendChild(overlapCard);
-      }
-      if (payload.missing && payload.missing.length) {
-        grid.appendChild(el("p", "ka-hint", "Без выдачи: " + payload.missing.length));
+      } else {
+        renderCompareResult(payload, grid);
       }
     } catch (err) {
       grid.textContent = "Ошибка: " + err.message;
@@ -1388,6 +1476,19 @@
   /* --- init ------------------------------------------------------------ */
 
   function bindDialogs() {
+    qsa(".ka-engine").forEach(function (button) {
+      button.addEventListener("click", function () {
+        api("/api/workspace/engine", {
+          method: "POST",
+          body: formData({ engine: button.dataset.engine })
+        }).catch(function () { /* движок останется в localStorage */ });
+      });
+    });
+    qsa("[data-compare-source]").forEach(function (input) {
+      input.addEventListener("change", function () {
+        runCompare(selectedPhraseIds());
+      });
+    });
     qsa('input[name="columns-pane"]').forEach(function (input) {
       input.addEventListener("change", function () {
         if (!input.checked) return;
@@ -1480,6 +1581,9 @@
     // Project-stored defaults (strength/mode/TOP/migration) feed the ribbon
     // spinner and the clustering dialog, so load them with the workspace.
     loadServerSettings().then(syncExportLinks);
+    // 3.1/3.6: the active engine lives in Properties; restore it after a
+    // restart and keep the per-engine collect TOP/region in the same payload.
+    loadEngineState();
     loadBalance();
     // Column dropdowns are filled after the first tree load.
     var timer = setInterval(function () {

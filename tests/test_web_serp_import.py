@@ -141,16 +141,21 @@ def test_import_serp_invalid_urls_and_xlsx(tmp_path, project):
     assert [row["url"] for row in rows] == ["https://ok.example/"]
 
 
-def test_import_serp_does_not_collapse_hosts(tmp_path, project):
+def test_import_serp_collapses_hosts(tmp_path, project):
     source = _write_csv(
         tmp_path / "serp.csv",
-        "Фраза;URL1;URL2\n"
-        "купить слона;https://a.example/1;https://a.example/2\n",
+        "Фраза;URL1;URL2;URL3\n"
+        "купить слона;https://a.example/1;https://a.example/2;https://b.example/3\n",
     )
     summary = import_serp_urls(project, source, phrase_column=0, engine="google")
     assert summary["serp_rows"] == 2
     phrase = _phrase_row(project, "купить слона")
-    assert len(_serp_rows(project, int(phrase["Id"]), 2)) == 2
+    rows = _serp_rows(project, int(phrase["Id"]), 2)
+    assert [row["url"] for row in rows] == [
+        "https://a.example/1",
+        "https://b.example/3",
+    ]
+    assert [int(row["npp"]) for row in rows] == [1, 2]
 
 
 def test_import_serp_unknown_engine_raises(tmp_path, project):

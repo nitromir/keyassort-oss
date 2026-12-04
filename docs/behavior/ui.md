@@ -23,7 +23,7 @@ The original left pane is the *unassigned working set*, not the whole
 | Left pane clusters | `Clusters.Visible = 1 AND Clusters.idTab = <left tab>` | 203 |
 | `НЕ СГРУППИРОВАНО` | `Phrases.Cluster = -1` within the visible set | 1,019 |
 | Left collected | distinct `SprUrls.id_phrase` joined to visible phrases | 1,642 |
-| Right pane | `ResTable` leaves/groups with `idTab = <right tab>` | 12,246 / 462 |
+| Right pane | `ResTable` leaves/groups with `idTab = <right tab>` and `Disabled = 0` | 12,246 / 462 |
 | Bottom bar | `Phrases` total / distinct phrases with SERP rows | 13,888 из 13,889 |
 
 Implemented in `src/keyassort/web/app.py`:
@@ -32,13 +32,20 @@ Implemented in `src/keyassort/web/app.py`:
   clusters are omitted unless `hidden=1` is requested. The `-1` bucket is
   always kept.
 - `_workspace_result_tree` builds the right tree from `ResTable` rows of the
-  active results tab.
+  active results tab and applies `ResTable.Disabled`: disabled groups and
+  their subtrees are omitted unless `hidden=1`; a disabled parent never
+  promotes its children to roots.
 - `_workspace_stats` returns the pane counters and the global
-  `total`/`total_collected` for the bottom bar.
+  `total`/`total_collected` for the bottom bar; the right-pane counters
+  exclude `ResTable.Disabled = 1`.
 - `_workspace_phrase_rows` returns only visible left-pane phrases and
-  `ResTable` leaves of the active tab.
-- `POST /api/workspace/visibility` flips `Phrases.Visible` / `Clusters.Visible`
-  (the eye button). The sentinel `-1` stays visible.
+  enabled `ResTable` leaves of the active tab; `hidden=1` adds
+  `Phrases.Visible = 0` / `ResTable.Disabled = 1` rows marked
+  `visible = false`.
+- `POST /api/workspace/visibility` flips the pane-specific flag: the left
+  pane uses `Phrases.Visible` / `Clusters.Visible`; the right pane uses
+  `ResTable.Disabled` (the oracle's `ResTreeDisable`). The sentinel `-1`
+  stays visible.
 - `POST /api/workspace/cluster` clusters only `Phrases.Visible = 1` phrases
   and writes them with `apply_clusters(..., visible_scope=True)` (additive
   visible-scope run). The request carries `mode`, `strength`, `top_n`,
@@ -49,6 +56,19 @@ Moving a phrase from the left pane into a right-pane group goes through
 `add_phrase`, which sets `Phrases.Visible = 0` (see `KapProject._ensure_phrase`);
 the phrase therefore disappears from the left pane, matching the oracle. The
 cross-pane drag is wired in `workspace.js`.
+
+### Hidden rows and return
+
+`Вид → Показывать скрытые` sets `hidden=1` for both panes. The tree and
+phrase endpoints then include the hidden rows, dimmed (`hidden-row`), with
+`visible = false`. Selecting a dimmed row and pressing the eye returns it:
+`Phrases.Visible = 1` for a left phrase, `Clusters.Visible = 1` for a
+cluster, `ResTable.Disabled = 0` for a right-pane row. The visibility action
+reloads both panes without `keepSelection`, so a just-hidden row does not
+linger in the DOM. Verified in the browser: left phrase 2749 hid
+(1,643 → 1,642, absent from the default list), appeared dimmed with
+`Показывать скрытые`, and returned; right row 9,837 hid
+(12,245 → 12,244, absent from the API list) and appeared dimmed.
 
 ## Tab mapping (evidence)
 
@@ -130,8 +150,10 @@ selected the header cell). OSS implements a practical operator+value filter
 
 - [x] Tab strip: active tab, `+`, `<`/`>` scroll, context menu
       rename/delete, backed by `Tabs`.
-- [x] Eye icon: `Phrases.Visible` / `Clusters.Visible` toggle for the
-      selection; hidden clusters reappear with `Вид → Показывать скрытые`.
+- [x] Eye icon: left pane toggles `Phrases.Visible` / `Clusters.Visible`;
+      right pane toggles `ResTable.Disabled` (oracle `ResTreeDisable`).
+      Hidden rows reappear dimmed with `Вид → Показывать скрытые` and the eye
+      returns them (see «Hidden rows and return»).
 - [x] Filter operator combo (`Содержит`, `Не содержит`, `Состоит из`),
       filter text, `x`, word-count constraint (`слов и`), active-condition
       chip and reset funnel. Filtering is client-side over loaded rows;

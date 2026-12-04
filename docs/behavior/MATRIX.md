@@ -203,7 +203,7 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | ID | Feature | Priority | OSS status | Protocol | Ours | Verified |
 | --- | --- | --- | --- | --- | --- | --- |
 | UI-01 | Dual-pane workspace | core | implemented | ui.md §visible-scope | left `Phrases.Visible=1` 1,643/203, right `ResTable` 12,246/462 | browser |
-| UI-02 | Visible-scope rule | core | implemented | ui.md §visible-scope | tree/phrases/stats honour `Phrases.Visible` and `Clusters.Visible` | browser + test |
+| UI-02 | Visible-scope rule | core | implemented | ui.md §visible-scope | left `Phrases.Visible`/`Clusters.Visible`, right `ResTable.Disabled`; hidden rows return via «Показывать скрытые» | browser + test |
 | UI-03 | Tab strip | core | implemented | ui.md §tabs | `Tabs` CRUD, new tab starts empty, rename/delete | browser |
 | UI-04 | Column manager | core | implemented | ui.md §columns | `ColumnsSettingsByTabs` checklist + `Σ▾` quick toggle + per-column Σ/funnel (`GrOper`) | browser + oracle |
 | UI-05 | Colour palette | nice | implemented | ui.md §columns | `BackColor` 1..8 on clusters/phrases/rows | browser |

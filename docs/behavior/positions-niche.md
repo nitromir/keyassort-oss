@@ -133,8 +133,13 @@ Verified against the vendor import samples:
   `03.05.2023`, `28.04.2023`), `Целевой URL`, `Релевантный URL`; 389 data rows;
   value `101` means "outside TOP 100"; `1.csv` is UTF-16LE with BOM,
   semicolon-delimited and quoted.
-- Each dated header becomes a `PositionColumnsSettings.NameIn`; `Date` is
-  normalised to ISO. Re-import replaces the rows of those columns.
+- `formats.import_positions` (CLI `positions-import`) creates one
+  `PositionColumnsSettings.NameIn` for the file and stores each dated header as
+  a `Positions.Date`; the vendor wizard tabs (`Phrase`, `PositionColumns`,
+  `ColumnForImport`, `Settings`) match this model. `PositionStore.import_history`
+  is the older per-date-column variant (one `NameIn` per dated header) and is
+  kept for callers that want that shape. The live vendor import has not been
+  run yet, so the choice between the two is RE-inferred, not diffed.
 - Duplicate column names are rejected (`IdxUniquePosSet`); `add_column` and
   `duplicate_column` enforce this.
 - `report()` writes sheet `История позиций` with the vendor columns plus
@@ -157,6 +162,11 @@ Verified against the vendor import samples:
   2,062 / 1,393. Fixed by grouping on `scheme://host`; the full top-20 now
   matches row-for-row.
 - Group TOP 4479 already matched; no change was needed.
+- The first `check()` ignored the stored column's region/domain/language/device
+  and let the global `google_top`/`yandex_top` override the column TOP. RE
+  (`ColumnPosition.Settings`) shows those are per-column; fixed 2026-12-04.
+  A phrase with no SERP rows is now still written as `Value=0`/`URLID=-1`
+  instead of being skipped.
 
 ## 3. Remaining gaps
 
@@ -197,6 +207,21 @@ Implementation: `PositionStore.record()` and `PositionStore.check()` in
 `src/keyassort/positions.py`, CLI `positions-check`, URL matching modes
 `OnlyDomain`/`UrlStarts`/`FullUrl`. Tests use a fake collector and assert the
 row shape above.
+
+Per-column settings (RE: `ColumnPosition.Settings` is a full
+`DataCollectionSettings`): `check()` seeds TOP, region, Google domain,
+language and device from the stored `CPS_*` row; explicit arguments override
+them. A requested phrase with no collected SERP rows still gets a
+`Value=0`/`URLID=-1` row, matching the vendor's one-row-per-phrase write. The
+CLI no longer substitutes the global `google_top`/`yandex_top` for the
+column's TOP.
+
+The same oracle run also wrote one `RelevantURL` row per checked phrase
+`(PhraseId, 'CPS_1', 2, -1, 0)`; a second check on the same project added 16
+`Positions` rows for the new date but no duplicate `RelevantURL` rows
+(`pos-repro.kap`, 2026-12-04). `check()` therefore records the matched page
+(or `-1`) once per phrase/column/engine and does not duplicate it on a repeat
+check.
 
 ## 5. Acceptance
 

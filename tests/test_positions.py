@@ -527,6 +527,16 @@ def test_check_writes_oracle_position_rows(project: KapProject) -> None:
     assert row[4] == 2
     assert row[5] != -1
 
+    # The oracle also records the relevant page of the check: one row per
+    # phrase/column/engine, URLID pointing at the matched page (oracle run
+    # 2026-12-03 wrote URLID=-1 when the target was not found).
+    relevant = project.connection.execute(
+        "SELECT PhraseId, NameIn, SearchSystems, URLID, Nps FROM RelevantURL "
+        "WHERE NameIn = 'CPS_1'"
+    ).fetchall()
+    assert len(relevant) == 1
+    assert tuple(relevant[0]) == (phrase.phrase_id, "CPS_1", 2, row[5], 0)
+
     class EmptyCollector:
         def collect_serp(self, phrases, engine, top_n, **kwargs):  # type: ignore[no-untyped-def]
             return {text: ["https://other.example/a"] for text in phrases}
@@ -537,6 +547,53 @@ def test_check_writes_oracle_position_rows(project: KapProject) -> None:
         "ORDER BY id DESC LIMIT 1"
     ).fetchone()
     assert tuple(missing) == (0, -1)
+    # A repeated check does not duplicate the relevant-page row.
+    assert project.connection.execute(
+        "SELECT count(*) FROM RelevantURL WHERE NameIn = 'CPS_1'"
+    ).fetchone()[0] == 1
+
+
+def test_check_uses_column_settings_and_writes_missing_phrases(
+    project: KapProject,
+) -> None:
+    """Per-column DataCollectionSettings drive the check; misses still get a row.
+
+    RE: ``ColumnPosition.Settings`` carries region/domain/TOP/device and the
+    vendor writes one ``Positions`` row per checked phrase.
+    """
+    phrase = next(iter(project.phrases(limit=1)))
+    store = PositionStore(project)
+    store.add_column(
+        PositionColumn(
+            name="CPS_2",
+            url="https://target.example",
+            top=7,
+            google_domain=".com",
+            region_id=213,
+            language="-",
+            device=1,
+            url_match_mode=0,
+        )
+    )
+    seen: dict[str, object] = {}
+
+    class Recorder:
+        def collect_serp(self, phrases, engine, top_n, **kwargs):  # type: ignore[no-untyped-def]
+            seen.update({"phrases": list(phrases), "engine": engine, "top_n": top_n, **kwargs})
+            return {}
+
+    written = store.check(Recorder(), "CPS_2", [phrase.text, "not in project"])
+    assert written == 1
+    assert seen["top_n"] == 7
+    assert seen["region"] == 213
+    assert seen["domain"] == "com"
+    assert seen["language"] is None
+    assert seen["device"] == "tablet"
+    row = project.connection.execute(
+        "SELECT PhraseId, Value, SearchSystems, URLID FROM Positions "
+        "WHERE NameIn = 'CPS_2'"
+    ).fetchone()
+    assert tuple(row) == (phrase.phrase_id, 0, 2, -1)
 
 
 def test_report_matches_oracle_export(tmp_path: Path) -> None:

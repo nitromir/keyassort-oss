@@ -402,11 +402,27 @@ class PositionStore:
         Returns the number of rows written.  ``Value`` is the 1-based position
         of the column target in the collected TOP, or 0 when it is absent;
         ``URLID`` points to the matching ``UrlsAll`` row or -1.
+
+        Region, Google domain, language and device default to the stored
+        ``PositionColumnsSettings`` row (the vendor's ``ColumnPosition``
+        carries a per-column ``DataCollectionSettings``); explicit arguments
+        override them.  A phrase with no collected SERP rows still gets a
+        ``Value=0``/``URLID=-1`` row, matching the vendor's one-row-per-phrase
+        check.
         """
         column = self._column(column_name)
         limit = max(1, int(top_n or column.top or 20))
+        selected = list(dict.fromkeys(phrases))
+        if region is None:
+            region = int(column.region_id) or None
+        if domain is None:
+            domain = (column.google_domain or "").lstrip(".") or None
+        if language is None:
+            language = None if column.language in ("", "-") else column.language
+        if device is None:
+            device = {0: "desktop", 1: "tablet", 2: "mobile"}.get(int(column.device))
         data = collector.collect_serp(
-            phrases,
+            selected,
             engine=engine,
             top_n=limit,
             region=region,
@@ -425,19 +441,20 @@ class PositionStore:
         with db.transaction(conn):
             self._ensure_schema(conn)
             self._require_column(conn, column_name)
-            for text, urls in data.items():
+            for text in selected:
                 phrase_id = phrase_ids.get(text)
                 if phrase_id is None:
                     continue
                 value = 0
                 url_id = -1
-                for index, url in enumerate(urls, start=1):
+                for index, url in enumerate(data.get(text, ()), start=1):
                     if self._url_matches(
                         str(url), column.url, int(column.url_match_mode), bool(column.subdomain)
                     ):
                         value = index
                         url_id = self._url_id(conn, str(url), cache)
                         break
+                system = 2 if engine == "google" else 1
                 conn.execute(
                     "INSERT INTO Positions (PhraseId, NameIn, Date, Value, "
                     "SearchSystems, URLID) VALUES (?, ?, ?, ?, ?, ?)",
@@ -446,10 +463,30 @@ class PositionStore:
                         column_name,
                         datetime.now().strftime("%Y-%m-%d 00:00:00"),
                         value,
-                        2 if engine == "google" else 1,
+                        system,
                         url_id,
                     ),
                 )
+                # The oracle records the relevant page of the check as well:
+                # one ``RelevantURL`` row per phrase/column/engine with
+                # ``URLID = -1`` when the target was not found (oracle run
+                # 2026-12-03).  A repeated check does not duplicate the row.
+                existing = conn.execute(
+                    "SELECT id, URLID FROM RelevantURL WHERE PhraseId = ? AND NameIn = ? "
+                    "AND SearchSystems = ? LIMIT 1",
+                    (phrase_id, column_name, system),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        "INSERT INTO RelevantURL (PhraseId, NameIn, SearchSystems, URLID, Nps) "
+                        "VALUES (?, ?, ?, ?, 0)",
+                        (phrase_id, column_name, system, url_id),
+                    )
+                elif int(existing[1] or 0) <= 0 and url_id > 0:
+                    conn.execute(
+                        "UPDATE RelevantURL SET URLID = ? WHERE id = ?",
+                        (url_id, int(existing[0])),
+                    )
                 written += 1
         return written
 

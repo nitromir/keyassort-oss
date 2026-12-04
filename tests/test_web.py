@@ -1055,6 +1055,12 @@ def _cluster_nodes(client: TestClient, hidden: int = 0) -> list[dict]:
     return response.json()["nodes"]
 
 
+def _result_nodes(client: TestClient, hidden: int = 0) -> list[dict]:
+    response = client.get("/api/workspace/tree", params={"tab": "results", "hidden": hidden})
+    assert response.status_code == 200, response.text
+    return response.json()["nodes"]
+
+
 def _flat(nodes: list[dict]) -> list[dict]:
     found: list[dict] = []
     for node in nodes:
@@ -1143,6 +1149,140 @@ def test_workspace_sentinel_stays_visible(client: TestClient) -> None:
     response = client.post("/api/workspace/visibility", data={"kind": "cluster", "id": "-1"})
     assert response.status_code == 200
     assert response.json()["visible"] is True
+
+
+def test_workspace_right_eye_toggles_res_table_disabled(
+    client: TestClient, project_path: Path
+) -> None:
+    """The right-pane eye must set ResTable.Disabled, not Phrases.Visible."""
+    group_id, _name = _group_with_phrases(project_path, "results")
+    phrase = client.get(
+        "/api/workspace/phrases",
+        params={"tab": "results", "group_id": group_id, "limit": 1},
+    ).json()["phrases"][0]
+    visible_before = _scalar(
+        project_path, "SELECT Visible FROM Phrases WHERE Id = ?", (int(phrase["phrase_id"]),)
+    )
+
+    hidden = client.post(
+        "/api/workspace/visibility", data={"kind": "result", "id": str(phrase["row_id"])}
+    )
+    assert hidden.status_code == 200, hidden.text
+    assert hidden.json()["visible"] is False
+    assert _scalar(
+        project_path, "SELECT Disabled FROM ResTable WHERE id = ?", (int(phrase["row_id"]),)
+    ) == 1
+    assert _scalar(
+        project_path, "SELECT Visible FROM Phrases WHERE Id = ?", (int(phrase["phrase_id"]),)
+    ) == visible_before
+
+    listed = client.get(
+        "/api/workspace/phrases",
+        params={"tab": "results", "group_id": group_id, "limit": 500},
+    ).json()["phrases"]
+    assert phrase["row_id"] not in [item["row_id"] for item in listed]
+    with_hidden = client.get(
+        "/api/workspace/phrases",
+        params={"tab": "results", "group_id": group_id, "limit": 500, "hidden": 1},
+    ).json()["phrases"]
+    restored = next(item for item in with_hidden if item["row_id"] == phrase["row_id"])
+    assert restored["visible"] is False
+
+    shown = client.post(
+        "/api/workspace/visibility",
+        data={"kind": "result", "id": str(phrase["row_id"]), "value": "1"},
+    )
+    assert shown.json()["visible"] is True
+    assert _scalar(
+        project_path, "SELECT Disabled FROM ResTable WHERE id = ?", (int(phrase["row_id"]),)
+    ) == 0
+
+
+def test_workspace_hidden_left_phrase_can_be_returned(
+    client: TestClient, project_path: Path
+) -> None:
+    phrase = client.get(
+        "/api/workspace/phrases", params={"tab": "clusters", "group_id": -1, "limit": 1}
+    ).json()["phrases"][0]
+    hidden = client.post(
+        "/api/workspace/visibility", data={"kind": "phrase", "id": str(phrase["phrase_id"])}
+    )
+    assert hidden.json()["visible"] is False
+    assert _scalar(
+        project_path, "SELECT Visible FROM Phrases WHERE Id = ?", (int(phrase["phrase_id"]),)
+    ) == 0
+
+    listed = client.get(
+        "/api/workspace/phrases", params={"tab": "clusters", "group_id": -1, "limit": 500}
+    ).json()["phrases"]
+    assert phrase["phrase_id"] not in [item["phrase_id"] for item in listed]
+    with_hidden = client.get(
+        "/api/workspace/phrases",
+        params={"tab": "clusters", "group_id": -1, "limit": 500, "hidden": 1},
+    ).json()["phrases"]
+    restored = next(item for item in with_hidden if item["phrase_id"] == phrase["phrase_id"])
+    assert restored["visible"] is False
+
+    returned = client.post(
+        "/api/workspace/visibility",
+        data={"kind": "phrase", "id": str(phrase["phrase_id"]), "value": "1"},
+    )
+    assert returned.json()["visible"] is True
+    listed = client.get(
+        "/api/workspace/phrases", params={"tab": "clusters", "group_id": -1, "limit": 500}
+    ).json()["phrases"]
+    assert phrase["phrase_id"] in [item["phrase_id"] for item in listed]
+
+
+def test_workspace_right_tree_hides_disabled_group(
+    client: TestClient, project_path: Path
+) -> None:
+    group_id = _create_group(client, "OSS disabled group")
+    client.post(
+        "/api/workspace/phrases",
+        data={"group_id": str(group_id), "text": "oss disabled group phrase"},
+    )
+    default_ids = [node["id"] for node in _flat(_result_nodes(client))]
+    assert group_id in default_ids
+
+    hidden = client.post(
+        "/api/workspace/visibility", data={"kind": "result", "id": str(group_id)}
+    )
+    assert hidden.status_code == 200, hidden.text
+    assert _scalar(
+        project_path, "SELECT Disabled FROM ResTable WHERE id = ?", (int(group_id),)
+    ) == 1
+    assert group_id not in [node["id"] for node in _flat(_result_nodes(client))]
+    with_hidden = {node["id"]: node for node in _flat(_result_nodes(client, hidden=1))}
+    assert with_hidden[group_id]["visible"] is False
+    assert _scalar(
+        project_path,
+        "SELECT count(*) FROM ResTable WHERE parentID = ? AND isGroup = 0",
+        (int(group_id),),
+    ) == 1
+
+    client.post(
+        "/api/workspace/visibility",
+        data={"kind": "result", "id": str(group_id), "value": "1"},
+    )
+    assert group_id in [node["id"] for node in _flat(_result_nodes(client))]
+
+
+def test_workspace_right_stats_exclude_disabled(
+    client: TestClient, project_path: Path
+) -> None:
+    group_id, _name = _group_with_phrases(project_path, "results")
+    before = client.get("/api/workspace/tree", params={"tab": "results"}).json()["stats"]
+    phrase = client.get(
+        "/api/workspace/phrases",
+        params={"tab": "results", "group_id": group_id, "limit": 1},
+    ).json()["phrases"][0]
+    client.post(
+        "/api/workspace/visibility", data={"kind": "result", "id": str(phrase["row_id"])}
+    )
+    after = client.get("/api/workspace/tree", params={"tab": "results"}).json()["stats"]
+    assert after["phrases"] == before["phrases"] - 1
+    assert after["groups"] <= before["groups"]
 
 
 # ---------------------------------------------------------------------------

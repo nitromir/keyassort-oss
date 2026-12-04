@@ -698,16 +698,15 @@ def cmd_positions_check(args: argparse.Namespace) -> int:
         key=args.key,
         proxy=args.proxy,
     )
-    top_n = args.top_n or (
-        settings.google_top if args.engine == "google" else settings.yandex_top
-    )
+    # TOP, region, domain, language and device are per-column settings
+    # (ColumnPosition.Settings); only explicit CLI flags override them.
     with _open(args) as project:
         written = PositionStore(project).check(
             collector,
             args.column,
             args.phrase,
             engine=args.engine,
-            top_n=top_n,
+            top_n=args.top_n,
             region=args.region,
             domain=args.domain,
             language=args.language,

@@ -800,7 +800,7 @@
   }
 
   function buildPhraseRow(tab, phrase, depth) {
-    var row = el("div", "ka-row phrase ka-" + tab);
+    var row = el("div", "ka-row phrase ka-" + tab + (phrase.visible === false ? " hidden-row" : ""));
     row.dataset.kind = "phrase";
     row.dataset.id = String(phrase.row_id || phrase.phrase_id || 0);
     row.dataset.rowId = String(phrase.row_id || 0);
@@ -932,6 +932,7 @@
         "/api/workspace/phrases?tab=" + encodeURIComponent(tab) +
         "&group_id=" + encodeURIComponent(groupId) +
         (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "") +
+        (state.hidden ? "&hidden=1" : "") +
         "&limit=500&offset=" + encodeURIComponent(offset || 0)
       );
       bucket.items = offset ? bucket.items.concat(payload.phrases || []) : (payload.phrases || []);
@@ -1513,15 +1514,28 @@
     try {
       for (var i = 0; i < entries.length; i += 1) {
         var entry = entries[i];
-        var kind = entry.kind === "group" ? "cluster" : "phrase";
-        var id = entry.kind === "group" ? entry.id : (entry.payload.phrase_id || entry.id);
+        var kind, id;
+        if (entry.tab === "results") {
+          // Right pane: the eye toggles ResTable.Disabled (the oracle's
+          // ResTreeDisable), not Phrases.Visible.
+          kind = "result";
+          id = entry.id;
+        } else if (entry.kind === "group") {
+          kind = "cluster";
+          id = entry.id;
+        } else {
+          kind = "phrase";
+          id = entry.payload.phrase_id || entry.id;
+        }
         await api("/api/workspace/visibility", {
           method: "POST", body: formData({ kind: kind, id: id })
         });
       }
       setStatus("Видимость изменена: " + entries.length);
-      await loadTree("clusters", { keepSelection: true });
-      await loadTree("results", { keepSelection: true });
+      // Full reload: keepSelection would keep the stale phrase buckets and
+      // leave a just-hidden row in the DOM.
+      await loadTree("clusters");
+      await loadTree("results");
     } catch (err) {
       setStatus("Ошибка: " + err.message, true);
     }

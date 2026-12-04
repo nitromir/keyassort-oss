@@ -605,14 +605,22 @@ def _workspace_cluster_tree(
 def _workspace_result_tree(
     project: KapProject,
     tab_id: int | None = None,
+    include_hidden: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return the right-pane group tree of one results tab."""
+    """Return the right-pane group tree of one results tab.
+
+    ``ResTable.Disabled = 1`` is the right-pane eye state: disabled rows are
+    omitted unless ``include_hidden`` is set, and a disabled group hides its
+    whole subtree.
+    """
     conn = project.connection
     group_scope, group_params = _tab_sql("g", tab_id)
     leaf_scope, leaf_params = _tab_sql("r", tab_id)
+    if not include_hidden:
+        leaf_scope += " AND r.Disabled = 0"
     groups = conn.execute(
-        "SELECT g.id, g.parentID, g.NameGroup, g.Phrase, g.SortOrder, g.BackColor "
-        "FROM ResTable g WHERE g.isGroup = 1" + group_scope,
+        "SELECT g.id, g.parentID, g.NameGroup, g.Phrase, g.SortOrder, g.BackColor, "
+        "g.Disabled FROM ResTable g WHERE g.isGroup = 1" + group_scope,
         group_params,
     ).fetchall()
     counts = {
@@ -652,6 +660,7 @@ def _workspace_result_tree(
             "sort_order": int(row[4] or 0),
             "strength": 0,
             "visible": True,
+            "disabled": bool(row[6]),
             "back_color": int(row[5] if row[5] is not None else -1),
             "language": "",
             "vertical": "",
@@ -662,7 +671,49 @@ def _workspace_result_tree(
                 if group_id in values
             },
         }
+    nodes = _apply_disabled_visibility(nodes, include_hidden)
     return _assemble_workspace(nodes, operations)
+
+
+def _apply_disabled_visibility(
+    nodes: Mapping[int, dict[str, Any]], include_hidden: bool
+) -> dict[int, dict[str, Any]]:
+    """Apply ``ResTable.Disabled`` to a group tree.
+
+    Without ``include_hidden`` disabled groups and their subtrees are removed
+    (a disabled parent must not promote its children to roots).  With it they
+    stay in the tree and are marked ``visible = False`` for the dimmed render.
+    """
+    children: dict[int, list[int]] = {}
+    for node in nodes.values():
+        children.setdefault(int(node["parent_id"]), []).append(int(node["id"]))
+    roots = [
+        node_id
+        for node_id, node in nodes.items()
+        if int(node["parent_id"]) not in nodes or int(node["parent_id"]) == node_id
+    ]
+    kept: set[int] = set()
+    visited: set[int] = set()
+
+    def walk(node_id: int, blocked: bool) -> None:
+        if node_id in visited:
+            return
+        visited.add(node_id)
+        node = nodes[node_id]
+        hidden = blocked or bool(node.get("disabled"))
+        node["visible"] = not hidden
+        if hidden and not include_hidden:
+            return
+        kept.add(node_id)
+        for child_id in children.get(node_id, []):
+            if child_id != node_id:
+                walk(child_id, hidden)
+
+    for root_id in roots:
+        walk(root_id, False)
+    if include_hidden:
+        return dict(nodes)
+    return {node_id: node for node_id, node in nodes.items() if node_id in kept}
 
 
 def _assemble_workspace(
@@ -742,14 +793,15 @@ def _workspace_stats(
         scope, params = _tab_sql("r", tab_id)
         phrases = int(
             conn.execute(
-                "SELECT count(*) FROM ResTable r WHERE r.isGroup = 0" + scope, params
+                "SELECT count(*) FROM ResTable r WHERE r.isGroup = 0 "
+                "AND r.Disabled = 0" + scope, params
             ).fetchone()[0]
         )
         collected = int(
             conn.execute(
                 "SELECT count(DISTINCT s.id_phrase) FROM SprUrls s "
                 "JOIN ResTable r ON r.PhraseID = s.id_phrase "
-                "WHERE r.isGroup = 0" + scope,
+                "WHERE r.isGroup = 0 AND r.Disabled = 0" + scope,
                 params,
             ).fetchone()[0]
         )
@@ -788,9 +840,12 @@ def _workspace_phrase_rows(
     search: str,
     limit: int,
     offset: int,
+    include_hidden: bool = False,
 ) -> tuple[list[dict[str, Any]], int | None]:
     """Return one page of phrase rows plus the unpaged total.
 
+    ``include_hidden`` adds the left-pane ``Phrases.Visible = 0`` rows or the
+    right-pane ``ResTable.Disabled = 1`` rows, marked ``visible = False``.
     ``search`` is evaluated in Python because phrase texts are encrypted and
     ``KapProject.phrases`` has no ``idTab`` filter.  The scan is capped at
     :data:`WORKSPACE_SCAN_LIMIT` rows per request.
@@ -798,25 +853,27 @@ def _workspace_phrase_rows(
     conn = project.connection
     if tab == "clusters":
         scope, params = _tab_sql("p", tab_id)
+        visible_sql = "" if include_hidden else " AND p.Visible = 1"
         sql = (
             "SELECT p.Id, p.Id, p.Phrase, p.Cluster, p.SortOrder, p.BackColor, p.Visible, "
             "p.GeoMatchesYandex, p.GeoMatchesGoogle, p.CntMainPage_Y, NULL, NULL, "
             + ", ".join(f"v.{name}" for name in _PHRASE_FIELDS)
             + " FROM Phrases p LEFT JOIN ParValueImp v ON v.ID = p.Id "
-            "WHERE p.Visible = 1" + scope + " AND p.Cluster = ? "
+            "WHERE 1 = 1" + visible_sql + scope + " AND p.Cluster = ? "
             "ORDER BY p.SortOrder, p.Id"
         )
         args = list(params) + [int(group_id)]
     else:
         scope, params = _tab_sql("r", tab_id)
+        disabled_sql = "" if include_hidden else " AND r.Disabled = 0"
         sql = (
             "SELECT r.id, r.PhraseID, COALESCE(NULLIF(r.Phrase, ''), p.Phrase), r.parentID, "
-            "r.SortOrder, r.BackColor, 0, p.GeoMatchesYandex, p.GeoMatchesGoogle, "
+            "r.SortOrder, r.BackColor, r.Disabled, p.GeoMatchesYandex, p.GeoMatchesGoogle, "
             "p.CntMainPage_Y, NULL, r.Comment, "
             + ", ".join(f"v.{name}" for name in _PHRASE_FIELDS)
             + " FROM ResTable r LEFT JOIN Phrases p ON p.Id = r.PhraseID "
             "LEFT JOIN ParValueImp v ON v.ID = r.PhraseID "
-            "WHERE r.isGroup = 0" + scope + " AND r.parentID = ? "
+            "WHERE r.isGroup = 0" + disabled_sql + scope + " AND r.parentID = ? "
             "ORDER BY r.SortOrder, r.id"
         )
         args = list(params) + [int(group_id)]
@@ -831,6 +888,7 @@ def _workspace_phrase_rows(
         params_map = {
             name: row[12 + index] for index, name in enumerate(_PHRASE_FIELDS)
         }
+        visible = bool(row[6]) if tab == "clusters" else not bool(row[6])
         phrases.append(
             {
                 "row_id": int(row[0] or 0),
@@ -839,7 +897,7 @@ def _workspace_phrase_rows(
                 "group_id": int(row[3] or 0),
                 "sort_order": int(row[4] or 0),
                 "back_color": int(row[5] if row[5] is not None else -1),
-                "visible": bool(row[6]),
+                "visible": visible,
                 "geo_y": row[7],
                 "geo_g": row[8],
                 "cnt_main_page": row[9],
@@ -1554,7 +1612,7 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             nodes = (
                 _workspace_cluster_tree(project, resolved, bool(hidden))
                 if tab == "clusters"
-                else _workspace_result_tree(project, resolved)
+                else _workspace_result_tree(project, resolved, bool(hidden))
             )
             stats = _workspace_stats(project, tab, resolved)
             tabs = _pane_tabs(project)
@@ -1570,6 +1628,7 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         offset: int = 0,
         search: str = "",
         tab_id: int | None = None,
+        hidden: int = 0,
     ):
         if tab not in TABS:
             raise WebError(f"Неизвестная вкладка: {tab}", 400)
@@ -1578,7 +1637,8 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         with _open(request.app.state.kap_path, readonly=True) as project:
             resolved = _resolve_tab_id(project.connection, tab, tab_id)
             phrases, total = _workspace_phrase_rows(
-                project, tab, resolved, int(group_id), search.strip(), limit, offset
+                project, tab, resolved, int(group_id), search.strip(), limit, offset,
+                include_hidden=bool(hidden),
             )
         return {
             "tab": tab,
@@ -1707,16 +1767,35 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
         id: int = Form(...),
         value: str = Form(""),
     ):
-        """Flip or set ``Phrases.Visible`` / ``Clusters.Visible``.
+        """Flip or set the row visibility flag of one pane.
 
+        The left pane uses ``Phrases.Visible`` / ``Clusters.Visible``; the
+        right pane uses ``ResTable.Disabled`` (the oracle's ``ResTreeDisable``).
         An empty ``value`` flips the current flag (the eye button).  The
         ``-1`` "НЕ СГРУППИРОВАНО" bucket always stays visible.
         """
-        if kind not in ("phrase", "cluster"):
+        if kind not in ("phrase", "cluster", "result"):
             raise WebError(f"Неизвестный тип: {kind}", 400)
-        table = "Phrases" if kind == "phrase" else "Clusters"
         with _open(request.app.state.kap_path, readonly=False) as project:
             conn = project.connection
+            if kind == "result":
+                row = conn.execute(
+                    "SELECT Disabled FROM ResTable WHERE id = ?", (int(id),)
+                ).fetchone()
+                if row is None:
+                    raise WebError(f"Строка {id} не найдена", 404)
+                current_visible = not bool(row[0])
+                if value.strip() == "":
+                    new_visible = not current_visible
+                else:
+                    new_visible = value.strip().lower() in ("1", "true", "on", "yes")
+                conn.execute(
+                    "UPDATE ResTable SET Disabled = ? WHERE id = ?",
+                    (0 if new_visible else 1, int(id)),
+                )
+                conn.commit()
+                return {"ok": True, "kind": kind, "id": int(id), "visible": new_visible}
+            table = "Phrases" if kind == "phrase" else "Clusters"
             row = conn.execute(
                 f"SELECT Visible FROM {table} WHERE Id = ?", (int(id),)
             ).fetchone()

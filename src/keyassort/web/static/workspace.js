@@ -1179,7 +1179,7 @@
       { label: "Показ/скрыть", disabled: readonly, run: function () { toggleVisibility(); } }
     ];
     if (tab === "results") {
-      items.splice(3, 0, { label: "Добавить фразу…", disabled: readonly, run: function () { openAddPhrase(tab, Number(node.id)); } });
+      items.splice(3, 0, { label: "Добавить фразу…", disabled: readonly, run: function () { openAddPhrase(Number(node.id)); } });
     }
     items.push({ sep: true });
     colorMenuItems("group", Number(node.id), tab).forEach(function (item) { items.push(item); });
@@ -1303,27 +1303,78 @@
     openModal("delete");
   }
 
-  function openAddPhrase(tab, groupId) {
-    openPrompt({
-      title: "Новая фраза",
-      label: "Ключевая фраза",
-      hint: "Фраза будет добавлена в выбранную группу.",
-      onConfirm: async function (value) {
-        await api("/api/workspace/phrases", {
-          method: "POST",
-          body: formData({
-            group_id: groupId, text: value,
-            tab_id: state.tabs[tab].tabId || ""
-          })
-        });
-        setStatus("Фраза добавлена: " + value);
-        await loadTree(tab);
-        expandPath(tab, groupId);
-        renderTab(tab);
-        loadPhrases(tab, Number(groupId), 0);
-        return value;
-      }
+  function groupOptions(tab) {
+    var groups = [];
+    (function walk(nodes, depth) {
+      nodes.forEach(function (node) {
+        if (Number(node.id) !== -1) groups.push({ id: Number(node.id), name: node.name || "(без названия)", depth: depth });
+        walk(node.children || [], depth + 1);
+      });
+    })(state.tabs[tab].nodes, 0);
+    return groups;
+  }
+
+  function openAddPhrase(groupId) {
+    var select = qs("[data-add-phrase-group]");
+    var groups = groupOptions("results");
+    select.textContent = "";
+    groups.forEach(function (group) {
+      var option = el("option", "", "  ".repeat(Math.min(group.depth, 6)) + group.name);
+      option.value = String(group.id);
+      select.appendChild(option);
     });
+    if (groupId && groups.some(function (group) { return group.id === Number(groupId); })) {
+      select.value = String(groupId);
+    }
+    var input = qs("[data-add-phrase-text]");
+    input.value = "";
+    var hint = qs("[data-add-phrase-hint]");
+    hint.textContent = groups.length ? "" : "В правой части нет групп: создайте группу.";
+    hint.style.color = "";
+    openModal("add-phrase");
+    input.focus();
+  }
+
+  async function runAddPhraseDialog() {
+    var overlay = qs('[data-modal="add-phrase"]');
+    var select = qs("[data-add-phrase-group]", overlay);
+    var input = qs("[data-add-phrase-text]", overlay);
+    var hint = qs("[data-add-phrase-hint]", overlay);
+    var groupId = Number(select.value || 0);
+    var text = input.value.trim();
+    if (!groupId) {
+      hint.textContent = "Выберите группу.";
+      hint.style.color = "#a5342a";
+      return;
+    }
+    if (!text) {
+      hint.textContent = "Введите фразу.";
+      hint.style.color = "#a5342a";
+      input.focus();
+      return;
+    }
+    var button = qs('[data-confirm="add-phrase"]', overlay);
+    button.disabled = true;
+    try {
+      await api("/api/workspace/phrases", {
+        method: "POST",
+        body: formData({
+          group_id: groupId, text: text,
+          tab_id: state.tabs.results.tabId || ""
+        })
+      });
+      overlay.hidden = true;
+      setStatus("Фраза добавлена: " + text);
+      await loadTree("results");
+      expandPath("results", groupId);
+      renderTab("results");
+      loadPhrases("results", groupId, 0);
+    } catch (err) {
+      hint.textContent = err.message;
+      hint.style.color = "#a5342a";
+    } finally {
+      button.disabled = false;
+    }
   }
 
   function openMove() {
@@ -1333,14 +1384,7 @@
     var tab = entries[0].tab;
     var select = qs("[data-move-target]");
     select.textContent = "";
-    var groups = [];
-    (function walk(nodes, depth) {
-      nodes.forEach(function (node) {
-        if (Number(node.id) !== -1) groups.push({ id: Number(node.id), name: node.name || "(без названия)", depth: depth });
-        walk(node.children || [], depth + 1);
-      });
-    })(state.tabs[tab].nodes, 0);
-    groups.forEach(function (group) {
+    groupOptions(tab).forEach(function (group) {
       var option = el("option", "", "  ".repeat(Math.min(group.depth, 6)) + group.name);
       option.value = String(group.id);
       select.appendChild(option);
@@ -1595,9 +1639,7 @@
     qsa('[data-action="visibility"]').forEach(function (button) { button.disabled = readonly || !hasAny; });
     qsa('[data-action="add-export"]').forEach(function (button) { button.disabled = !phrases.length; });
     qsa('[data-action="compare"]').forEach(function (button) { button.disabled = phrases.length < 2 || phrases.length > 10; });
-    qsa('[data-action="add-phrase"]').forEach(function (button) {
-      button.disabled = readonly || !(groups.length === 1 && groups[0].tab === "results" && Number(groups[0].id) !== -1);
-    });
+    qsa('[data-action="add-phrase"]').forEach(function (button) { button.disabled = readonly; });
     qsa('[data-action="new-group"]').forEach(function (button) {
       if (readonly) { button.disabled = true; return; }
       var tab = button.dataset.pane;
@@ -1608,17 +1650,21 @@
 
   function expandAll(tab) {
     var data = state.tabs[tab];
-    // ponytail: expand the group hierarchy only; loading every leaf's phrases
-    // would fire one request per group (hundreds of clusters).
+    var groups = [];
     (function walk(nodes) {
       nodes.forEach(function (node) {
-        if (node.children && node.children.length) {
-          data.expanded.add(Number(node.id));
-          walk(node.children);
-        }
+        data.expanded.add(Number(node.id));
+        if (Number(node.count || 0) > 0) groups.push(Number(node.id));
+        walk(node.children || []);
       });
     })(data.nodes);
     renderTab(tab);
+    // ponytail: one phrases request per non-empty group, like the oracle's
+    // per-node lazy load. Ceiling: a burst of N requests on a huge tree.
+    // Upgrade path: a batch endpoint returning phrases for many groups.
+    groups.forEach(function (id) {
+      if (!data.phrases.has(id)) loadPhrases(tab, id, 0);
+    });
   }
 
   function collapseAll(tab) {
@@ -1787,6 +1833,15 @@
         if (event.key === "Enter") { event.preventDefault(); runPrompt(); }
       });
     }
+    qsa('[data-confirm="add-phrase"]').forEach(function (button) {
+      button.addEventListener("click", runAddPhraseDialog);
+    });
+    var addPhraseInput = qs("[data-add-phrase-text]");
+    if (addPhraseInput) {
+      addPhraseInput.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") { event.preventDefault(); runAddPhraseDialog(); }
+      });
+    }
 
     document.addEventListener("keydown", function (event) {
       if (event.key === "Escape") {
@@ -1843,11 +1898,9 @@
     registerAction("visibility", function () { toggleVisibility(); });
     registerAction("add-export", function () { addToExport(); });
     registerAction("export-list", function () { downloadExportList(); });
-    registerAction("add-phrase", function (source) {
+    registerAction("add-phrase", function () {
       var group = selectedEntries("group")[0];
-      var tab = (source && source.dataset.pane) || (group && group.tab) || "results";
-      if (group) openAddPhrase(tab, Number(group.id));
-      else openAddPhrase(tab, 0);
+      openAddPhrase(group && group.tab === "results" ? Number(group.id) : 0);
     });
     registerAction("expand-all", function (source) { expandAll((source && source.dataset.pane) || currentTab()); });
     registerAction("collapse-all", function (source) { collapseAll((source && source.dataset.pane) || currentTab()); });
@@ -1875,7 +1928,24 @@
       source.textContent = ribbon.classList.contains("collapsed") ? "⌄" : "⌃";
     });
     registerAction("save-as", function () {
-      setStatus("Проект сохраняется автоматически после каждой операции");
+      var project = qs(".ka-project");
+      var current = project && project.textContent ? project.textContent.trim() : "";
+      openPrompt({
+        title: "Сохранить проект как",
+        label: "Имя файла",
+        value: current || "project.kap",
+        hint: "Сервер отдаст копию проекта с указанным именем.",
+        onConfirm: async function (value) {
+          var link = document.createElement("a");
+          link.href = "/api/workspace/save-as?name=" + encodeURIComponent(value);
+          link.download = value;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setStatus("Копия проекта: " + value);
+          return value;
+        }
+      });
     });
     registerAction("undo", function () { setStatus("Отмена недоступна"); });
     registerAction("redo", function () { setStatus("Повтор недоступен"); });

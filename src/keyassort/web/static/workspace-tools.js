@@ -677,6 +677,124 @@
     }
   }
 
+  /* --- positions: import / export / prune / check ---------------------- */
+
+  function positionsMessage(overlay, text) {
+    var hint = overlay.querySelector("[data-positions-result]");
+    if (hint) hint.textContent = text;
+  }
+
+  function openPositionsImport() {
+    var overlay = qs('[data-modal="positions-import"]');
+    qs("[data-positions-file]", overlay).value = "";
+    positionsMessage(overlay, "");
+    KA.openModal("positions-import");
+  }
+
+  async function runPositionsImport(button) {
+    var overlay = button.closest(".ka-overlay");
+    var input = qs("[data-positions-file]", overlay);
+    var file = input.files && input.files[0];
+    if (!file) {
+      positionsMessage(overlay, "Выберите файл.");
+      return;
+    }
+    var data = new FormData();
+    data.append("file", file);
+    data.append("column_name", qs("[data-positions-column]", overlay).value || "Импорт позиций");
+    data.append("search_system", qs("[data-positions-system]", overlay).value || "1");
+    positionsMessage(overlay, "Импорт…");
+    try {
+      var payload = await api("/api/workspace/positions/import", { method: "POST", body: data });
+      positionsMessage(overlay, "Импортировано строк: " + (payload.imported || 0));
+    } catch (err) {
+      positionsMessage(overlay, "Ошибка: " + err.message);
+    }
+  }
+
+  function openPositionsPrune() {
+    var overlay = qs('[data-modal="positions-prune"]');
+    var input = qs("[data-positions-before]", overlay);
+    if (!input.value) {
+      var cutoff = new Date(Date.now() - 30 * 86400000);
+      input.value = cutoff.toISOString().slice(0, 10);
+    }
+    positionsMessage(overlay, "");
+    KA.openModal("positions-prune");
+  }
+
+  async function runPositionsPrune(button) {
+    var overlay = button.closest(".ka-overlay");
+    var before = qs("[data-positions-before]", overlay).value;
+    if (!before) {
+      positionsMessage(overlay, "Укажите дату.");
+      return;
+    }
+    positionsMessage(overlay, "Удаление…");
+    try {
+      var payload = await api("/api/workspace/positions/prune", {
+        method: "POST", body: formData({ before: before })
+      });
+      positionsMessage(overlay, "Удалено строк: " + (payload.removed || 0));
+    } catch (err) {
+      positionsMessage(overlay, "Ошибка: " + err.message);
+    }
+  }
+
+  async function openPositionsCheck() {
+    var overlay = qs('[data-modal="positions-check"]');
+    var select = qs("[data-positions-column-select]", overlay);
+    select.textContent = "";
+    positionsMessage(overlay, "Загрузка столбцов…");
+    try {
+      var payload = await api("/api/workspace/positions");
+      (payload.columns || []).forEach(function (column) {
+        var option = el("option", "", column.name);
+        option.value = column.name;
+        select.appendChild(option);
+      });
+      positionsMessage(overlay, (payload.columns || []).length ? "" : "В проекте нет столбцов позиций.");
+    } catch (err) {
+      positionsMessage(overlay, "Ошибка: " + err.message);
+    }
+    KA.openModal("positions-check");
+  }
+
+  async function runPositionsCheck(button) {
+    var overlay = button.closest(".ka-overlay");
+    var column = qs("[data-positions-column-select]", overlay).value;
+    var scope = qs("[data-positions-scope]", overlay).value;
+    if (!column) {
+      positionsMessage(overlay, "Выберите столбец.");
+      return;
+    }
+    var ids = [];
+    if (scope === "selected") {
+      ids = KA.selectedEntries("phrase")
+        .map(function (entry) { return entry.payload.phrase_id || entry.id; })
+        .filter(Boolean);
+      if (!ids.length) {
+        positionsMessage(overlay, "Выделите фразы в левой панели.");
+        return;
+      }
+    }
+    positionsMessage(overlay, "Проверка…");
+    try {
+      var payload = await api("/api/workspace/positions/check", {
+        method: "POST",
+        body: formData({
+          column: column,
+          ids: ids.join(","),
+          engine: qs("[data-positions-engine]", overlay).value || "google"
+        })
+      });
+      positionsMessage(overlay,
+        "Записано строк: " + (payload.written || 0) + " из " + (payload.phrases || 0) + " фраз.");
+    } catch (err) {
+      positionsMessage(overlay, "Ошибка: " + err.message);
+    }
+  }
+
   /* --- find / replace, duplicates, stop words ------------------------- */
 
   function renderRows(host, rows, empty) {
@@ -1008,6 +1126,9 @@
     });
     KA.registerAction("geo", openGeo);
     KA.registerAction("positions", openPositions);
+    KA.registerAction("positions-import", openPositionsImport);
+    KA.registerAction("positions-prune", openPositionsPrune);
+    KA.registerAction("positions-check", openPositionsCheck);
     KA.registerAction("settings", openSettingsDialog);
     KA.registerAction("log", openLog);
     KA.registerAction("find-replace", openFind);
@@ -1092,6 +1213,15 @@
     if (topicsScope) topicsScope.addEventListener("change", loadTopics);
     qsa("[data-topics-export]").forEach(function (button) {
       button.addEventListener("click", exportTopics);
+    });
+    qsa("[data-positions-import-run]").forEach(function (button) {
+      button.addEventListener("click", function () { runPositionsImport(button); });
+    });
+    qsa("[data-positions-prune-run]").forEach(function (button) {
+      button.addEventListener("click", function () { runPositionsPrune(button); });
+    });
+    qsa("[data-positions-check-run]").forEach(function (button) {
+      button.addEventListener("click", function () { runPositionsCheck(button); });
     });
   }
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import datetime
 import dataclasses
 import json
 import os
@@ -29,14 +30,14 @@ import tempfile
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
-from fastapi import Depends, FastAPI, Form, Request
+from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from keyassort import crypto
+from keyassort import crypto, formats
 from keyassort.cleaning import CleaningTools
 from keyassort.clustering import ClusterEngine, apply_clusters
 from keyassort.collect import CollectionSettings, CollectionWriter, XmlRiverCollector
@@ -1760,6 +1761,43 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             _call(_write_column_operation, project.connection, key, operation)
         return {"ok": True, "key": key, "operation": operation}
 
+    @app.get("/api/workspace/save-as")
+    def workspace_save_as(request: Request, name: str = ""):
+        """Download a consistent copy of the project under ``name``.
+
+        The oracle's only explicit save command is «Сохранить проект как…»;
+        the web UI hands the browser a copy instead of opening a second
+        project the server would have to track.  The SQLite backup API gives
+        a snapshot even if another request is writing at the same time.
+        """
+        source: Path = request.app.state.kap_path
+        # The name only labels the download: no directory is ever written.
+        clean = Path(name.replace("\\", "/").strip()).name.strip()
+        if clean in ("", ".", "..", ".kap"):
+            clean = source.stem + ".kap"
+        elif not clean.lower().endswith(".kap"):
+            clean += ".kap"
+        fd, tmp_name = tempfile.mkstemp(prefix="keyassort-save-as-", suffix=".kap")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with _open(source, readonly=True) as project:
+                target = sqlite3.connect(str(tmp_path))
+                try:
+                    project.connection.backup(target)
+                finally:
+                    target.close()
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+        return FileResponse(
+            tmp_path,
+            media_type="application/octet-stream",
+            filename=clean,
+            background=BackgroundTask(_cleanup, tmp_path),
+        )
+
     @app.post("/api/workspace/visibility", dependencies=writable)
     def workspace_visibility(
         request: Request,
@@ -1913,6 +1951,137 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 for column in columns
             ],
             "total": total,
+        }
+
+    @app.post("/api/workspace/positions/import", dependencies=writable)
+    async def workspace_positions_import(
+        request: Request,
+        file: UploadFile = File(...),
+        column_name: str = Form("Импорт позиций"),
+        search_system: int = Form(1),
+    ):
+        """Import a vendor position-history XLSX/CSV under one column."""
+        suffix = Path(file.filename or "positions.xlsx").suffix.lower()
+        if suffix not in (".xlsx", ".xlsm", ".csv"):
+            raise WebError("Поддерживаются файлы .xlsx и .csv", 400)
+        clean = column_name.strip() or "Импорт позиций"
+        system = 2 if int(search_system or 1) == 2 else 1
+        fd, tmp_name = tempfile.mkstemp(prefix="keyassort-positions-", suffix=suffix)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            tmp_path.write_bytes(await file.read())
+            with _open(request.app.state.kap_path, readonly=False) as project:
+                imported = formats.import_positions(
+                    project,
+                    tmp_path,
+                    column_name=clean,
+                    search_system=system,
+                )
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        return {"ok": True, "imported": int(imported), "column": clean}
+
+    @app.get("/api/workspace/positions/export.xlsx")
+    def workspace_positions_export(request: Request):
+        """Export the position report for every configured column."""
+        fd, tmp_name = tempfile.mkstemp(prefix="keyassort-positions-", suffix=".xlsx")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with _open(request.app.state.kap_path, readonly=True) as project:
+                names = [column.name for column in PositionStore(project).columns()]
+                if not names:
+                    raise WebError("В проекте нет столбцов позиций", 400)
+                PositionStore(project).report(tmp_path, names)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+        stem = request.app.state.kap_path.stem
+        return FileResponse(
+            tmp_path,
+            media_type=(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ),
+            filename=f"{stem}-positions.xlsx",
+            background=BackgroundTask(_cleanup, tmp_path),
+        )
+
+    @app.post("/api/workspace/positions/prune", dependencies=writable)
+    def workspace_positions_prune(request: Request, before: str = Form(...)):
+        """Delete position rows older than ``before`` (inclusive cutoff)."""
+        raw = before.strip()
+        parsed = None
+        for pattern in ("%Y-%m-%d", "%d.%m.%Y"):
+            try:
+                parsed = datetime.datetime.strptime(raw, pattern).date()
+                break
+            except ValueError:
+                continue
+        if parsed is None:
+            raise WebError("Дата должна быть в формате ГГГГ-ММ-ДД", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            removed = PositionStore(project).prune_history(parsed)
+        return {"ok": True, "removed": int(removed), "before": parsed.isoformat()}
+
+    @app.post("/api/workspace/positions/check", dependencies=writable)
+    def workspace_positions_check(
+        request: Request,
+        column: str = Form(...),
+        ids: str = Form(""),
+        engine: str = Form("google"),
+    ):
+        """Run one position check for the selected phrases via XMLRiver."""
+        engine_name = engine if engine in ("google", "yandex") else "google"
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            url = os.environ.get("XMLRIVER_URL", "").strip()
+            if not url:
+                row = project.connection.execute(
+                    "SELECT PropertyValue FROM Properties "
+                    "WHERE PropertyName = 'OSS.XmlRiverUrl'"
+                ).fetchone()
+                url = str(row[0]).strip() if row else ""
+            user = os.environ.get("XMLRIVER_USER", "").strip()
+            key = os.environ.get("XMLRIVER_KEY", "").strip()
+            if not url:
+                settings = CollectionSettings.from_settings_db()
+                url = settings.yandex_url if engine_name == "yandex" else settings.google_url
+            if not url and not key:
+                raise WebError(
+                    "Не настроен XMLRiver: задайте XMLRIVER_URL/XMLRIVER_KEY, "
+                    "свойство OSS.XmlRiverUrl или URL в SettingsDB",
+                    400,
+                )
+            phrase_ids = [int(item) for item in ids.replace(" ", "").split(",") if item]
+            if phrase_ids:
+                marks = ",".join("?" * len(phrase_ids))
+                rows = project.connection.execute(
+                    f"SELECT Id, Phrase FROM Phrases WHERE Id IN ({marks})",
+                    phrase_ids,
+                ).fetchall()
+                order = {phrase_id: index for index, phrase_id in enumerate(phrase_ids)}
+                rows = sorted(rows, key=lambda row: order.get(int(row[0]), 0))
+            else:
+                rows = project.connection.execute(
+                    "SELECT Id, Phrase FROM Phrases WHERE Visible = 1 ORDER BY Id"
+                ).fetchall()
+            texts = list(dict.fromkeys(_decrypt(row[1]) for row in rows))
+            if not texts:
+                raise WebError("Не выбраны фразы для проверки", 400)
+            collector = XmlRiverCollector(url, user=user or None, key=key or None)
+            written = PositionStore(project).check(
+                collector, column.strip(), texts, engine=engine_name
+            )
+        return {
+            "ok": True,
+            "written": int(written),
+            "phrases": len(texts),
+            "engine": engine_name,
         }
 
     @app.get("/api/workspace/log")

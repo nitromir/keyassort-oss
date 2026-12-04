@@ -379,6 +379,65 @@ def test_niche_page(client: TestClient) -> None:
     assert "Google" in response.text
 
 
+def test_workspace_positions_actions(
+    client: TestClient, project_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Import, export, check and prune are wired to PositionStore."""
+    sample = PROJECT_ROOT / "docs" / "audit" / "sources" / "samples" / "2.xlsx"
+    response = client.post(
+        "/api/workspace/positions/import",
+        files={
+            "file": (
+                "2.xlsx",
+                sample.read_bytes(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"column_name": "CPS_WEB", "search_system": "2"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["imported"] > 0
+
+    listing = client.get("/api/workspace/positions").json()
+    assert any(column["name"] == "CPS_WEB" for column in listing["columns"])
+
+    exported = client.get("/api/workspace/positions/export.xlsx")
+    assert exported.status_code == 200
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(io.BytesIO(exported.content), read_only=True)
+    worksheet = workbook["История позиций"]
+    header = next(worksheet.iter_rows(values_only=True))
+    assert header[0] == "Ключевое слово"
+    assert "CPS_WEB" in header
+
+    import keyassort.web.app as web_app
+
+    monkeypatch.setenv("XMLRIVER_URL", "http://example.invalid")
+    monkeypatch.setattr(
+        web_app.XmlRiverCollector,
+        "collect_serp",
+        lambda self, phrases, **kwargs: {},
+    )
+    connection = sqlite3.connect(str(project_path))
+    try:
+        phrase_id = int(connection.execute("SELECT Id FROM Phrases LIMIT 1").fetchone()[0])
+    finally:
+        connection.close()
+    checked = client.post(
+        "/api/workspace/positions/check",
+        data={"column": "CPS_WEB", "ids": str(phrase_id), "engine": "google"},
+    )
+    assert checked.status_code == 200, checked.text
+    assert checked.json()["written"] == 1
+
+    pruned = client.post(
+        "/api/workspace/positions/prune", data={"before": "2999-01-01"}
+    )
+    assert pruned.status_code == 200, pruned.text
+    assert pruned.json()["removed"] > 0
+
+
 def test_workspace_topics_api(client: TestClient, project_path: Path) -> None:
     """The popup API is project-wide by default and scoped on request."""
     conn = sqlite3.connect(str(project_path))
@@ -1757,3 +1816,70 @@ def test_workspace_columns_manager_css_is_compact() -> None:
         encoding="utf-8"
     )
     assert ".ka-columns-list label { display: flex; flex-direction: row;" in css
+
+
+def test_workspace_save_as_downloads_project_copy(
+    client: TestClient, project_path: Path, tmp_path: Path
+) -> None:
+    """«Сохранить проект как…» returns a valid copy under the given name."""
+    before = project_path.stat()
+    response = client.get("/api/workspace/save-as", params={"name": "my-copy"})
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert 'filename="my-copy.kap"' in response.headers["content-disposition"]
+    assert response.content.startswith(b"SQLite format 3\x00")
+
+    copy_path = tmp_path / "my-copy.kap"
+    copy_path.write_bytes(response.content)
+    with KapProject(str(project_path), readonly=True) as source, KapProject(
+        str(copy_path), readonly=True
+    ) as copy:
+        for table in ("ResTable", "Phrases", "Tabs"):
+            expected = source.connection.execute(
+                f"SELECT count(*) FROM {table}"
+            ).fetchone()[0]
+            actual = copy.connection.execute(
+                f"SELECT count(*) FROM {table}"
+            ).fetchone()[0]
+            assert actual == expected
+    after = project_path.stat()
+    assert (before.st_size, before.st_mtime) == (after.st_size, after.st_mtime)
+
+
+def test_workspace_save_as_sanitizes_name(client: TestClient, project_path: Path) -> None:
+    """Directories are stripped and a .kap suffix is always added."""
+    response = client.get("/api/workspace/save-as", params={"name": "../../evil"})
+    assert response.status_code == 200, response.text
+    assert 'filename="evil.kap"' in response.headers["content-disposition"]
+
+    default = client.get("/api/workspace/save-as")
+    assert default.status_code == 200
+    import urllib.parse
+
+    assert (
+        project_path.stem + ".kap"
+        in urllib.parse.unquote(default.headers["content-disposition"])
+    )
+
+
+def test_workspace_save_as_works_readonly(readonly_client: TestClient) -> None:
+    """A copy is a read, so read-only mode still offers it."""
+    response = readonly_client.get("/api/workspace/save-as", params={"name": "copy"})
+    assert response.status_code == 200, response.text
+    assert 'filename="copy.kap"' in response.headers["content-disposition"]
+
+
+def test_workspace_dead_controls_removed_and_add_phrase_dialog(client: TestClient) -> None:
+    body = client.get("/").text
+    assert "data-columns-mode" not in body
+    assert 'data-modal="add-phrase"' in body
+    assert "data-add-phrase-group" in body
+
+
+def test_workspace_js_wires_stub_actions() -> None:
+    script = (PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.js").read_text(
+        encoding="utf-8"
+    )
+    assert "/api/workspace/save-as" in script
+    match = re.search(r"function expandAll\(tab\)\s*\{(.*?)\n  \}", script, re.S)
+    assert match is not None and "loadPhrases" in match.group(1)

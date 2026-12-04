@@ -18,7 +18,7 @@
       <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Файл</button>
       <div class="ka-menu-list" role="menu">
         <a role="menuitem" href="/overview">Обзор проекта</a>
-        <button type="button" role="menuitem" data-action="save-as" data-tip="Проект сохраняется автоматически">Сохранить проект как…</button>
+        <button type="button" role="menuitem" data-action="save-as" data-tip="Скачать копию проекта под новым именем">Сохранить проект как…</button>
         <span class="ka-menu-sep"></span>
         <div class="ka-menu-sub">
           <button type="button" role="menuitem" aria-haspopup="true">Импорт ▸</button>
@@ -30,7 +30,7 @@
             <button type="button" role="menuitem" disabled data-tip="Импорт .kc4 выполняется через CLI">Импорт проекта Key Collector 4 (*.kc4)</button>
             <button type="button" role="menuitem" disabled data-tip="Объединение проектов выполняется через CLI">Объединение проектов KeyAssort 3.0 (*.kap)</button>
             <button type="button" role="menuitem" disabled data-tip="Импорт структуры выполняется через CLI">Cтруктура сайта</button>
-            <button type="button" role="menuitem" data-action="positions">Импорт позиций</button>
+            <button type="button" role="menuitem" data-action="positions-import">Импорт позиций</button>
           </div>
         </div>
         <div class="ka-menu-sub">
@@ -39,7 +39,7 @@
             <a role="menuitem" href="/export.xlsx">Excel (*.xlsx)</a>
             <button type="button" role="menuitem" disabled data-tip="Экспорт Key Collector не реализован в веб-интерфейсе">Key Collector</button>
             <a role="menuitem" href="/export.csv">Поисковая выдача(*.csv)</a>
-            <button type="button" role="menuitem" data-action="positions">Позиций (*.xlsx)</button>
+            <a role="menuitem" href="/api/workspace/positions/export.xlsx">Позиций (*.xlsx)</a>
             <span class="ka-menu-sep"></span>
             <button type="button" role="menuitem" data-action="export-list">Экспорт выделенного (*.csv)</button>
           </div>
@@ -59,7 +59,7 @@
       <div class="ka-menu-list" role="menu">
         <button type="button" role="menuitem" data-action="clear-urls">Очистить загруженные URL</button>
         <button type="button" role="menuitem" data-action="notifications">Уведомления</button>
-        <button type="button" role="menuitem" data-action="positions">Удалить старые данные о позициях</button>
+        <button type="button" role="menuitem" data-action="positions-prune">Удалить старые данные о позициях</button>
         <button type="button" role="menuitem" data-action="log">Лог</button>
         <span class="ka-menu-sep"></span>
         <button type="button" role="menuitem" data-action="settings">Настройки программы</button>
@@ -126,7 +126,7 @@
           <div class="ka-flyout" role="menu">
             <button type="button" role="menuitem" data-action="collect" data-kind="serp" data-engine="google">Google</button>
             <button type="button" role="menuitem" data-action="collect" data-kind="serp" data-engine="yandex">Yandex</button>
-            <button type="button" role="menuitem" data-action="positions">Проверка позиций</button>
+            <button type="button" role="menuitem" data-action="positions-check">Проверка позиций</button>
           </div>
         </div>
       </div>
@@ -400,16 +400,30 @@
     </div>
   </div>
 
+  <div class="ka-overlay" data-modal="add-phrase" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-add-phrase-title">
+      <div class="ka-dialog-head"><span id="ka-add-phrase-title">Новая фраза</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <label>Группа
+          <select data-add-phrase-group></select>
+        </label>
+        <label>Ключевая фраза
+          <input type="text" data-add-phrase-text autocomplete="off">
+        </label>
+        <p class="ka-hint" data-add-phrase-hint></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Отмена</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="add-phrase">Добавить</button>
+      </div>
+    </div>
+  </div>
+
   <div class="ka-overlay" data-modal="columns" hidden>
     <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-columns-title">
       <div class="ka-dialog-head"><span id="ka-columns-title">Управление столбцами</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
         <div class="ka-row-inline">
-          <label>Скрыть/показать столбец
-            <select data-columns-mode>
-              <option value="toggle">Скрыть/показать столбец</option>
-            </select>
-          </label>
           <button type="button" class="ka-btn ka-btn-primary" data-confirm="columns">Применить</button>
         </div>
         <div class="ka-row-inline">
@@ -695,6 +709,68 @@
       </div>
       <div class="ka-dialog-foot">
         <button type="button" class="ka-btn" data-topics-export>Экспорт</button>
+        <button type="button" class="ka-btn" data-close>Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="positions-import" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-positions-import-title">
+      <div class="ka-dialog-head"><span id="ka-positions-import-title">Импорт позиций</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <label>Файл (.xlsx, .csv) <input type="file" accept=".xlsx,.xlsm,.csv" data-positions-file></label>
+        <label>Столбец <input type="text" data-positions-column value="Импорт позиций"></label>
+        <label>Поисковая система
+          <select data-positions-system>
+            <option value="1">Yandex</option>
+            <option value="2">Google</option>
+          </select>
+        </label>
+        <p class="ka-hint" data-positions-result></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-positions-import-run>Импортировать</button>
+        <button type="button" class="ka-btn" data-close>Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="positions-prune" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-positions-prune-title">
+      <div class="ka-dialog-head"><span id="ka-positions-prune-title">Удалить старые данные о позициях</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <label>Удалить записи старше <input type="date" data-positions-before></label>
+        <p class="ka-hint">Будут удалены строки Positions с датой раньше указанной.</p>
+        <p class="ka-hint" data-positions-result></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-positions-prune-run>Удалить</button>
+        <button type="button" class="ka-btn" data-close>Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="positions-check" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-positions-check-title">
+      <div class="ka-dialog-head"><span id="ka-positions-check-title">Проверка позиций</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <label>Столбец <select data-positions-column-select></select></label>
+        <label>Фразы
+          <select data-positions-scope>
+            <option value="selected">Выделенные</option>
+            <option value="visible">Все видимые</option>
+          </select>
+        </label>
+        <label>Поисковая система
+          <select data-positions-engine>
+            <option value="google">Google</option>
+            <option value="yandex">Yandex</option>
+          </select>
+        </label>
+        <p class="ka-hint" data-positions-result></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-positions-check-run>Проверить</button>
         <button type="button" class="ka-btn" data-close>Закрыть</button>
       </div>
     </div>

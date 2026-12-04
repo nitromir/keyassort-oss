@@ -17,10 +17,13 @@
 
   var findState = {
     panel: "find",
+    lastPanel: "find",
     rows: [],
     current: -1,
+    selection: [],
     searched: false,
-    changedIds: []
+    changedIds: [],
+    searchTabs: null
   };
 
   function findOverlay() { return qs('[data-modal="find"]'); }
@@ -59,12 +62,23 @@
       regex: controls.mode.value === "regex" ? 1 : 0
     };
     if (controls.tabs.value === "current") {
-      var left = state.tabs.clusters && state.tabs.clusters.tabId;
-      var right = state.tabs.results && state.tabs.results.tabId;
+      // Вкладки фиксируются на старте поиска, а не на момент операции.
+      var tabs = findState.searchTabs || {};
+      var left = tabs.left || (state.tabs.clusters && state.tabs.clusters.tabId);
+      var right = tabs.right || (state.tabs.results && state.tabs.results.tabId);
       if (left) data.left_tab_id = left;
       if (right) data.right_tab_id = right;
     }
     return data;
+  }
+
+  function snapshotTabs(controls) {
+    findState.searchTabs = controls.tabs.value === "current"
+      ? {
+        left: state.tabs.clusters && state.tabs.clusters.tabId,
+        right: state.tabs.results && state.tabs.results.tabId
+      }
+      : null;
   }
 
   function updateCount(count) {
@@ -85,11 +99,52 @@
     });
   }
 
-  function markRow(index) {
-    qsa("[data-find-rows] tr[data-index]").forEach(function (tr) {
-      tr.classList.toggle("selected", Number(tr.dataset.index) === index);
+  function selectedRows() {
+    return findState.selection
+      .map(function (index) { return findState.rows[index]; })
+      .filter(Boolean);
+  }
+
+  function selectedPhraseIds() {
+    var ids = [];
+    selectedRows().forEach(function (row) {
+      if (ids.indexOf(row.phrase_id) === -1) ids.push(row.phrase_id);
     });
+    return ids;
+  }
+
+  function updateRowSelection() {
+    qsa("[data-find-rows] tr[data-index]").forEach(function (tr) {
+      var index = Number(tr.dataset.index);
+      tr.classList.toggle("selected", findState.selection.indexOf(index) !== -1);
+      tr.classList.toggle("current", index === findState.current);
+    });
+  }
+
+  function selectRowAt(index, event) {
+    if (event && event.shiftKey && findState.current >= 0) {
+      var start = Math.min(findState.current, index);
+      var end = Math.max(findState.current, index);
+      findState.selection = [];
+      for (var cursor = start; cursor <= end; cursor += 1) {
+        findState.selection.push(cursor);
+      }
+    } else if (event && (event.ctrlKey || event.metaKey)) {
+      var at = findState.selection.indexOf(index);
+      if (at === -1) findState.selection.push(index);
+      else findState.selection.splice(at, 1);
+    } else {
+      findState.selection = [index];
+    }
     findState.current = index;
+    updateRowSelection();
+  }
+
+  function navigateRow(row) {
+    if (!row || !KA.revealPhrase) return;
+    KA.revealPhrase(
+      row.area, row.tab_id, row.group_id, row.phrase_id, row.record_id
+    );
   }
 
   function renderRows() {
@@ -102,7 +157,16 @@
       tr.appendChild(el("td", "", row.tab_name || ""));
       tr.appendChild(el("td", "", row.group || ""));
       tr.appendChild(el("td", "ka-find-phrase", row.text || ""));
-      tr.addEventListener("click", function () { markRow(index); });
+      tr.addEventListener("click", function (event) {
+        selectRowAt(index, event);
+        // Modeless-навигация: клик подсвечивает строку главной панели.
+        navigateRow(row);
+      });
+      tr.addEventListener("contextmenu", function (event) {
+        event.preventDefault();
+        if (findState.selection.indexOf(index) === -1) selectRowAt(index, event);
+        openRowMenu(event.clientX, event.clientY);
+      });
       body.appendChild(tr);
     });
     if (!findState.rows.length) {
@@ -112,34 +176,69 @@
       empty.appendChild(td);
       body.appendChild(empty);
       findState.current = -1;
-    } else if (findState.current >= findState.rows.length) {
-      findState.current = findState.rows.length - 1;
+      findState.selection = [];
+    } else {
+      findState.selection = findState.selection.filter(function (index) {
+        return index < findState.rows.length;
+      });
+      if (findState.current >= findState.rows.length) {
+        findState.current = findState.rows.length - 1;
+      }
     }
-    if (findState.current >= 0) markRow(findState.current);
+    updateRowSelection();
   }
 
-  async function runFind(panel) {
+  function openRowMenu(x, y) {
+    var rows = selectedRows();
+    var count = rows.length || (findState.rows[findState.current] ? 1 : 0);
+    if (!rows.length && count) rows = [findState.rows[findState.current]];
+    KA.showMenu(x, y, [
+      {
+        label: count > 1 ? "Удалить выбранные (" + count + ")" : "Удалить фразу",
+        disabled: KA.readonly,
+        run: function () { deleteRows(rows); }
+      },
+      {
+        label: "Показать в панели",
+        run: function () { navigateRow(rows[0]); }
+      }
+    ]);
+  }
+
+  async function runFind(panel, options) {
+    options = options || {};
     var controls = controlsFor(panel || findState.panel);
     var query = controls.query.value.trim();
     if (!query) {
       setMessage(controls, "Введите фразу для поиска.", true);
-      return;
+      return false;
     }
     setMessage(controls, "");
+    if (!options.silent) snapshotTabs(controls);
     try {
       var payload = await api("/api/workspace/find", {
         method: "POST",
         body: formData(requestData(controls))
       });
+      var keep = options.keepCurrent;
+      findState.lastPanel = panel || findState.panel;
       findState.rows = payload.rows || [];
       findState.searched = true;
-      findState.current = findState.rows.length ? 0 : -1;
+      findState.current = findState.rows.length
+        ? Math.min(typeof keep === "number" ? keep : 0, findState.rows.length - 1)
+        : -1;
+      // Пустое выделение = вся найденная выборка; текущая строка лишь курсор.
+      findState.selection = [];
       renderRows();
       updateCount(findState.rows.length);
-      setStatus(payload.count_text || ("Найдено фраз: " + findState.rows.length));
+      if (!options.silent) {
+        setStatus(payload.count_text || ("Найдено фраз: " + findState.rows.length));
+      }
+      return true;
     } catch (err) {
       setMessage(controls, "Ошибка: " + err.message, true);
       setStatus("Ошибка: " + err.message, true);
+      return false;
     }
   }
 
@@ -159,65 +258,15 @@
     return messages.join(" | ");
   }
 
-  async function replaceCurrent() {
-    if (KA.readonly) {
-      setStatus("Проект открыт в режиме «только для чтения»", true);
-      return;
-    }
-    var controls = controlsFor("replace");
+  async function applyReplace(ids, panel, nextIndex) {
+    var controls = controlsFor(panel);
     var query = controls.query.value.trim();
     if (!query) {
       setMessage(controls, "Введите фразу для замены.", true);
       return;
     }
-    var index = findState.current;
-    var row = findState.rows[index];
-    if (!row) {
-      setMessage(controls, "Нет выбранной строки: сначала найдите фразы.", true);
-      return;
-    }
-    var data = requestData(controls);
-    data.replacement = controls.replacement.value;
-    data.ids = String(row.phrase_id);
-    try {
-      var payload = await api("/api/workspace/replace", {
-        method: "POST",
-        body: formData(data)
-      });
-      addChanged(payload.changed_ids);
-      var warning = skippedText(payload.skipped);
-      if (payload.replaced) {
-        findState.rows.splice(index, 1);
-        findState.current = findState.rows.length ? Math.min(index, findState.rows.length - 1) : -1;
-        renderRows();
-        updateCount(findState.rows.length);
-      }
-      setMessage(controls, payload.count_text + (warning ? " Пропущено: " + warning : ""), !!warning);
-      setStatus(payload.count_text);
-      if (payload.replaced) await KA.reloadBothTabs();
-    } catch (err) {
-      setMessage(controls, "Ошибка: " + err.message, true);
-      setStatus("Ошибка: " + err.message, true);
-    }
-  }
-
-  async function replaceAll() {
-    if (KA.readonly) {
-      setStatus("Проект открыт в режиме «только для чтения»", true);
-      return;
-    }
-    var controls = controlsFor("replace");
-    var query = controls.query.value.trim();
-    if (!query) {
-      setMessage(controls, "Введите фразу для замены.", true);
-      return;
-    }
-    var ids = [];
-    findState.rows.forEach(function (row) {
-      if (ids.indexOf(row.phrase_id) === -1) ids.push(row.phrase_id);
-    });
     if (!ids.length) {
-      setMessage(controls, "Нет найденных фраз: сначала найдите фразы.", true);
+      setMessage(controls, "Нет выбранных строк: сначала найдите фразы.", true);
       return;
     }
     var data = requestData(controls);
@@ -230,15 +279,83 @@
       });
       addChanged(payload.changed_ids);
       var warning = skippedText(payload.skipped);
-      setStatus(payload.count_text);
+      var text = payload.count_text + (warning ? " Пропущено: " + warning : "");
+      // Деревья перечитываем сразу: результаты и счётчики не устаревают.
       await KA.reloadBothTabs();
-      await runFind("replace");
-      setMessage(
-        controls,
-        payload.count_text + (warning ? " Пропущено: " + warning : ""),
-        !!warning
-      );
-      setStatus(payload.count_text);
+      await runFind(panel, { silent: true, keepCurrent: nextIndex });
+      setMessage(controls, text, !!warning);
+      setStatus(text);
+    } catch (err) {
+      setMessage(controls, "Ошибка: " + err.message, true);
+      setStatus("Ошибка: " + err.message, true);
+    }
+  }
+
+  async function replaceCurrent() {
+    if (KA.readonly) {
+      setStatus("Проект открыт в режиме «только для чтения»", true);
+      return;
+    }
+    var ids = selectedPhraseIds();
+    if (!ids.length) {
+      var row = findState.rows[findState.current];
+      if (row) ids = [row.phrase_id];
+    }
+    await applyReplace(ids, "replace", findState.current);
+  }
+
+  async function replaceAll() {
+    if (KA.readonly) {
+      setStatus("Проект открыт в режиме «только для чтения»", true);
+      return;
+    }
+    // Непустое выделение ограничивает замену; пустое — все найденные строки.
+    var ids = selectedPhraseIds();
+    if (!ids.length) {
+      findState.rows.forEach(function (row) {
+        if (ids.indexOf(row.phrase_id) === -1) ids.push(row.phrase_id);
+      });
+    }
+    await applyReplace(ids, "replace", 0);
+  }
+
+  async function deleteRows(rows) {
+    if (KA.readonly) {
+      setStatus("Проект открыт в режиме «только для чтения»", true);
+      return;
+    }
+    var ids = [];
+    (rows || selectedRows()).forEach(function (row) {
+      if (ids.indexOf(row.phrase_id) === -1) ids.push(row.phrase_id);
+    });
+    if (!ids.length) {
+      setMessage(controlsFor(findState.panel), "Не выбраны фразы для удаления.", true);
+      return;
+    }
+    var panel = findState.panel;
+    var controls = controlsFor(panel);
+    try {
+      var payload = await api("/api/workspace/find/delete", {
+        method: "POST",
+        body: formData({ ids: ids.join(",") })
+      });
+      await KA.reloadBothTabs();
+      var last = controlsFor(findState.lastPanel);
+      if (last.query.value.trim()) {
+        await runFind(findState.lastPanel, { silent: true });
+      } else {
+        findState.rows = findState.rows.filter(function (row) {
+          return ids.indexOf(row.phrase_id) === -1;
+        });
+        findState.current = findState.rows.length ? 0 : -1;
+        findState.selection = findState.current >= 0 ? [0] : [];
+        renderRows();
+        updateCount(findState.rows.length);
+      }
+      var text = payload.count_text || ("Удалено фраз: " + payload.deleted);
+      if (payload.rows) text += ", строк: " + payload.rows;
+      setMessage(controls, text, false);
+      setStatus(text);
     } catch (err) {
       setMessage(controls, "Ошибка: " + err.message, true);
       setStatus("Ошибка: " + err.message, true);

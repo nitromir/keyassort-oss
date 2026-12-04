@@ -3302,6 +3302,41 @@ def create_app(
                 raise WebError(f"Ошибка поиска: {exc}", 400) from exc
             left_id = _resolve_tab_id(project.connection, "clusters", left_tab_id)
             right_id = _resolve_tab_id(project.connection, "results", right_tab_id)
+            # group id нужен для навигации: клик строки раскрывает группу в панели.
+            left_phrases = [str(row["phrase_id"]) for row in rows if row["area"] == "left"]
+            right_rows = [str(row["record_id"]) for row in rows if row["area"] == "right"]
+            left_groups: dict[int, int] = {}
+            for start in range(0, len(left_phrases), 500):
+                chunk = left_phrases[start : start + 500]
+                marks = ",".join("?" * len(chunk))
+                left_groups.update(
+                    {
+                        int(row[0]): int(row[1] or 0)
+                        for row in project.connection.execute(
+                            f"SELECT Id, Cluster FROM Phrases WHERE Id IN ({marks})",
+                            chunk,
+                        )
+                    }
+                )
+            right_groups: dict[int, int] = {}
+            for start in range(0, len(right_rows), 500):
+                chunk = right_rows[start : start + 500]
+                marks = ",".join("?" * len(chunk))
+                right_groups.update(
+                    {
+                        int(row[0]): int(row[1] or 0)
+                        for row in project.connection.execute(
+                            f"SELECT id, parentID FROM ResTable WHERE id IN ({marks})",
+                            chunk,
+                        )
+                    }
+                )
+        for row in rows:
+            row["group_id"] = (
+                left_groups.get(int(row["phrase_id"]), 0)
+                if row["area"] == "left"
+                else right_groups.get(int(row["record_id"]), 0)
+            )
         return {
             "count": len(rows),
             "count_text": f"Найдено фраз: {len(rows)}",
@@ -3371,6 +3406,26 @@ def create_app(
                 raise WebError(f"Ошибка замены: {exc}", 400) from exc
         payload["ok"] = True
         payload["count_text"] = f"Было произведено замен {payload['replaced']}"
+        return payload
+
+    @app.post("/api/workspace/find/delete", dependencies=writable)
+    def workspace_find_delete(request: Request, ids: str = Form("")):
+        """Delete phrases picked in the find window (hard DELETE).
+
+        ``delete_phrases`` removes every ``ResTable`` leaf of the phrase, so a
+        multi-leaf phrase disappears from all groups at once.
+        """
+        raw_ids = (ids or "").replace(" ", "")
+        try:
+            phrase_ids = [int(item) for item in raw_ids.split(",") if item]
+        except ValueError as exc:
+            raise WebError("Некорректный список фраз для удаления", 400) from exc
+        if not phrase_ids:
+            raise WebError("Не выбраны фразы для удаления", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            payload = project.delete_phrases(phrase_ids)
+        payload["ok"] = True
+        payload["count_text"] = f"Удалено фраз: {payload['deleted']}"
         return payload
 
     @app.post("/api/workspace/duplicates")

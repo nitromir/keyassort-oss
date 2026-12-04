@@ -1213,6 +1213,35 @@
     if (!bucket && Number(node.count || 0) > 0) loadPhrases(tab, Number(node.id), 0);
   }
 
+  /* Найденная фраза — раскрыть вкладку/группу, подсветить строку, прокрутить. */
+  async function revealPhrase(area, tabId, groupId, phraseId, rowId) {
+    var tab = area === "left" ? "clusters" : "results";
+    var data = state.tabs[tab];
+    if (tabId && Number(data.tabId) !== Number(tabId)) {
+      data.tabId = Number(tabId);
+      renderTabStrip(tab);
+      await loadTree(tab);
+    }
+    if (groupId && Number(groupId) !== 0) {
+      expandPath(tab, groupId);
+      renderTab(tab);
+      if (!data.phrases.get(Number(groupId))) await loadPhrases(tab, Number(groupId), 0);
+    }
+    var root = qs('[data-table="' + tab + '"]');
+    if (!root) return false;
+    var selector = '.ka-row.phrase[data-phrase-id="' + Number(phraseId) + '"]';
+    var row = null;
+    if (tab === "results" && rowId) {
+      row = qs('.ka-row.phrase[data-row-id="' + Number(rowId) + '"]', root);
+    }
+    if (!row) row = qs(selector, root);
+    if (!row) return false;
+    row.classList.add("ka-found");
+    row.scrollIntoView({ block: "center", behavior: "smooth" });
+    setTimeout(function () { row.classList.remove("ka-found"); }, 2600);
+    return true;
+  }
+
   /* --- selection ------------------------------------------------------- */
 
   function selectionEntry(tab, kind, payload) {
@@ -2614,6 +2643,7 @@
     resetFilter: resetFilter,
     findNode: findNode,
     expandPath: expandPath,
+    revealPhrase: revealPhrase,
     currentTab: currentTab,
     selectRow: selectRow,
     clearSelection: clearSelection,

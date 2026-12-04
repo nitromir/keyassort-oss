@@ -24,7 +24,13 @@
   .ka-find-table th { position: sticky; top: 0; background: #f3f3f3; }
   .ka-find-table tbody tr:hover { background: #f1f7f3; }
   .ka-find-table tbody tr.selected { background: #dcefe2; }
+  .ka-find-table tbody tr.current { box-shadow: inset 0 0 0 1px #7aa98c; }
   .ka-find-table td.ka-find-phrase { white-space: normal; }
+  /* Окно поиска modeless: фон пропускает клики в главную панель. */
+  .ka-overlay.ka-overlay-modeless { background: transparent; pointer-events: none; }
+  .ka-overlay.ka-overlay-modeless .ka-dialog { pointer-events: auto; }
+  .ka-row.ka-found { background: #fbf3c9; box-shadow: inset 0 0 0 2px #d9a400; }
+  .ka-row.ka-found .ka-label { font-weight: 600; }
   .ka-import-row { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-end; }
   .ka-import-row label { flex: 0 1 200px; }
   .ka-import-fields > label { display: block; margin: 8px 0; }
@@ -828,8 +834,8 @@
     </div>
   </div>
 
-  <div class="ka-overlay" data-modal="find" hidden>
-    <div class="ka-dialog ka-find-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-find-title">
+  <div class="ka-overlay ka-overlay-modeless" data-modal="find" hidden>
+    <div class="ka-dialog ka-find-dialog" role="dialog" aria-labelledby="ka-find-title">
       <div class="ka-dialog-head"><span id="ka-find-title">Найти и заменить</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
         <div class="ka-find-tabs" role="tablist" aria-label="Найти и заменить">

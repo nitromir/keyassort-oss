@@ -136,8 +136,8 @@ def _add_group(conn: sqlite3.Connection, name: str, parent_id: int, sort_order: 
     encrypted = encrypt(name)
     cursor = conn.execute(
         "INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, BackColor, Disabled, "
-        "SortOrder, idUrlSite, idTab, Comment) VALUES (?, 1, ?, ?, 0, -1, 0, ?, -1, 2, '')",
-        (parent_id, encrypted, encrypted, sort_order),
+        "SortOrder, idUrlSite, idTab, Comment) VALUES (?, 1, ?, '', 0, -1, 0, ?, -1, 2, '')",
+        (parent_id, encrypted, sort_order),
     )
     return int(cursor.lastrowid)
 

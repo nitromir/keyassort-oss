@@ -34,7 +34,7 @@ def test_create_group_invariants(kap_path: Path) -> None:
         assert row["PhraseID"] == 0
         assert row["SortOrder"] == 3
         assert crypto.decrypt(row["NameGroup"]) == "new group"
-        assert crypto.decrypt(row["Phrase"]) == "new group"
+        assert crypto.decrypt(row["Phrase"]) == ""
         assert project.group(new_id).name == "new group"
 
 
@@ -54,7 +54,8 @@ def test_rename_group(project: KapProject) -> None:
     assert project.group(group_id).name == "агентство"
     row = _raw(project, "SELECT NameGroup, Phrase FROM ResTable WHERE id = ?", (group_id,))[0]
     assert crypto.decrypt(row["NameGroup"]) == "агентство"
-    assert crypto.decrypt(row["Phrase"]) == "агентство"
+    # The oracle keeps groups' Phrase column empty; only NameGroup is the name.
+    assert crypto.decrypt(row["Phrase"]) == ""
     with pytest.raises(KapError):
         project.rename_group(group_id, "")
 

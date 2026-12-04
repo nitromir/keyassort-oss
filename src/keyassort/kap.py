@@ -120,12 +120,15 @@ class KapProject:
     ) -> "KapProject":
         """Create a new vendor-compatible ``.kap`` project and open it.
 
-        The database is built from the full vendor schema (21 tables, 17
-        indexes) plus the seed rows a fresh KeyAssort project contains:
-        ``Properties`` (45 rows), ``ColumnsSettings`` (15),
-        ``ColumnsSettingsByTabs`` (15 × 2 tabs), two ``Tabs``, the
-        ``НЕ СГРУППИРОВАНО`` sentinel cluster and the empty-URL placeholder
-        (``UrlsAll.id = 18``, ``ListUrls``).
+        The database is built from the full vendor schema (21 tables,
+        16 non-auto indexes) plus the seed rows a freshly created KeyAssort
+        project contains (``oracle-empty.kap``): ``Properties`` (24 rows,
+        ``CntTOP=10``), ``ColumnsSettings`` (7), ``ColumnsSettingsByTabs``
+        (7 × 2 tabs), two ``Tabs`` and the single root result group
+        ``Новая категория``.  A fresh project has **no** ``Clusters``
+        sentinel, ``UrlsAll`` row or ``ListUrls`` entry; the reference creates
+        those on demand (clustering / URL collection), so ``create`` leaves
+        them out as well.
 
         Args:
             path: Destination ``.kap`` path; parent directories are created.
@@ -167,19 +170,10 @@ class KapProject:
                 project_seed.TABS,
             )
             conn.execute(
-                "INSERT INTO Clusters (Id, ParentID, Name, Visible, BackColor, PhraseID, "
-                "Disabled, idUrlSite, idTab, StrongClustering, SortOrder) "
-                "VALUES (-1, 0, ?, 1, -1, 0, 0, -1, 1, 0, 1)",
-                (crypto.encrypt("НЕ СГРУППИРОВАНО"),),
-            )
-            conn.execute(
-                "INSERT INTO UrlsAll (id, url, host, LocalPath, Protocol) "
-                "VALUES (?, '', '', '', '')",
-                (project_seed.EMPTY_URL_ID,),
-            )
-            conn.execute(
-                "INSERT INTO ListUrls (id_url) VALUES (?)",
-                (project_seed.EMPTY_URL_ID,),
+                "INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, "
+                "BackColor, Disabled, SortOrder, idUrlSite, idTab, Comment) "
+                "VALUES (0, 1, ?, '', 0, -1, 0, 1, -1, 2, '')",
+                (crypto.encrypt(project_seed.ROOT_GROUP[2]),),
             )
             conn.commit()
         except BaseException:
@@ -1304,8 +1298,8 @@ class KapProject:
             cursor = conn.execute(
                 "INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, BackColor, "
                 "Disabled, SortOrder, idUrlSite, idTab, Comment) "
-                "VALUES (?, 1, ?, ?, 0, -1, 0, ?, -1, ?, '')",
-                (int(parent_id), encrypted, encrypted, sort_order, RESULT_TAB_ID),
+                "VALUES (?, 1, ?, '', 0, -1, 0, ?, -1, ?, '')",
+                (int(parent_id), encrypted, sort_order, RESULT_TAB_ID),
             )
         else:
             cursor = conn.execute(
@@ -1527,8 +1521,8 @@ class KapProject:
             with transaction(conn):
                 if tab == RESULT_TAB:
                     conn.execute(
-                        "UPDATE ResTable SET NameGroup = ?, Phrase = ? WHERE id = ? AND isGroup = 1",
-                        (encrypted, encrypted, int(group_id)),
+                        "UPDATE ResTable SET NameGroup = ? WHERE id = ? AND isGroup = 1",
+                        (encrypted, int(group_id)),
                     )
                 else:
                     conn.execute(

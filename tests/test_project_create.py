@@ -46,27 +46,28 @@ def test_create_builds_full_vendor_schema(tmp_path: Path) -> None:
         assert "idxTabResTable" in indexes
         assert len(indexes) == 16
 
-        assert conn.execute("SELECT count(*) FROM Properties").fetchone()[0] == 45
-        assert conn.execute("SELECT count(*) FROM ColumnsSettings").fetchone()[0] == 15
-        assert (
-            conn.execute("SELECT count(*) FROM ColumnsSettingsByTabs").fetchone()[0] == 30
-        )
+        assert conn.execute("SELECT count(*) FROM Properties").fetchone()[0] == 24
+        assert conn.execute("SELECT count(*) FROM ColumnsSettings").fetchone()[0] == 7
+        assert conn.execute("SELECT count(*) FROM ColumnsSettingsByTabs").fetchone()[0] == 14
         assert conn.execute("SELECT count(*) FROM Tabs").fetchone()[0] == 2
-        assert conn.execute("SELECT count(*) FROM ListUrls").fetchone()[0] == 1
-        assert conn.execute("SELECT count(*) FROM UrlsAll").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM ListUrls").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM UrlsAll").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM Clusters").fetchone()[0] == 0
 
-        sentinel = conn.execute("SELECT Name FROM Clusters WHERE Id = -1").fetchone()
-        assert sentinel is not None
-        assert decrypt(str(sentinel[0])) == "НЕ СГРУППИРОВАНО"
-        assert conn.execute("SELECT id_url FROM ListUrls").fetchone()[0] == 18
-        assert conn.execute("SELECT url FROM UrlsAll WHERE id = 18").fetchone()[0] == ""
+        root = conn.execute(
+            "SELECT parentID, isGroup, NameGroup, Phrase, SortOrder, idTab FROM ResTable"
+        ).fetchone()
+        assert tuple(root) == (0, 1, root[2], "", 1, 2)
+        assert decrypt(str(root[2])) == "Новая категория"
+        assert conn.execute("SELECT PropertyValue FROM Properties WHERE PropertyName = 'CntTOP'").fetchone()[0] == "10"
     finally:
         project.close()
 
     reopened = KapProject(target)
     try:
         assert reopened.info() is not None
-        assert reopened.tree(tab="clusters")[0].name == "НЕ СГРУППИРОВАНО"
+        assert reopened.tree(tab="results")[0].name == "Новая категория"
+        assert reopened.tree(tab="clusters") == []
     finally:
         reopened.close()
 

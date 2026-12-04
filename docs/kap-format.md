@@ -513,10 +513,12 @@ where it is inferred.
 ## 6. Creating a minimal valid `.kap` from scratch
 
 The schema alone is not enough: KeyAssort needs the version marker, both tab
-rows, the ungrouped sentinel and the column registry. The recipe below was
-executed against [`schema.sql`](schema.sql) and validated
-(`integrity_check = ok`, `foreign_key_check` empty, sentinel decrypts
-correctly, 172 KB result).
+rows, the root result group and the column registry. The recipe below is the
+exact seed of a freshly created project (`oracle-empty.kap`, made with
+`Файл → Создать новый проект` and closed before any import). It produces a
+172 KB file byte-identical to the oracle's except for the two `Log` rows the
+oracle appends when it opens the project. The same rows live in
+`src/keyassort/project_seed.py`.
 
 ```bash
 python - <<'PY'
@@ -527,51 +529,55 @@ db.commit()
 PY
 ```
 
-Then seed it. The sentinel blob below is the exact ciphertext KeyAssort
-writes for `НЕ СГРУППИРОВАНО`; regenerate it with `encrypt()` from §2.4 if you
-prefer not to hard-code it.
+Then seed it. Names are ciphertext; regenerate them with `encrypt()` from
+§2.4 instead of hard-coding.
 
 ```sql
 INSERT INTO Properties (PropertyName, PropertyValue, Description) VALUES
+  ('CntTOP', '10', 'Текущий ТОП для Яндекса'),
   ('VersionProjectDB', '16', ''),
-  ('CntTOP', '20', 'Текущий ТОП для Яндекса'),
+  ('ydxRegion', '-1', ''),
   ('GoogleXMLDomen', '.com', ''),
   ('GoogleXMLCountry', '0', ''),
   ('GoogleXMLLang', '-', ''),
   ('GoogleXMLUULE', '0', ''),
-  ('ydxRegion', '-1', ''),
-  ('ydxRegionRiver', '-1', ''),
   ('WRegionRiver', '', ''),
   ('WDevice', 'all', ''),
+  ('URLRelevantPage', '', ''),
   ('AutoCollectEnabled', '0', ''),
-  ('URLRelevantPage', '', '');
+  ('AutoCollectTimeStart', '01.01.2000 00:00:00', ''),
+  ('AutoCollectMonday', '0', ''),
+  ('AutoCollectTuesday', '0', ''),
+  ('AutoCollectWednesday', '0', ''),
+  ('AutoCollectThursday', '0', ''),
+  ('AutoCollectFriday', '0', ''),
+  ('AutoCollectSaturday', '0', ''),
+  ('AutoCollectSunday', '0', ''),
+  ('WidthLeft_Phrase', '302', ''),
+  ('WidthLeft_StrongClustering', '50', ''),
+  ('WidthLeft_CountItems', '60', ''),
+  ('WidthRight_Phrase', '320', ''),
+  ('WidthRight_CountItems', '60', '');
 
 INSERT INTO Tabs (id, Name, TypeTab, URLforClustering, Disabled, Position) VALUES
   (1, 'Вкладка', 0, '', 0, 0),
   (2, 'Вкладка', 1, '', 0, 0);
 
-INSERT INTO Clusters (Id, ParentID, Name, Visible, BackColor, PhraseID,
-                      Disabled, idUrlSite, idTab, StrongClustering, SortOrder)
-VALUES (-1, 0, 'NGLWEjxmEWhtQJZ/1JMHmQRGDIOMV8QRRxakgTYuy7c=', 1, -1, 0,
-        0, -1, 1, 0, 1);
+-- The single top-level result group; Phrase stays empty for groups.
+INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, BackColor,
+                      Disabled, SortOrder, idUrlSite, idTab, Comment)
+VALUES (0, 1, :enc_name, '', 0, -1, 0, 1, -1, 2, '');
+```
 
 INSERT INTO ColumnsSettings (ParamName, ParamType, NameIn, ParamNameNew, GrOper,
                              prImp, WSType, Position, Visible, ColumnType) VALUES
-  ('Keyword', 'строковое', 'Phrase', 'Кластер/Фраза', '', 1, '', 1, 1, 2),
-  ('кол-во', 'строковое', 'CountItems', 'кол-во', '', 0, '', 2, 1, 1),
-  ('Я - Geo', 'числовое', 'GeoMatchesYandex', 'Я - Geo', '', 0, '', 3, 0, 1),
-  ('G - Geo', 'числовое', 'GeoMatchesGoogle', 'G - Geo', '', 0, '', 4, 0, 1),
-  ('Гл-х Страниц', 'строковое', 'CntMainPage', 'Гл-х Страниц Яндекс', '', 0, '', 5, 0, 1),
-  ('Релевантная страница', 'строковое', 'RelevantPage', 'Релевантная страница', '', 0, '', 6, 0, 1),
-  ('Комментарий', 'строковое', 'Comment', 'Комментарий', '', 0, '', 7, 0, 1),
-  ('Min search volume', 'числовое', 'P_N1', 'Min search volume', '', 1, '', 7, 1, 0),
-  ('Max search volume', 'числовое', 'P_N2', 'Max search volume', '', 1, '', 8, 1, 0),
-  ('Competition', 'строковое', 'P_S1', 'Competition', '', 1, '', 9, 1, 0),
-  ('Competition index', 'числовое', 'P_N3', 'Competition index', '', 1, '', 10, 1, 0),
-  ('CPC', 'числовое', 'P_N4', 'CPC', '', 1, '', 11, 1, 0),
-  ('Market', 'строковое', 'P_S2', 'Market', '', 1, '', 12, 1, 0),
-  ('Language', 'строковое', 'P_S3', 'Language', '', 1, '', 13, 1, 0),
-  ('Vertical', 'строковое', 'P_S4', 'Vertical', '', 1, '', 14, 1, 0);
+  ('Кластер/Фраза', 'строковое', 'Phrase', 'Кластер/Фраза', '', 1, '', 1, 1, 2),
+  ('кол-во', 'строковое', 'CountItems', 'кол-во', '', 1, '', 2, 1, 1),
+  ('Я - Geo', 'числовое', 'GeoMatchesYandex', 'Я - Geo', '', 1, '', 3, 0, 1),
+  ('G - Geo', 'числовое', 'GeoMatchesGoogle', 'G - Geo', '', 1, '', 4, 0, 1),
+  ('Гл-х Страниц', 'строковое', 'CntMainPage', 'Гл-х Страниц Яндекс', '', 1, '', 5, 0, 1),
+  ('Релевантная страница', 'строковое', 'RelevantPage', 'Релевантная страница', '', 1, '', 6, 0, 1),
+  ('Комментарий', 'строковое', 'Comment', 'Комментарий', '', 1, '', 7, 0, 1);
 
 INSERT INTO ColumnsSettingsByTabs (IdTab, NameIn, Visible, Position, AdvancedColumnMode) VALUES
   (1, 'Phrase', 1, 1, 0), (1, 'CountItems', 1, 2, 0), (1, 'GeoMatchesYandex', 0, 3, 0),
@@ -585,7 +591,7 @@ INSERT INTO ColumnsSettingsByTabs (IdTab, NameIn, Visible, Position, AdvancedCol
 To add content after that:
 
 ```sql
--- a cluster, ungrouped bucket already exists
+-- a fresh project has no Clusters sentinel; the clustering run creates it
 INSERT INTO Clusters (ParentID, Name, Visible, BackColor, PhraseID, Disabled,
                       idUrlSite, idTab, StrongClustering, SortOrder)
 VALUES (0, :enc_name, 1, -1, 0, 0, -1, 1, 2, 2);
@@ -599,10 +605,10 @@ VALUES (:id, :enc_text, :cluster_id, 1, 0, -1, 0, 0, 0, 1, 0, 0, -1, 1, 255, 255
 
 INSERT INTO ParValueImp (ID, Phrase) VALUES (:id, :enc_text);
 
--- a results group and a phrase leaf under it
+-- a results group and a phrase leaf under it; groups keep Phrase empty
 INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, BackColor,
                       Disabled, SortOrder, idUrlSite, idTab, Comment)
-VALUES (0, 1, :enc_name, :enc_name, 0, -1, 0, 1, -1, 2, '');
+VALUES (0, 1, :enc_name, '', 0, -1, 0, 1, -1, 2, '');
 
 INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, BackColor,
                       Disabled, SortOrder, idUrlSite, idTab, Comment)

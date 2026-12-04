@@ -38,14 +38,14 @@ from fastapi.templating import Jinja2Templates
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from keyassort import KapError, crypto, formats
+from keyassort import KapError, crypto, db, formats
 from keyassort import autocheck, importer, notices, serp, settingsdb
 from keyassort.cleaning import CleaningTools
 from keyassort.clustering import ClusterEngine, apply_clusters
 from keyassort.collect import CollectionSettings, CollectionWriter, XmlRiverCollector
 from keyassort.kap import KapProject
 from keyassort.niche import NicheAnalysis
-from keyassort.positions import PositionColumn, PositionStore
+from keyassort.positions import PositionStore
 from keyassort.serp import SerpRepository
 
 __all__ = ["create_app", "main"]
@@ -2917,10 +2917,18 @@ def create_app(
                 )
             except sqlite3.Error:
                 total = 0
+            # импорт/проверка принимают только реально настроенные NameIn
+            configured = {
+                str(row[0])
+                for row in project.connection.execute(
+                    "SELECT NameIn FROM PositionColumnsSettings"
+                )
+            } if db.table_exists(project.connection, "PositionColumnsSettings") else set()
         return {
             "columns": [
                 {
                     "name": column.name,
+                    "configured": column.name in configured,
                     "url": column.url or column.google_domain,
                     "top": column.top,
                     "region": column.region_id,
@@ -2965,12 +2973,6 @@ def create_app(
         request: Request,
         file: UploadFile = File(...),
         column: str = Form(""),
-        new_column: str = Form(""),
-        new_column_name: str = Form(""),
-        create_column: int = Form(0),
-        new_url: str = Form(""),
-        new_top: int = Form(10),
-        new_engine: str = Form("google"),
         search_system: int = Form(0),
         mapping: int = Form(0),
         phrase_column: str = Form(""),
@@ -2980,9 +2982,10 @@ def create_app(
         """Import a vendor position-history XLSX/CSV into one existing column.
 
         Mirrors the reference wizard: the dated file columns map onto one
-        ``CPS_*`` column, only ``Positions`` is written, and the engine comes
-        from the column settings.  ``new_column`` is an explicit opt-in that
-        creates the column first (the oracle has a separate column dialog).
+        existing ``PositionColumnsSettings.NameIn`` (``CPS_*``); the engine
+        comes from the column settings and only ``Positions`` is written.
+        A free-text column name is not accepted: an unknown name is a 4xx
+        response and the tables are left untouched.
 
         ``mapping=1`` switches to the manual mapping from the ``Phrase`` and
         ``PositionColumns`` tabs: ``phrase_column`` carries one spec and
@@ -2995,11 +2998,6 @@ def create_app(
         if suffix not in (".xlsx", ".xlsm", ".csv"):
             raise WebError("Поддерживаются файлы .xlsx и .csv", 400)
         selected = _form_text(column)
-        created = _form_text(new_column)
-        oracle_create = bool(int(create_column or 0))
-        oracle_name = _form_text(new_column_name) or "Импорт позиций"
-        new_url = _form_text(new_url)
-        engine = "yandex" if str(new_engine).lower() == "yandex" else "google"
         system = int(search_system) if int(search_system or 0) in (1, 2) else None
         mapped = bool(int(mapping or 0))
         phrase_spec = _form_text(phrase_column) or None
@@ -3015,50 +3013,34 @@ def create_app(
         try:
             tmp_path.write_bytes(await file.read())
             with _open(request.app.state.kap_path, readonly=False) as project:
-                store = PositionStore(project)
-                if oracle_create:
-                    # T-12: the oracle's wizard creates only
-                    # ``PositionColumnsSettings`` (B-import artefact), so the
-                    # core helper owns the insert and no ``ColumnsSettings``
-                    # row is registered.
-                    selected = oracle_name
-                elif created:
-                    selected = created
-                    try:
-                        store.add_column(
-                            PositionColumn(
-                                name=created,
-                                url=new_url,
-                                top=max(1, int(new_top or 10)),
-                            ),
-                            engine=engine,
-                        )
-                    except KapError as exc:
-                        raise WebError(str(exc), 400) from exc
+                # только существующие NameIn: свободный текст отменён (BREAKING)
+                existing = [
+                    str(row[0])
+                    for row in project.connection.execute(
+                        "SELECT NameIn FROM PositionColumnsSettings ORDER BY NameIn"
+                    )
+                ] if db.table_exists(project.connection, "PositionColumnsSettings") else []
                 if not selected:
-                    names = [item.name for item in store.columns()]
-                    if len(names) == 1:
-                        selected = names[0]
+                    if len(existing) == 1:
+                        selected = existing[0]
                     else:
                         raise WebError("Выберите столбец позиций", 400)
+                if selected not in existing:
+                    raise WebError(
+                        f"Столбец позиций {selected!r} не найден; существующие: "
+                        + (", ".join(existing) or "нет"),
+                        400,
+                    )
                 try:
-                    options: dict[str, Any] = {
-                        "column_name": selected,
-                        "search_system": system,
-                        "phrase_column": phrase_spec if mapped else None,
-                        "position_columns": position_specs if mapped else None,
-                        "default_date": import_date if mapped else None,
-                    }
-                    if oracle_create:
-                        options.update(
-                            create_column=True,
-                            new_column_name=oracle_name,
-                            new_top=max(1, int(new_top or 10)),
-                            new_url=new_url,
-                        )
-                        if options["search_system"] is None:
-                            options["search_system"] = 2 if engine == "google" else 1
-                    imported = formats.import_positions(project, tmp_path, **options)
+                    imported = formats.import_positions(
+                        project,
+                        tmp_path,
+                        column_name=selected,
+                        search_system=system,
+                        phrase_column=phrase_spec if mapped else None,
+                        position_columns=position_specs if mapped else None,
+                        default_date=import_date if mapped else None,
+                    )
                 except (KapError, formats.FormatError) as exc:
                     raise WebError(str(exc), 400) from exc
         except BaseException:
@@ -3135,8 +3117,16 @@ def create_app(
         return {"before": parsed.isoformat(), "count": int(count)}
 
     @app.post("/api/workspace/positions/prune", dependencies=writable)
-    def workspace_positions_prune(request: Request, before: str = Form(...)):
-        """Delete position rows older than ``before`` (exclusive cutoff)."""
+    def workspace_positions_prune(
+        request: Request, before: str = Form(...), confirm: int = Form(0)
+    ):
+        """Delete position rows older than ``before`` (exclusive cutoff).
+
+        The deletion runs only with the explicit ``confirm=1`` flag; the UI
+        first calls the preview endpoint and shows «будет удалено N строк».
+        """
+        if not int(confirm or 0):
+            raise WebError("Подтвердите удаление старых данных", 400)
         parsed = _parse_cutoff(before)
         with _open(request.app.state.kap_path, readonly=False) as project:
             removed = PositionStore(project).prune_history(parsed)
@@ -3148,15 +3138,15 @@ def create_app(
         column: str = Form(""),
         columns: str = Form(""),
         ids: str = Form(""),
-        all_phrases: int = Form(0),
-        engine: str = Form(""),
+        scope: str = Form("left"),
     ):
         """Run a position check for the checked columns and phrase set.
 
         The reference ``frmCheckPositions`` lists every position column with a
-        checkbox; each column carries its own engine (``G()``/``Y()`` in
-        ``ColumnsSettings``).  ``all_phrases=1`` is required when ``ids`` is
-        empty so an API call cannot accidentally bill a whole project.
+        checkbox and offers the left/right/both phrase scope; each column
+        carries its own engine (``PositionColumnsSettings.ParsingType``), so no
+        engine is chosen here.  ``ids`` (comma-separated) is an explicit
+        selection override; without it ``scope`` selects the pane phrases.
         """
         names = [
             _form_text(name)
@@ -3166,53 +3156,67 @@ def create_app(
         names = list(dict.fromkeys(names))
         if not names:
             raise WebError("Выберите столбец позиций", 400)
-        engine_name = str(engine).strip().lower()
-        if engine_name not in ("google", "yandex"):
-            engine_name = ""
         with _open(request.app.state.kap_path, readonly=False) as project:
-            url = os.environ.get("XMLRIVER_URL", "").strip()
-            if not url:
+            store = PositionStore(project)
+            existing = {
+                str(row[0])
+                for row in project.connection.execute(
+                    "SELECT NameIn FROM PositionColumnsSettings"
+                )
+            } if db.table_exists(project.connection, "PositionColumnsSettings") else set()
+            missing = [name for name in names if name not in existing]
+            if missing:
+                raise WebError(
+                    "Столбец позиций не найден: " + ", ".join(missing), 400
+                )
+            shared_url = os.environ.get("XMLRIVER_URL", "").strip()
+            if not shared_url:
                 row = project.connection.execute(
                     "SELECT PropertyValue FROM Properties "
                     "WHERE PropertyName = 'OSS.XmlRiverUrl'"
                 ).fetchone()
-                url = str(row[0]).strip() if row else ""
+                shared_url = str(row[0]).strip() if row else ""
             user = os.environ.get("XMLRIVER_USER", "").strip()
             key = os.environ.get("XMLRIVER_KEY", "").strip()
-            if not url:
-                settings = CollectionSettings.from_settings_db()
-                url = settings.yandex_url if engine_name == "yandex" else settings.google_url
-            if not url and not key:
-                raise WebError(
-                    "Не настроен XMLRiver: задайте XMLRIVER_URL/XMLRIVER_KEY, "
-                    "свойство OSS.XmlRiverUrl или URL в SettingsDB",
-                    400,
-                )
             phrase_ids = [int(item) for item in ids.replace(" ", "").split(",") if item]
-            if not phrase_ids and not int(all_phrases or 0):
+            if not phrase_ids:
+                phrase_ids = _collect_scope_ids(
+                    project.connection, scope, "clusters", None
+                )
+            if not phrase_ids:
                 raise WebError("Не выбраны фразы для проверки", 400)
-            if phrase_ids:
-                marks = ",".join("?" * len(phrase_ids))
-                rows = project.connection.execute(
-                    f"SELECT Id, Phrase FROM Phrases WHERE Id IN ({marks})",
-                    phrase_ids,
-                ).fetchall()
-                order = {phrase_id: index for index, phrase_id in enumerate(phrase_ids)}
-                rows = sorted(rows, key=lambda row: order.get(int(row[0]), 0))
-            else:
-                rows = project.connection.execute(
-                    "SELECT Id, Phrase FROM Phrases WHERE Visible = 1 ORDER BY Id"
-                ).fetchall()
+            marks = ",".join("?" * len(phrase_ids))
+            rows = project.connection.execute(
+                f"SELECT Id, Phrase FROM Phrases WHERE Id IN ({marks})",
+                phrase_ids,
+            ).fetchall()
+            order = {phrase_id: index for index, phrase_id in enumerate(phrase_ids)}
+            rows = sorted(rows, key=lambda row: order.get(int(row[0]), 0))
             texts = list(dict.fromkeys(_decrypt(row[1]) for row in rows))
             if not texts:
                 raise WebError("Не выбраны фразы для проверки", 400)
-            collector = XmlRiverCollector(url, user=user or None, key=key or None)
-            written = PositionStore(project).check(
-                collector,
-                names,
-                texts,
-                engine=engine_name or None,
-            )
+            # один прогон на движок: URL коллектора свой у google/yandex
+            by_engine: dict[str, list[str]] = {}
+            for name in names:
+                by_engine.setdefault(
+                    store.engine_for(name) or "google", []
+                ).append(name)
+            settings = CollectionSettings.from_settings_db()
+            written = 0
+            for engine_name, group in by_engine.items():
+                url = shared_url or (
+                    settings.yandex_url
+                    if engine_name == "yandex"
+                    else settings.google_url
+                )
+                if not url and not key:
+                    raise WebError(
+                        "Не настроен XMLRiver: задайте XMLRIVER_URL/XMLRIVER_KEY, "
+                        "свойство OSS.XmlRiverUrl или URL в SettingsDB",
+                        400,
+                    )
+                collector = XmlRiverCollector(url, user=user or None, key=key or None)
+                written += store.check(collector, group, texts)
         return {
             "ok": True,
             "written": int(written),

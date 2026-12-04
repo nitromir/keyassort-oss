@@ -1049,18 +1049,7 @@
           <p class="ka-hint">Отметьте хотя бы один столбец позиций. Если в заголовке столбца нет даты, укажите дату импорта.</p>
         </div>
         <label>Столбец позиций <select data-positions-column-select></select></label>
-        <label class="ka-check"><input type="checkbox" data-positions-new-toggle> Создать новый столбец</label>
-        <div data-positions-new hidden>
-          <label>Имя <input type="text" data-positions-new-name value="Импорт позиций"></label>
-          <label>URL сайта <input type="text" data-positions-new-url placeholder="https://example.com"></label>
-          <label>ТОП <input type="number" data-positions-new-top value="10" min="1"></label>
-          <label>Поисковая система
-            <select data-positions-new-engine>
-              <option value="google">Google</option>
-              <option value="yandex">Yandex</option>
-            </select>
-          </label>
-        </div>
+        <p class="ka-hint">Импорт пишет только строки Positions в существующий столбец CPS_*. Столбцы создаются в настройках позиций.</p>
         <p class="ka-hint" data-positions-result></p>
       </div>
       <div class="ka-dialog-foot">
@@ -1075,7 +1064,7 @@
       <div class="ka-dialog-head"><span id="ka-positions-prune-title">Удалить старые данные о позициях</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
         <label>Удалить записи старше <input type="date" data-positions-before></label>
-        <p class="ka-hint">Будут удалены строки Positions с датой раньше указанной.</p>
+        <p class="ka-hint">Удаляются строки Positions с датой строго раньше указанной. Сначала показывается счётчик, удаление — после подтверждения.</p>
         <p class="ka-hint" data-positions-result></p>
       </div>
       <div class="ka-dialog-foot">
@@ -1092,8 +1081,9 @@
         <label>Столбцы <select data-positions-column-select multiple size="4"></select></label>
         <label>Фразы
           <select data-positions-scope>
-            <option value="selected">Выделенные</option>
-            <option value="visible">Все видимые</option>
+            <option value="left">Левая вкладка</option>
+            <option value="right">Правая вкладка</option>
+            <option value="both">Обе вкладки</option>
           </select>
         </label>
         <p class="ka-hint">Поисковая система берётся из настроек столбца.</p>

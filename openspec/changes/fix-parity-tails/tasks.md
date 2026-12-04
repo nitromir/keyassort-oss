@@ -15,8 +15,8 @@
 
 ## 2. Батч 2 — Find&Replace (spec: find-replace)
 
-- [ ] 2.1 Верифицировать open question №4: hard DELETE vs `Visible=0` при «удалить» в оракуле — SQL-дифф на копии; зафиксировать
-- [ ] 2.2 `kap.delete_phrases(ids)`: удаление фраз + перепаковка `SortOrder`/`parentID` в `Clusters` и `ResTable`, очистка висящих ссылок; транзакционно (kap.py)
+- [x] 2.1 Верифицировать open question №4: hard DELETE vs `Visible=0` при «удалить» в оракуле — SQL-дифф на копии; зафиксировать — вердикт: hard DELETE (phrasesToRemoveId/toMoveClusters), пустые группы сохраняем
+- [x] 2.2 `kap.delete_phrases(ids)`: удаление фраз + перепаковка `SortOrder`/`parentID` в `Clusters` и `ResTable`, очистка висящих ссылок; транзакционно (kap.py) — коммит 97d5983
 - [ ] 2.3 Контекстное «удалить» в результатах вызывает `delete_phrases` (все вхождения multi-leaf фраз) (workspace.js)
 - [ ] 2.4 Modeless-окно: главная панель кликабельна при открытом окне; клик по строке результатов подсвечивает/скроллит строку главной панели (workspace.js, workspace.html)
 - [ ] 2.5 Правило «Текущая вкладка»: активная вкладка на момент запуска; `Visible=0` исключены (workspace.js)
@@ -40,7 +40,7 @@
 - [ ] 4.1 Меню правой панели: «Перенести влево», «Сбросить целевой URL», cut/paste, «Сбросить кластеризации» — с перепаковкой деревьев (workspace.js, app.py, kap.py)
 - [ ] 4.2 «Искать фразу в Google»: URL поиска в новой вкладке (workspace.js) — open question №3
 - [ ] 4.3 Ручное добавление фразы в правую панель с выбором целевой группы (workspace.js, app.py)
-- [ ] 4.4 CLI `--clear` с точной семантикой подтверждения «Да»; отказ → данные целы (cli.py)
+- [x] 4.4 CLI `--clear` с точной семантикой подтверждения «Да»; отказ → данные целы (cli.py) — коммит 7bf249d
 - [ ] 4.5 Параметры: data-type override и clear-append (app.py, workspace-tools.js)
 - [ ] 4.6 Тесты: targeted (`tests/test_web.py`, `tests/test_cli*`), `node --check`
 - [ ] 4.7 Smoke UI: все пункты меню, добавление фразы; отчёт

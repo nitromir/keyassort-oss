@@ -26,7 +26,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from keyassort import crypto  # noqa: E402
 from keyassort.kap import KapProject  # noqa: E402
-from keyassort.web.app import _sort_nodes, create_app  # noqa: E402
+from keyassort.web.app import _collect_scope_ids, _sort_nodes, create_app  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -451,6 +451,13 @@ def test_workspace_positions_actions(
     client: TestClient, project_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Import, export, check and prune are wired to PositionStore."""
+    # Импорт принимает только существующий NameIn: столбец создаём заранее.
+    from keyassort.positions import PositionColumn, PositionStore
+
+    with KapProject(str(project_path)) as project:
+        PositionStore(project).add_column(
+            PositionColumn(name="CPS_WEB", url="https://www.hubspot.com", top=10)
+        )
     sample = PROJECT_ROOT / "docs" / "audit" / "sources" / "samples" / "2.xlsx"
     response = client.post(
         "/api/workspace/positions/import",
@@ -461,12 +468,7 @@ def test_workspace_positions_actions(
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
         },
-        data={
-            "new_column": "CPS_WEB",
-            "new_url": "https://www.hubspot.com",
-            "new_top": "10",
-            "new_engine": "google",
-        },
+        data={"column": "CPS_WEB"},
     )
     assert response.status_code == 200, response.text
     assert response.json()["imported"] > 0
@@ -574,25 +576,98 @@ def test_workspace_positions_actions(
     )
     assert checked.status_code == 200, checked.text
     assert checked.json()["written"] == 1
-    # An empty phrase set needs the explicit all_phrases flag.
-    refused = client.post("/api/workspace/positions/check", data={"columns": "CPS_WEB"})
+    # Движок берётся из ParsingType столбца; неизвестная область/столбец — 4xx.
+    refused = client.post(
+        "/api/workspace/positions/check",
+        data={"columns": "CPS_WEB", "scope": "nope"},
+    )
     assert refused.status_code == 400
+    unknown = client.post(
+        "/api/workspace/positions/check",
+        data={"columns": "CPS_NOPE", "scope": "left"},
+    )
+    assert unknown.status_code == 400
 
     preview = client.get("/api/workspace/positions/prune?before=2999-01-01")
     assert preview.status_code == 200, preview.text
     assert preview.json()["count"] > 0
 
-    pruned = client.post(
+    # без явного подтверждения строки не удаляются
+    unconfirmed = client.post(
         "/api/workspace/positions/prune", data={"before": "2999-01-01"}
+    )
+    assert unconfirmed.status_code == 400
+    assert client.get("/api/workspace/positions/prune?before=2999-01-01").json()["count"] > 0
+
+    pruned = client.post(
+        "/api/workspace/positions/prune",
+        data={"before": "2999-01-01", "confirm": "1"},
     )
     assert pruned.status_code == 200, pruned.text
     assert pruned.json()["removed"] > 0
+
+
+def test_workspace_positions_check_scope(
+    client: TestClient, project_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Область проверки left|right|both пишет строки только выбранной панели."""
+    from keyassort.positions import PositionColumn, PositionStore
+
+    with KapProject(str(project_path)) as project:
+        store = PositionStore(project)
+        for name in ("CPS_SCOPE_L", "CPS_SCOPE_R", "CPS_SCOPE_B"):
+            store.add_column(PositionColumn(name=name, url="https://example.com", top=5))
+        left = set(_collect_scope_ids(project.connection, "left", "clusters", None))
+        right = set(_collect_scope_ids(project.connection, "right", "clusters", None))
+    assert left and right and not (left & right)
+
+    import keyassort.web.app as web_app
+
+    monkeypatch.setenv("XMLRIVER_URL", "http://example.invalid")
+    monkeypatch.setattr(
+        web_app.XmlRiverCollector,
+        "collect_serp",
+        lambda self, phrases, **kwargs: {},
+    )
+
+    def check(column: str, scope: str) -> set[int]:
+        response = client.post(
+            "/api/workspace/positions/check",
+            data={"columns": column, "scope": scope},
+        )
+        assert response.status_code == 200, response.text
+        connection = sqlite3.connect(str(project_path))
+        try:
+            return {
+                int(row[0])
+                for row in connection.execute(
+                    "SELECT PhraseId FROM Positions WHERE NameIn = ?", (column,)
+                )
+            }
+        finally:
+            connection.close()
+
+    only_left = check("CPS_SCOPE_L", "left")
+    assert only_left and only_left <= left
+    assert not (only_left & right)
+    only_right = check("CPS_SCOPE_R", "right")
+    assert only_right and only_right <= right
+    assert not (only_right & left)
+    both = check("CPS_SCOPE_B", "both")
+    assert both <= (left | right)
+    assert both & left and both & right
 
 
 def test_workspace_positions_inspect_and_mapping(
     client: TestClient, project_path: Path
 ) -> None:
     """The inspect endpoint feeds the mapping step used by the import modal."""
+    from keyassort.positions import PositionColumn, PositionStore
+
+    with KapProject(str(project_path)) as project:
+        store = PositionStore(project)
+        store.add_column(PositionColumn(name="CPS_MAP_NO_DATE", top=10))
+        store.add_column(PositionColumn(name="CPS_MAP", top=10))
     body = (
         "Фраза;Позиция 1;Позиция 2\n"
         "купить слона;5;7\n"
@@ -618,8 +693,7 @@ def test_workspace_positions_inspect_and_mapping(
         "/api/workspace/positions/import",
         files={"file": ("snapshot.csv", body, "text/csv")},
         data={
-            "new_column": "CPS_MAP_NO_DATE",
-            "new_engine": "google",
+            "column": "CPS_MAP_NO_DATE",
             "mapping": "1",
             "phrase_column": "0",
             "position_columns": ["1"],
@@ -628,12 +702,29 @@ def test_workspace_positions_inspect_and_mapping(
     assert refused.status_code == 400, refused.text
     assert refused.json()["error"] == "Для столбцов без даты укажите дату импорта"
 
+    # неизвестное имя столбца: 4xx без записи данных
+    unknown = client.post(
+        "/api/workspace/positions/import",
+        files={"file": ("snapshot.csv", body, "text/csv")},
+        data={"column": "CPS_FREE_TEXT"},
+    )
+    assert unknown.status_code == 400, unknown.text
+    connection = sqlite3.connect(str(project_path))
+    try:
+        assert connection.execute(
+            "SELECT count(*) FROM Positions WHERE NameIn = 'CPS_FREE_TEXT'"
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT count(*) FROM PositionColumnsSettings WHERE NameIn = 'CPS_FREE_TEXT'"
+        ).fetchone()[0] == 0
+    finally:
+        connection.close()
+
     imported = client.post(
         "/api/workspace/positions/import",
         files={"file": ("snapshot.csv", body, "text/csv")},
         data={
-            "new_column": "CPS_MAP",
-            "new_engine": "google",
+            "column": "CPS_MAP",
             "mapping": "1",
             "phrase_column": "0",
             "position_columns": ["1"],
@@ -664,13 +755,19 @@ def test_workspace_positions_inspect_and_mapping(
     }
 
 
-def test_workspace_positions_import_requires_mapped_column(client: TestClient) -> None:
+def test_workspace_positions_import_requires_mapped_column(
+    client: TestClient, project_path: Path
+) -> None:
     """Importing through a mapping with no position column is refused."""
+    from keyassort.positions import PositionColumn, PositionStore
+
+    with KapProject(str(project_path)) as project:
+        PositionStore(project).add_column(PositionColumn(name="CPS_EMPTY_MAP", top=10))
     body = "Фраза;Позиция 1\nкупить слона;5\n".encode("utf-8")
     response = client.post(
         "/api/workspace/positions/import",
         files={"file": ("snapshot.csv", body, "text/csv")},
-        data={"new_column": "CPS_EMPTY_MAP", "mapping": "1", "phrase_column": "0"},
+        data={"column": "CPS_EMPTY_MAP", "mapping": "1", "phrase_column": "0"},
     )
     assert response.status_code == 400, response.text
     assert response.json()["error"] == (
@@ -2405,6 +2502,7 @@ def test_workspace_positions_api_reports_columns(
     assert payload["columns"] == [
         {
             "name": "Импорт позиций",
+            "configured": True,
             "url": "google.ru",
             "top": 10,
             "region": 213,

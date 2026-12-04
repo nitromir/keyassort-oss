@@ -29,7 +29,8 @@ def test_positions_create_column_and_date_without_time(tmp_path, project):
         "SELECT NameIn, TOP, URL FROM PositionColumnsSettings"
     ).fetchone()
     assert tuple(column) == ("Импорт позиций", 10, "")
-    # Оракул не регистрирует ColumnsSettings при создании колонки позиций.
+    # Регистрация колонки проверяется отдельным тестом (реестр в фикстуре
+    # отсутствует, поэтому строки ColumnsSettings здесь не появляются).
     columns_after = project.connection.execute(
         "SELECT count(*) FROM sqlite_master WHERE name = 'ColumnsSettings'"
     ).fetchone()[0]

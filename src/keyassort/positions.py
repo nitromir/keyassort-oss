@@ -32,9 +32,11 @@ Fidelity notes (oracle RE + differential runs, 2026-12-04):
   reference wizard maps the phrase column and the dated columns;
   ``Целевой URL``/``Релевантный URL`` are not imported.
 * Position columns are registered in ``ColumnsSettings`` with
-  ``ColumnType = 3`` and ``ParamName = 'G()'``/``'Y()'`` (the engine), plus a
+  ``ColumnType = 3`` and ``ParamName = 'G()'``/``'Y()'``, plus a
   ``ColumnsSettingsByTabs`` row per tab; the vendor GUI does not show a
-  column without them.
+  column without them.  The check engine itself is
+  ``PositionColumnsSettings.ParsingType`` (``ParsingServicesEnum``:
+  Google=0, Yandex=1, YandexXML=2), so no caller picks an engine.
 * The vendor sample has a ``Теги`` column but the schema has no tag field;
   ``report()`` writes an empty ``Теги`` column.
 * There is no competitor table.  ``competitors()`` derives hosts from
@@ -60,6 +62,15 @@ __all__ = ["PositionColumn", "PositionPoint", "PositionStore"]
 
 #: ``Positions.SearchSystems`` / ``RelevantURL.SearchSystems`` values.
 SEARCH_SYSTEMS: dict[str, int] = {"yandex": 1, "google": 2}
+
+#: ``PositionColumnsSettings.ParsingType`` -> check engine.  The vendor enum
+#: is ``ParsingServicesEnum { Google = 0, Yandex = 1, YandexXML = 2 }``
+#: (``docs/dotnet-dump.txt``) and the live oracle's Google columns carry
+#: ``ParsingType = 0`` (``pos-oracle.kap``/``G2c-oracle.kap``: ``CPS_1`` and
+#: ``CPS_2`` with ``ColumnsSettings.ParamName = 'G()'`` wrote
+#: ``Positions.SearchSystems = 2``).  ``YandexXML`` is a Yandex access mode,
+#: so it maps to the ``yandex`` engine.
+_PARSING_TYPE_ENGINE: dict[int, str] = {0: "google", 1: "yandex", 2: "yandex"}
 
 _SCHEMA: tuple[str, ...] = (
     """
@@ -498,7 +509,6 @@ class PositionStore:
         column_name: str | Iterable[str],
         phrases: Iterable[str],
         *,
-        engine: str | None = None,
         top_n: int | None = None,
         region: str | int | None = None,
         domain: str | None = None,
@@ -510,9 +520,9 @@ class PositionStore:
         KeyAssort's ``frmCheckPositions`` shows every configured column with a
         checkbox and groups the checked ones into one collection run
         (``ParsingTasksController.GroupColumnsToEvents``).  The engine is a
-        property of the column: the matching ``ColumnsSettings`` row stores
-        ``G()`` for Google and ``Y()`` for Yandex, so ``engine=None`` reads it
-        from there.  An explicit ``engine`` overrides every column.
+        property of the column: ``PositionColumnsSettings.ParsingType`` holds
+        it (``ParsingServicesEnum``: Google=0, Yandex=1, YandexXML=2), so no
+        caller-side engine choice exists.
 
         Returns:
             The number of ``Positions`` rows written.
@@ -529,7 +539,6 @@ class PositionStore:
                 collector,
                 name,
                 selected,
-                engine=engine,
                 top_n=top_n,
                 region=region,
                 domain=domain,
@@ -544,7 +553,6 @@ class PositionStore:
         column_name: str,
         phrases: Iterable[str],
         *,
-        engine: str | None = None,
         top_n: int | None = None,
         region: str | int | None = None,
         domain: str | None = None,
@@ -562,15 +570,12 @@ class PositionStore:
         carries a per-column ``DataCollectionSettings``); explicit arguments
         override them.  A phrase with no collected SERP rows still gets a
         ``Value=0``/``URLID=-1`` row, matching the vendor's one-row-per-phrase
-        check.
+        check.  The engine comes from ``PositionColumnsSettings.ParsingType``
+        only; a legacy ``Y()`` registration repairs pre-ParsingType columns.
         """
         column = self._column(column_name)
         conn = self._connection()
-        if engine is None:
-            engine = self._column_engine(conn, column_name) or "google"
-        engine = str(engine).strip().lower()
-        if engine not in ("google", "yandex"):
-            engine = "google"
+        engine = self._column_check_engine(conn, column)
         limit = max(1, int(top_n or column.top or 20))
         selected = list(dict.fromkeys(phrases))
         if region is None:
@@ -597,6 +602,8 @@ class PositionStore:
                 phrase_ids[text] = int(row[0])
         cache: dict[str, int] = {}
         written = 0
+        # дата-день проверки: дедуп (фраза, колонка, дата) — ровно одна строка
+        day = datetime.now().strftime("%Y-%m-%d")
         with db.transaction(conn):
             self._ensure_schema(conn)
             self._require_column(conn, column_name)
@@ -614,13 +621,19 @@ class PositionStore:
                         url_id = self._url_id(conn, str(url), cache)
                         break
                 system = 2 if engine == "google" else 1
+                # повтор за ту же дату заменяет строку, а не дублирует её
+                conn.execute(
+                    "DELETE FROM Positions WHERE PhraseId = ? AND NameIn = ? "
+                    "AND substr(Date, 1, 10) = ?",
+                    (phrase_id, column_name, day),
+                )
                 conn.execute(
                     "INSERT INTO Positions (PhraseId, NameIn, Date, Value, "
                     "SearchSystems, URLID) VALUES (?, ?, ?, ?, ?, ?)",
                     (
                         phrase_id,
                         column_name,
-                        datetime.now().strftime("%Y-%m-%d 00:00:00"),
+                        day + " 00:00:00",
                         value,
                         system,
                         url_id,
@@ -674,9 +687,30 @@ class PositionStore:
             return "yandex"
         return None
 
+    def _column_check_engine(self, conn: Any, column: PositionColumn) -> str:
+        """Движок проверки — свойство колонки: ``ParsingType``.
+
+        Маппинг по ``ParsingServicesEnum`` (Google=0, Yandex=1, YandexXML=2);
+        неизвестное значение — google, как дефолт оракула.  Легаси-фикс:
+        старые строки клона несли движок только в ``ColumnsSettings.Y()`` —
+        такая регистрация чинит столбец вместо молчаливого переключения на
+        google.
+        """
+        engine = _PARSING_TYPE_ENGINE.get(int(column.parsing_type), "google")
+        if (
+            engine == "google"
+            and self._column_engine(conn, column.name) == "yandex"
+        ):
+            engine = "yandex"
+        return engine
+
     def engine_for(self, column_name: str) -> str | None:
-        """Public wrapper around the ``ColumnsSettings`` engine lookup."""
-        return self._column_engine(self._connection(), column_name)
+        """Движок колонки из её настроек (``ParsingType``); ``None`` — нет строки."""
+        try:
+            column = self._column(column_name)
+        except KapError:
+            return None
+        return self._column_check_engine(self._connection(), column)
 
     @staticmethod
     def _register_column(conn: Any, name: str, engine: str) -> None:
@@ -717,6 +751,10 @@ class PositionStore:
     def add_column(self, column: PositionColumn, *, engine: str = "google") -> int:
         """Insert a position column and return its SQLite rowid.
 
+        ``engine`` становится свойством колонки: ``ParsingType`` получает
+        значение ``ParsingServicesEnum`` (google=0, yandex=1), а регистрация
+        в ``ColumnsSettings``/``ColumnsSettingsByTabs`` пишет ``G()``/``Y()``.
+
         Raises:
             KapError: If the name is empty or already configured, or the
                 project is read-only.
@@ -724,6 +762,9 @@ class PositionStore:
         name = (column.name or "").strip()
         if not name:
             raise KapError("position column name must not be empty")
+        engine = "yandex" if str(engine).strip().lower() == "yandex" else "google"
+        # ParsingType = код движка; check() читает только его
+        column.parsing_type = 1 if engine == "yandex" else 0
         conn = self._require_write()
         with db.transaction(conn):
             self._ensure_schema(conn)
@@ -789,7 +830,7 @@ class PositionStore:
                 (target, name),
             )
             self._register_column(
-                conn, target, self._column_engine(conn, name) or "google"
+                conn, target, self.engine_for(target) or "google"
             )
             if copy_history:
                 conn.execute(
@@ -1020,7 +1061,8 @@ class PositionStore:
             default_date: Date for mapped columns whose header is not a date;
                 required when such a column is selected.
             create_column: Создать ``PositionColumnsSettings``, если колонки
-                нет (``ColumnsSettings`` не регистрируется — как в оракуле).
+                нет; создание регистрируется в ``ColumnsSettings``/
+                ``ColumnsSettingsByTabs`` как ``add_column``.
             new_column_name: Имя создаваемой колонки.
             new_top: ``TOP`` создаваемой колонки.
             new_url: ``URL`` создаваемой колонки.

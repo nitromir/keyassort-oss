@@ -895,17 +895,14 @@
     }
   }
 
-  function syncNewColumn(overlay) {
-    var create = qs("[data-positions-new-toggle]", overlay).checked;
-    qs("[data-positions-new]", overlay).hidden = !create;
-    qs("[data-positions-column-select]", overlay).disabled = create;
-  }
-
   async function loadPositionColumns(overlay) {
     var select = qs("[data-positions-column-select]", overlay);
     select.textContent = "";
     var payload = await api("/api/workspace/positions");
-    var columns = payload.columns || [];
+    // только настроенные столбцы (PositionColumnsSettings), не синтетические
+    var columns = (payload.columns || []).filter(function (column) {
+      return column.configured !== false;
+    });
     columns.forEach(function (column) {
       var option = el("option", "", column.name);
       option.value = column.name;
@@ -918,15 +915,10 @@
     var overlay = qs('[data-modal="positions-import"]');
     resetPositionsMapping(overlay);
     qs("[data-positions-file]", overlay).value = "";
-    qs("[data-positions-new-toggle]", overlay).checked = false;
-    qs("[data-positions-new-name]", overlay).value = "Импорт позиций";
-    qs("[data-positions-new-url]", overlay).value = "";
-    qs("[data-positions-new-top]", overlay).value = "10";
-    syncNewColumn(overlay);
     positionsMessage(overlay, "Загрузка столбцов…");
     try {
       var columns = await loadPositionColumns(overlay);
-      positionsMessage(overlay, columns.length ? "" : "Столбцов нет — создайте новый.");
+      positionsMessage(overlay, columns.length ? "" : "Столбцов нет — создайте его в настройках позиций.");
     } catch (err) {
       positionsMessage(overlay, "Ошибка: " + err.message);
     }
@@ -941,28 +933,15 @@
       positionsMessage(overlay, "Выберите файл.");
       return;
     }
-    var create = qs("[data-positions-new-toggle]", overlay).checked;
     var data = new FormData();
     data.append("file", file);
-    if (create) {
-      var name = (qs("[data-positions-new-name]", overlay).value || "").trim();
-      if (!name) {
-        positionsMessage(overlay, "Укажите имя нового столбца.");
-        return;
-      }
-      data.append("create_column", "1");
-      data.append("new_column_name", name);
-      data.append("new_url", qs("[data-positions-new-url]", overlay).value || "");
-      data.append("new_top", qs("[data-positions-new-top]", overlay).value || "10");
-      data.append("new_engine", qs("[data-positions-new-engine]", overlay).value || "google");
-    } else {
-      var column = qs("[data-positions-column-select]", overlay).value;
-      if (!column) {
-        positionsMessage(overlay, "Выберите столбец позиций.");
-        return;
-      }
-      data.append("column", column);
+    // только существующий NameIn: свободный текст имени отменён
+    var column = qs("[data-positions-column-select]", overlay).value;
+    if (!column) {
+      positionsMessage(overlay, "Выберите столбец позиций.");
+      return;
     }
+    data.append("column", column);
     if (overlay.dataset.positionsInspected === "1") {
       var phrase = qs('input[name="positions-phrase-column"]:checked', overlay);
       if (phrase) data.append("phrase_column", phrase.value);
@@ -1018,10 +997,29 @@
       positionsMessage(overlay, "Укажите дату.");
       return;
     }
+    // явное подтверждение: первый клик — счётчик, второй — удаление
+    if (overlay.dataset.positionsConfirmed !== "1") {
+      try {
+        var preview = await api("/api/workspace/positions/prune?before=" + encodeURIComponent(before));
+        var count = preview.count || 0;
+        if (!count) {
+          positionsMessage(overlay, "Нет строк для удаления.");
+          return;
+        }
+        overlay.dataset.positionsConfirmed = "1";
+        button.textContent = "Подтвердить удаление";
+        positionsMessage(overlay, "Будет удалено строк: " + count + ". Нажмите «Подтвердить удаление».");
+      } catch (err) {
+        positionsMessage(overlay, "Ошибка: " + err.message);
+      }
+      return;
+    }
+    delete overlay.dataset.positionsConfirmed;
+    button.textContent = "Удалить";
     positionsMessage(overlay, "Удаление…");
     try {
       var payload = await api("/api/workspace/positions/prune", {
-        method: "POST", body: formData({ before: before })
+        method: "POST", body: formData({ before: before, confirm: "1" })
       });
       positionsMessage(overlay, "Удалено строк: " + (payload.removed || 0));
     } catch (err) {
@@ -1055,24 +1053,14 @@
       positionsMessage(overlay, "Выберите хотя бы один столбец.");
       return;
     }
-    var ids = [];
-    if (scope === "selected") {
-      ids = KA.selectedEntries("phrase")
-        .map(function (entry) { return entry.payload.phrase_id || entry.id; })
-        .filter(Boolean);
-      if (!ids.length) {
-        positionsMessage(overlay, "Выделите фразы в левой панели.");
-        return;
-      }
-    }
+    // движок проверки — свойство столбца (ParsingType), в диалоге не выбирается
     positionsMessage(overlay, "Проверка…");
     try {
       var payload = await api("/api/workspace/positions/check", {
         method: "POST",
         body: formData({
           columns: names.join(","),
-          ids: ids.join(","),
-          all_phrases: scope === "visible" ? "1" : "0"
+          scope: scope
         })
       });
       positionsMessage(overlay,
@@ -1466,17 +1454,16 @@
         resetPositionsMapping(input.closest(".ka-overlay"));
       });
     });
-    qsa("[data-positions-new-toggle]").forEach(function (toggle) {
-      toggle.addEventListener("change", function () {
-        syncNewColumn(toggle.closest(".ka-overlay"));
-      });
-    });
     qsa("[data-positions-prune-run]").forEach(function (button) {
       button.addEventListener("click", function () { runPositionsPrune(button); });
     });
     qsa("[data-positions-before]").forEach(function (input) {
       input.addEventListener("change", function () {
-        previewPositionsPrune(input.closest(".ka-overlay"));
+        var overlay = input.closest(".ka-overlay");
+        delete overlay.dataset.positionsConfirmed;
+        var run = qs("[data-positions-prune-run]", overlay);
+        if (run) run.textContent = "Удалить";
+        previewPositionsPrune(overlay);
       });
     });
     qsa("[data-positions-check-run]").forEach(function (button) {

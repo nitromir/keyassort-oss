@@ -723,23 +723,26 @@ def cmd_positions(args: argparse.Namespace) -> int:
 
 def cmd_positions_check(args: argparse.Namespace) -> int:
     settings = CollectionSettings.from_settings_db()
-    base_url = args.base_url or (
-        settings.google_url if args.engine == "google" else settings.yandex_url
-    )
-    collector = XmlRiverCollector(
-        base_url,
-        user=args.user,
-        key=args.key,
-        proxy=args.proxy,
-    )
     # TOP, region, domain, language and device are per-column settings
-    # (ColumnPosition.Settings); only explicit CLI flags override them.
+    # (ColumnPosition.Settings); only explicit CLI flags override them.  The
+    # engine is a column property (``ParsingType``), so the collector URL
+    # follows the column instead of a CLI choice.
     with _open(args) as project:
-        written = PositionStore(project).check(
+        store = PositionStore(project)
+        engine = store.engine_for(args.column) or "google"
+        base_url = args.base_url or (
+            settings.google_url if engine == "google" else settings.yandex_url
+        )
+        collector = XmlRiverCollector(
+            base_url,
+            user=args.user,
+            key=args.key,
+            proxy=args.proxy,
+        )
+        written = store.check(
             collector,
             args.column,
             args.phrase,
-            engine=args.engine,
             top_n=args.top_n,
             region=args.region,
             domain=args.domain,
@@ -1553,7 +1556,6 @@ def build_parser() -> argparse.ArgumentParser:
     positions_check.add_argument("project")
     positions_check.add_argument("--column", required=True)
     positions_check.add_argument("--phrase", action="append", required=True)
-    positions_check.add_argument("--engine", choices=("yandex", "google"), default="google")
     positions_check.add_argument("--top-n", type=int, default=None)
     positions_check.add_argument("--region", default=None)
     positions_check.add_argument("--domain", default=None)

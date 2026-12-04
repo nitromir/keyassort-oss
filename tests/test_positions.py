@@ -6,13 +6,16 @@ read-only reference copy) and never touch the network.
 
 from __future__ import annotations
 
+import re
 import shutil
+from datetime import date
 from pathlib import Path
 
 import pytest
 
-from keyassort import KapError
-from keyassort.formats import FormatError
+from keyassort import KapError, db
+from keyassort.crypto import encrypt
+from keyassort.formats import FormatError, import_positions
 from keyassort.kap import KapProject
 from keyassort.niche import NicheAnalysis
 from keyassort.positions import PositionColumn, PositionStore
@@ -988,3 +991,174 @@ def test_site_report_skips_left_pane_history(project: KapProject, tmp_path: Path
         assert sheet.max_row == 9  # eight summary rows plus the header
     finally:
         workbook.close()
+
+
+# ---------------------------------------------------------------------------
+# spec positions: prune preview, dedup, import contract, column registry
+# ---------------------------------------------------------------------------
+
+
+def _registry_tables(project: KapProject) -> None:
+    """Create the vendor column registry tables missing from the fixture."""
+    conn = project.connection
+    conn.execute(
+        "CREATE TABLE ColumnsSettings (ParamName TEXT DEFAULT '' NOT NULL, "
+        "ParamType TEXT DEFAULT '' NOT NULL, NameIn TEXT DEFAULT '' NOT NULL, "
+        "ParamNameNew TEXT DEFAULT '' NOT NULL, GrOper TEXT DEFAULT '' NOT NULL, "
+        "prImp INTEGER DEFAULT 0 NOT NULL, WSType TEXT DEFAULT '' NOT NULL, "
+        "Position INTEGER DEFAULT 0 NOT NULL, Visible INTEGER DEFAULT 1 NOT NULL, "
+        "ColumnType INTEGER DEFAULT 0 NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE ColumnsSettingsByTabs (IdTab INTEGER DEFAULT 0 NOT NULL, "
+        "NameIn TEXT DEFAULT '' NOT NULL, Visible INTEGER DEFAULT 1 NOT NULL, "
+        "Position INTEGER DEFAULT 0 NOT NULL, AdvancedColumnMode INTEGER DEFAULT 0 NOT NULL)"
+    )
+
+
+def test_prune_history_strict_cutoff_preview_and_backup(project: KapProject) -> None:
+    """Дата удаления — строгое `<`: строки за день среза остаются."""
+    phrase = next(iter(project.phrases(limit=1)))
+    store = PositionStore(project)
+    store.add_column(PositionColumn(name="CPS_P", top=10))
+    store.record(phrase.phrase_id, "CPS_P", 1, when=date(2024, 1, 1))
+    store.record(phrase.phrase_id, "CPS_P", 2, when=date(2024, 1, 2))
+    store.record(phrase.phrase_id, "CPS_P", 3, when=date(2024, 1, 3))
+
+    # предпросмотр: счётчик до удаления, ничего не меняет
+    assert store.count_history(date(2024, 1, 2)) == 1
+    assert project.connection.execute("SELECT count(*) FROM Positions").fetchone()[0] == 3
+
+    assert store.prune_history(date(2024, 1, 2)) == 1
+    left = {
+        str(row[0])[:10]
+        for row in project.connection.execute("SELECT Date FROM Positions")
+    }
+    assert left == {"2024-01-02", "2024-01-03"}
+    # .bak — внутренняя защита, не замена подтверждению
+    assert list(project.path.parent.glob(project.path.name + ".bak-*"))
+
+
+def test_check_same_day_dedup_keeps_one_row(project: KapProject) -> None:
+    """Повтор проверки в ту же дату обновляет строку, а не дублирует."""
+    phrase = next(iter(project.phrases(limit=1)))
+    store = PositionStore(project)
+    store.add_column(PositionColumn(name="CPS_D", url="https://target.example", top=10))
+
+    class Collector:
+        def collect_serp(self, phrases, engine, top_n, **kwargs):  # type: ignore[no-untyped-def]
+            return {text: ["https://target.example/page"] for text in phrases}
+
+    assert store.check(Collector(), "CPS_D", [phrase.text]) == 1
+    assert store.check(Collector(), "CPS_D", [phrase.text]) == 1
+    rows = project.connection.execute(
+        "SELECT Date, Value FROM Positions WHERE NameIn = 'CPS_D'"
+    ).fetchall()
+    assert len(rows) == 1
+    assert str(rows[0][0])[:10] == date.today().isoformat()
+
+
+def test_import_positions_writes_only_positions(
+    project: KapProject, tmp_path: Path
+) -> None:
+    """Импорт пишет Positions (URLID NULL, дата YYYY-MM-DD), не URL-таблицы."""
+    store = PositionStore(project)
+    store.add_column(PositionColumn(name="CPS_I", top=10))
+    conn = project.connection
+    urls_before = conn.execute("SELECT count(*) FROM UrlsAll").fetchone()[0]
+    serp_before = conn.execute("SELECT count(*) FROM SprUrls").fetchone()[0]
+
+    source = tmp_path / "history.csv"
+    source.write_text(
+        "Ключевое слово;05.06.2024\nнов купить слона;4\n", encoding="utf-8"
+    )
+    assert import_positions(project, source, column_name="CPS_I") == 1
+
+    assert conn.execute("SELECT count(*) FROM UrlsAll").fetchone()[0] == urls_before
+    assert conn.execute("SELECT count(*) FROM SprUrls").fetchone()[0] == serp_before
+    relevant = (
+        conn.execute("SELECT count(*) FROM RelevantURL").fetchone()[0]
+        if db.table_exists(conn, "RelevantURL")
+        else 0
+    )
+    assert relevant == 0
+    row = conn.execute(
+        "SELECT Date, URLID, SearchSystems FROM Positions WHERE NameIn = 'CPS_I'"
+    ).fetchone()
+    assert row[0] == "2024-06-05"
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(row[0]))
+    assert row[1] is None
+    # нет регистрации G()/Y() в фикстуре → дефолт оракула — Yandex (1)
+    assert int(row[2]) == 1
+    target = conn.execute(
+        "SELECT TargetURLId FROM Phrases WHERE Phrase = ?",
+        (encrypt("нов купить слона"),),
+    ).fetchone()
+    assert int(target[0]) == -1
+
+
+def test_import_positions_unknown_column_writes_nothing(
+    project: KapProject, tmp_path: Path
+) -> None:
+    """Неизвестный NameIn → FormatError, таблицы не создаются и не меняются."""
+    source = tmp_path / "history.csv"
+    source.write_text("Ключевое слово;05.06.2024\nфраза;4\n", encoding="utf-8")
+    with pytest.raises(FormatError):
+        import_positions(project, source, column_name="CPS_UNKNOWN")
+    conn = project.connection
+    assert not db.table_exists(conn, "Positions")
+    assert not db.table_exists(conn, "PositionColumnsSettings")
+
+
+def test_add_column_registers_columns_settings(project: KapProject) -> None:
+    """Новый столбец виден в реестре: ColumnsSettings + ColumnsSettingsByTabs."""
+    _registry_tables(project)
+    store = PositionStore(project)
+    store.add_column(PositionColumn(name="CPS_REG", top=10))
+    row = project.connection.execute(
+        "SELECT ParamName, ColumnType, Position FROM ColumnsSettings "
+        "WHERE NameIn = 'CPS_REG'"
+    ).fetchone()
+    assert tuple(row) == ("G()", 3, 1)
+    tab_ids = [
+        int(item[0])
+        for item in project.connection.execute("SELECT id FROM Tabs ORDER BY id")
+    ]
+    bound = [
+        int(item[0])
+        for item in project.connection.execute(
+            "SELECT IdTab FROM ColumnsSettingsByTabs WHERE NameIn = 'CPS_REG' ORDER BY IdTab"
+        )
+    ]
+    assert bound == tab_ids
+
+    store.add_column(PositionColumn(name="CPS_REG_Y", top=10), engine="yandex")
+    yandex = project.connection.execute(
+        "SELECT ParamName, Position FROM ColumnsSettings WHERE NameIn = 'CPS_REG_Y'"
+    ).fetchone()
+    assert tuple(yandex) == ("Y()", 2)
+
+
+def test_check_engine_comes_from_parsing_type(project: KapProject) -> None:
+    """Движок проверки — ParsingType столбца, без выбора в диалоге."""
+    phrase = next(iter(project.phrases(limit=1)))
+    store = PositionStore(project)
+    store.add_column(PositionColumn(name="CPS_GOOGLE", top=10))
+    store.add_column(PositionColumn(name="CPS_YANDEX", top=10), engine="yandex")
+
+    class Recorder:
+        def __init__(self) -> None:
+            self.engines: list[str] = []
+
+        def collect_serp(self, phrases, engine, top_n, **kwargs):  # type: ignore[no-untyped-def]
+            self.engines.append(engine)
+            return {}
+
+    collector = Recorder()
+    store.check(collector, ["CPS_GOOGLE", "CPS_YANDEX"], [phrase.text])
+    assert collector.engines == ["google", "yandex"]
+    # ParsingServicesEnum оракула: YandexXML=2, а не Google (spec-опечатка)
+    store.update_column("CPS_YANDEX", parsing_type=2)
+    collector.engines.clear()
+    store.check(collector, "CPS_YANDEX", [phrase.text])
+    assert collector.engines == ["yandex"]

@@ -2216,8 +2216,10 @@ def import_positions(
         default_date: Date for mapped position columns whose header is not a
             date (``dd.mm.yyyy``, ``YYYY-MM-DD`` or a ``date``); required when
             at least one mapped header is not a date.
-        create_column: Создать ``PositionColumnsSettings``, если колонки нет
-            (``ColumnsSettings`` при этом не меняется — как в оракуле).
+        create_column: Создать ``PositionColumnsSettings``, если колонки нет;
+            колонка регистрируется как ``add_column`` (``ColumnsSettings``
+            ``ColumnType=3`` + ``ColumnsSettingsByTabs`` + ``ParsingType``),
+            иначе она невидима в GUI оракула.
         new_column_name: Имя создаваемой колонки (``Импорт позиций``).
         new_top: ``PositionColumnsSettings.TOP`` новой колонки.
         new_url: ``PositionColumnsSettings.URL`` новой колонки.
@@ -2288,45 +2290,60 @@ def import_positions(
             date_columns.append((index, date))
 
     conn = project._require_write()
-    written = 0
-    with transaction(conn):
-        conn.execute(_POSITIONS_TABLE_DDL)
-        conn.execute(_POSITIONS_DDL)
-        conn.execute(_RELEVANT_URL_DDL)
-        names = [
+    # проверка колонки до записи: неизвестное имя → 4xx без изменений БД
+    names = (
+        [
             str(row[0])
             for row in conn.execute(
                 "SELECT NameIn FROM PositionColumnsSettings ORDER BY NameIn"
             )
         ]
-        if create_column:
-            target_name = (column_name or new_column_name or "").strip()
-            if not target_name:
-                raise FormatError("имя новой колонки позиций не задано")
-            if target_name not in names:
-                conn.execute(
-                    "INSERT INTO PositionColumnsSettings (NameIn, ParsingType, URL, "
-                    "Subdomain, TOP, GoogleDomain, RegionId, Language, Device, "
-                    "AdvancedColumnMode, UrlMatchMode) "
-                    "VALUES (?, 0, ?, 0, ?, '', 0, '', 0, 0, 0)",
-                    (target_name, str(new_url or ""), int(new_top)),
+        if db.table_exists(conn, "PositionColumnsSettings")
+        else []
+    )
+    if create_column:
+        target_name = (column_name or new_column_name or "").strip()
+        if not target_name:
+            raise FormatError("имя новой колонки позиций не задано")
+        if target_name not in names:
+            # create → полная регистрация как add_column (ColumnsSettings
+            # + ColumnsSettingsByTabs + ParsingType): без неё колонка
+            # невидима в GUI оракула
+            from .db import KapError as _KapError
+            from .positions import PositionColumn, PositionStore
+
+            try:
+                PositionStore(project).add_column(
+                    PositionColumn(
+                        name=target_name,
+                        url=str(new_url or ""),
+                        top=int(new_top),
+                    )
                 )
-                names.append(target_name)
-            column_name = target_name
-        elif column_name is None:
-            if not names:
-                raise FormatError(
-                    "project has no position columns; create one before importing"
-                )
-            column_name = names[0]
-        elif column_name not in names:
+            except _KapError as exc:
+                raise FormatError(str(exc)) from exc
+            names.append(target_name)
+        column_name = target_name
+    elif column_name is None:
+        if not names:
             raise FormatError(
-                f"position column {column_name!r} not found; existing: "
-                + (", ".join(names) or "none")
+                "project has no position columns; create one before importing"
             )
-        system = int(search_system or _column_search_system(conn, column_name) or 1)
-        if system not in (1, 2):
-            system = 1
+        column_name = names[0]
+    elif column_name not in names:
+        raise FormatError(
+            f"position column {column_name!r} not found; existing: "
+            + (", ".join(names) or "none")
+        )
+    # движок импорта — из регистрации колонки (ColumnsSettings G()/Y())
+    system = int(search_system or _column_search_system(conn, column_name) or 1)
+    if system not in (1, 2):
+        system = 1
+    written = 0
+    with transaction(conn):
+        conn.execute(_POSITIONS_TABLE_DDL)
+        conn.execute(_POSITIONS_DDL)
+        conn.execute(_RELEVANT_URL_DDL)
         for row in rows[1:]:
             if not row:
                 continue

@@ -423,7 +423,7 @@ def run_autocheck(
             texts = list(dict.fromkeys(text for _phrase_id, text in eligible))
             engine = store.engine_for(column) or "google"
             collector = collector_for(engine)
-            written += store.check(collector, column, texts, engine=engine)
+            written += store.check(collector, column, texts)
         if written:
             _append_log(
                 conn,

@@ -412,12 +412,16 @@ def test_merge_inspect_and_import_tabs(client: TestClient, kap_path: Path) -> No
 
 
 # ---------------------------------------------------------------------------
-# T-12: Импорт позиций — новая колонка через core-функцию
+# T-12: Импорт позиций — только существующий NameIn, без свободного имени
 # ---------------------------------------------------------------------------
 
 
-def test_positions_import_create_column(client: TestClient, kap_path: Path) -> None:
+def test_positions_import_rejects_free_text_column(
+    client: TestClient, kap_path: Path
+) -> None:
     body = "Ключевое слово;01.01.2026\nслон позиция;5\n".encode("utf-8")
+    # старый контракт (create_column/new_column_name) игнорируется; колонки
+    # в проекте нет → отказ без записи
     response = client.post(
         "/api/workspace/positions/import",
         files={"file": ("positions.csv", body, "text/csv")},
@@ -431,27 +435,23 @@ def test_positions_import_create_column(client: TestClient, kap_path: Path) -> N
             "position_columns": ["1"],
         },
     )
-    assert response.status_code == 200, response.text
-    assert response.json()["imported"] == 1
-    assert response.json()["column"] == "CPS_NEW"
+    assert response.status_code == 400, response.text
     connection = sqlite3.connect(str(kap_path))
     try:
-        assert connection.execute(
-            "SELECT TOP FROM PositionColumnsSettings WHERE NameIn = 'CPS_NEW'"
-        ).fetchone() == (10,)
-        if connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ColumnsSettings'"
-        ).fetchone() is not None:
+        tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        if "Positions" in tables:
             assert connection.execute(
-                "SELECT 1 FROM ColumnsSettings WHERE NameIn = 'CPS_NEW'"
+                "SELECT COUNT(*) FROM Positions"
+            ).fetchone() == (0,)
+        if "PositionColumnsSettings" in tables:
+            assert connection.execute(
+                "SELECT 1 FROM PositionColumnsSettings WHERE NameIn = 'CPS_NEW'"
             ).fetchone() is None
-        date, value = connection.execute(
-            "SELECT pos.Date, pos.Value FROM Positions pos "
-            "JOIN Phrases p ON p.Id = pos.PhraseId WHERE p.Phrase = ?",
-            (_cipher("слон позиция"),),
-        ).fetchone()
-        assert date == "2026-01-01"
-        assert int(value) == 5
     finally:
         connection.close()
 

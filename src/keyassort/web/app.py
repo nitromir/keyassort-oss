@@ -25,6 +25,7 @@ import datetime
 import dataclasses
 import json
 import os
+import re
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -38,7 +39,7 @@ from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from keyassort import KapError, crypto, formats
-from keyassort import autocheck, notices, settingsdb
+from keyassort import autocheck, importer, notices, serp, settingsdb
 from keyassort.cleaning import CleaningTools
 from keyassort.clustering import ClusterEngine, apply_clusters
 from keyassort.collect import CollectionSettings, CollectionWriter, XmlRiverCollector
@@ -550,6 +551,124 @@ def _parse_cutoff(value: str) -> datetime.date:
         except ValueError:
             continue
     raise WebError("Дата должна быть в формате ГГГГ-ММ-ДД", 400)
+
+
+# ---------------------------------------------------------------------------
+# import file helpers (T-04/T-08/T-09/T-10/T-11)
+# ---------------------------------------------------------------------------
+
+
+def _import_encoding(value: str) -> str:
+    """Форма -> кодек для CSV/TXT (оракул спрашивает UTF-8/Win-1251)."""
+    text = str(value or "").strip().casefold()
+    if text in ("cp1251", "win-1251", "windows-1251", "1251"):
+        return "cp1251"
+    if text in ("utf-16", "utf16", "unicode"):
+        return "utf-16"
+    return "utf-8-sig"
+
+
+def _import_delimiter(value: str) -> str | None:
+    """Форма -> разделитель CSV; пусто/``auto`` включает sniff."""
+    text = str(value or "").strip()
+    if not text or text.casefold() == "auto":
+        return None
+    if text in ("\\t", "tab", "\\x09"):
+        return "\t"
+    return text[0]
+
+
+def _resolve_project_path(base: Path, raw: str) -> Path:
+    """Путь из формы: абсолютный или относительный от папки проекта."""
+    text = str(raw or "").strip().strip('"')
+    if not text:
+        raise WebError("Укажите путь к файлу", 400)
+    target = Path(text).expanduser()
+    if not target.is_absolute():
+        target = base / target
+    return target.resolve()
+
+
+def _import_target(value: str) -> str:
+    """``left``/``right`` из формы (принимает русские подписи)."""
+    text = str(value or "").strip().casefold()
+    if not text or text in ("left", "clusters", "cluster", "левая", "лево"):
+        return "left"
+    if text in ("right", "results", "restable", "правая", "право"):
+        return "right"
+    raise WebError("Неизвестная цель импорта: ожидается левая или правая вкладка", 400)
+
+
+def _parameter_columns(project: KapProject) -> list[dict[str, Any]]:
+    """Список параметрических колонок проекта (без столбцов позиций)."""
+    try:
+        rows = project.connection.execute(
+            "SELECT ParamName, ParamType, NameIn, ParamNameNew, Visible, Position, "
+            "ColumnType FROM ColumnsSettings ORDER BY Position, NameIn"
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            column_type = int(row[6])
+        except (TypeError, ValueError):
+            column_type = 0
+        if column_type == 3:
+            continue
+        result.append(
+            {
+                "name": str(row[2] or ""),
+                "label": str(row[0] or ""),
+                "type": str(row[1] or ""),
+                "visible": bool(row[4]),
+                "position": int(row[5] or 0),
+            }
+        )
+    return result
+
+
+async def _save_upload(
+    upload: UploadFile | None, prefix: str, allowed: Sequence[str]
+) -> Path:
+    """Сохранить upload во временный файл; проверка расширения."""
+    suffix = Path(upload.filename or "").suffix.lower() if upload else ""
+    if suffix not in allowed:
+        raise WebError("Неподдерживаемый формат файла", 400)
+    fd, name = tempfile.mkstemp(prefix=prefix, suffix=suffix)
+    os.close(fd)
+    target = Path(name)
+    target.write_bytes(await upload.read())
+    return target
+
+
+@contextlib.asynccontextmanager
+async def _import_source(
+    base: Path,
+    upload: UploadFile | None,
+    raw_path: str,
+    *,
+    prefix: str,
+    allowed: Sequence[str],
+):
+    """Принять либо upload, либо путь с диска и вернуть читаемый файл.
+
+    Временный файл удаляется на выходе; путь пользователя не трогаем.
+    """
+    if upload is not None and (upload.filename or "").strip():
+        temp = await _save_upload(upload, prefix, allowed)
+        try:
+            yield temp
+        finally:
+            with contextlib.suppress(OSError):
+                temp.unlink()
+        return
+    target = _resolve_project_path(base, raw_path)
+    if not target.is_file():
+        raise WebError(f"Файл не найден: {target}", 400)
+    if target.suffix.lower() not in allowed:
+        raise WebError("Неподдерживаемый формат файла", 400)
+    yield target
 
 
 def _tab_rows(conn: sqlite3.Connection, pane: str | None = None) -> list[dict[str, Any]]:
@@ -1468,6 +1587,7 @@ def create_app(
             (STATIC_DIR / "workspace.css").stat().st_mtime,
             (STATIC_DIR / "workspace.js").stat().st_mtime,
             (STATIC_DIR / "workspace-tools.js").stat().st_mtime,
+            (STATIC_DIR / "workspace-import.js").stat().st_mtime,
         )
         app.state.asset_version = str(int(asset_mtime))
     except OSError:
@@ -2045,6 +2165,492 @@ def create_app(
             )
         return {"ok": True, **{k: result[k] for k in ("added", "skipped")}}
 
+    # -- T-04: «Файл с параметрами (*.xlsx,*.csv)» ------------------------
+
+    @app.post("/api/workspace/import/params/inspect")
+    async def workspace_import_params_inspect(
+        request: Request,
+        file: UploadFile | None = File(default=None),
+        path: str = Form(""),
+        header: int = Form(1),
+        delimiter: str = Form(";"),
+        encoding: str = Form("utf-8"),
+    ):
+        """Describe a «Файл с параметрами» upload for the wizard.
+
+        Mirrors ``frmImport``: columns with detected ``STR``/``NUM`` types,
+        suggested phrase/structure columns and the project's existing
+        parameter columns for the «Соответствие столбцов» tab.  Nothing is
+        written to the project.
+        """
+        async with _import_source(
+            request.app.state.kap_path.parent,
+            file,
+            path,
+            prefix="keyassort-params-",
+            allowed=(".csv", ".tsv", ".xlsx", ".xlsm"),
+        ) as source:
+            payload = _call(
+                importer.inspect_param_file,
+                source,
+                delimiter=_import_delimiter(delimiter),
+                encoding=_import_encoding(encoding),
+                header=bool(int(header or 0)),
+            )
+            source_name = source.name
+        preview = dict(payload)
+        preview["file"] = source_name
+        preview["row_count"] = len(payload.get("rows") or [])
+        preview["rows"] = (payload.get("rows") or [])[:50]
+        if not preview.get("columns"):
+            raise WebError("Файл пуст: в нём нет столбцов", 400)
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            preview["existing_columns"] = _parameter_columns(project)
+        return preview
+
+    @app.post("/api/workspace/import/params", dependencies=writable)
+    async def workspace_import_params(
+        request: Request,
+        file: UploadFile | None = File(default=None),
+        path: str = Form(""),
+        header: int = Form(1),
+        delimiter: str = Form(";"),
+        encoding: str = Form("utf-8"),
+        phrase_column: int = Form(0),
+        structure_column: str = Form(""),
+        structure_path: str = Form(""),
+        target: str = Form("left"),
+        group_id: int = Form(0),
+        update_params: int = Form(0),
+        update_structure: int = Form(0),
+        clear: int = Form(0),
+        param_mapping: list[str] | None = Form(default=None),
+        param_columns: list[int] | None = Form(default=None),
+    ):
+        """Import phrases/parameters/structure from a CSV/XLSX file.
+
+        ``param_mapping`` entries are ``"<file index>:<P_S#/P_N#|auto|none>"``;
+        ``param_columns`` is the shorter form (auto assignment by detected
+        type).  Auto names use the first free ``P_S1..P_S10``/``P_N1..P_N10``
+        slot, so existing project columns are never overwritten by accident.
+        ``clear=1`` is the oracle's «Да» in the pre-import prompt and purges
+        the left-pane phrases before the import (public ``add_left_phrases``).
+        """
+        goal = _import_target(target)
+        async with _import_source(
+            request.app.state.kap_path.parent,
+            file,
+            path,
+            prefix="keyassort-params-",
+            allowed=(".csv", ".tsv", ".xlsx", ".xlsm"),
+        ) as source:
+            info = _call(
+                importer.inspect_param_file,
+                source,
+                delimiter=_import_delimiter(delimiter),
+                encoding=_import_encoding(encoding),
+                header=bool(int(header or 0)),
+            )
+            columns = list(info.get("columns") or [])
+            width = len(columns)
+            if not width:
+                raise WebError("Файл пуст: в нём нет столбцов", 400)
+            phrase_index = int(phrase_column or 0)
+            if phrase_index < 0 or phrase_index >= width:
+                raise WebError("Столбец с фразой вне файла", 400)
+            structure_index: int | None = None
+            raw_structure = _form_text(structure_column)
+            if raw_structure:
+                if not raw_structure.isdigit():
+                    raise WebError("Столбец структуры должен быть числом", 400)
+                structure_index = int(raw_structure)
+                if structure_index < 0 or structure_index >= width:
+                    raise WebError("Столбец структуры вне файла", 400)
+                if structure_index == phrase_index:
+                    raise WebError("Столбец структуры совпадает со столбцом фразы", 400)
+            mapping: dict[int, str] = {}
+            autos: list[int] = []
+            for spec in param_mapping or []:
+                raw = _form_text(spec)
+                if not raw:
+                    continue
+                left, _sep, right = raw.partition(":")
+                if not left.strip().isdigit():
+                    raise WebError(f"Некорректное соответствие столбца: {raw}", 400)
+                index = int(left)
+                if index < 0 or index >= width:
+                    raise WebError(f"Столбец параметра {index} вне файла", 400)
+                if index in (phrase_index, structure_index):
+                    continue
+                label = right.strip().upper()
+                if label in ("", "AUTO", "АВТО"):
+                    autos.append(index)
+                elif label in ("NONE", "-", "НЕТ"):
+                    continue
+                elif re.fullmatch(r"P_[SN](?:10|[1-9])", label) is None:
+                    raise WebError(f"Некорректный столбец параметра: {label}", 400)
+                else:
+                    mapping[index] = label
+            for value in param_columns or []:
+                index = int(value)
+                if index < 0 or index >= width:
+                    raise WebError(f"Столбец параметра {index} вне файла", 400)
+                if index in (phrase_index, structure_index):
+                    continue
+                autos.append(index)
+            names: dict[str, str] = {}
+            kinds: dict[str, str] = {}
+            with _open(request.app.state.kap_path, readonly=False) as project:
+                used = {column["name"].upper() for column in _parameter_columns(project)}
+
+                def allocate(kind: str) -> str:
+                    for number in range(1, 11):
+                        candidate = f"{kind}{number}"
+                        if candidate not in used:
+                            used.add(candidate)
+                            return candidate
+                    raise WebError(
+                        "Свободных столбцов параметров не осталось (P_S1..P_S10)",
+                        400,
+                    )
+
+                for index in autos:
+                    if index in mapping:
+                        continue
+                    kind = (
+                        "P_N"
+                        if columns[index].get("detected_type") == "NUM"
+                        else "P_S"
+                    )
+                    mapping[index] = allocate(kind)
+                seen: dict[str, int] = {}
+                for index, label in sorted(mapping.items()):
+                    if label in seen:
+                        raise WebError(
+                            f"Столбец {label} выбран для двух колонок файла", 400
+                        )
+                    seen[label] = index
+                    names[label] = str(columns[index].get("header") or label)
+                    kinds[label] = (
+                        "числовое"
+                        if columns[index].get("detected_type") == "NUM"
+                        else "строковое"
+                    )
+                fixed_path = _form_text(structure_path)
+                rows: list[dict[str, Any]] = []
+                for raw_row in info.get("rows") or []:
+                    phrase = (
+                        raw_row[phrase_index] if phrase_index < len(raw_row) else None
+                    )
+                    params: dict[str, Any] = {}
+                    for index, label in mapping.items():
+                        if index >= len(raw_row):
+                            continue
+                        value = raw_row[index]
+                        if value is None:
+                            continue
+                        if isinstance(value, str) and not value.strip():
+                            continue
+                        params[label] = value
+                    path_value = fixed_path
+                    if not path_value and structure_index is not None:
+                        if structure_index < len(raw_row):
+                            value = raw_row[structure_index]
+                            path_value = "" if value is None else str(value)
+                    rows.append(
+                        {
+                            "phrase": "" if phrase is None else str(phrase),
+                            "params": params,
+                            "structure": path_value,
+                        }
+                    )
+                if not rows:
+                    raise WebError("В файле нет строк с данными", 400)
+                cleared = False
+                if bool(int(clear or 0)) and goal == "left":
+                    _call(project.add_left_phrases, [], clear=True)
+                    cleared = True
+                parent = int(group_id or 0)
+                result = _call(
+                    project.import_param_rows,
+                    rows,
+                    target=goal,
+                    group_id=parent if goal == "left" else (parent or None),
+                    pr_update_params=bool(int(update_params or 0)),
+                    update_structure_on_duplicate=bool(int(update_structure or 0)),
+                    param_names=names,
+                    param_types=kinds,
+                )
+        return {
+            "ok": True,
+            "target": goal,
+            "cleared": cleared,
+            "rows": len(rows),
+            **result,
+        }
+
+    # -- T-08: «С данными о поисковой выдаче (*.xlsx,*.csv)» --------------
+
+    @app.post("/api/workspace/import/serp/inspect")
+    async def workspace_import_serp_inspect(
+        request: Request,
+        file: UploadFile | None = File(default=None),
+        path: str = Form(""),
+        header: int = Form(1),
+        delimiter: str = Form(";"),
+        encoding: str = Form("utf-8"),
+    ):
+        """Describe a SERP file: phrase/URL columns and first-row samples."""
+        async with _import_source(
+            request.app.state.kap_path.parent,
+            file,
+            path,
+            prefix="keyassort-serp-",
+            allowed=(".csv", ".tsv", ".xlsx", ".xlsm"),
+        ) as source:
+            payload = _call(
+                serp.inspect_serp_file,
+                source,
+                delimiter=_import_delimiter(delimiter),
+                encoding=_import_encoding(encoding),
+                header=bool(int(header or 0)),
+            )
+            payload["file"] = source.name
+        return payload
+
+    @app.post("/api/workspace/import/serp", dependencies=writable)
+    async def workspace_import_serp(
+        request: Request,
+        file: UploadFile | None = File(default=None),
+        path: str = Form(""),
+        header: int = Form(1),
+        delimiter: str = Form(";"),
+        encoding: str = Form("utf-8"),
+        phrase_column: str = Form("0"),
+        url_column: str = Form(""),
+        engine: str = Form("google"),
+        replace: int = Form(0),
+        top_n: str = Form(""),
+    ):
+        """Import phrase+URL rows into ``SprUrls``/``UrlsAll``.
+
+        ``phrase_column``/``url_column`` accept an index, a header name or a
+        spreadsheet letter.  An empty ``url_column`` lets the backend detect
+        the numbered ``URL1..URLn`` columns (or the long-URL column).
+        """
+        try:
+            phrase_spec: int | str = int(phrase_column)
+        except (TypeError, ValueError):
+            phrase_spec = _form_text(phrase_column) or 0
+        url_spec: int | str | None
+        raw_url = _form_text(url_column)
+        if not raw_url:
+            url_spec = None
+        else:
+            try:
+                url_spec = int(raw_url)
+            except ValueError:
+                url_spec = raw_url
+        limit = _form_text(top_n)
+        async with _import_source(
+            request.app.state.kap_path.parent,
+            file,
+            path,
+            prefix="keyassort-serp-",
+            allowed=(".csv", ".tsv", ".xlsx", ".xlsm"),
+        ) as source:
+            with _open(request.app.state.kap_path, readonly=False) as project:
+                summary = _call(
+                    serp.import_serp_urls,
+                    project,
+                    source,
+                    phrase_column=phrase_spec,
+                    url_column=url_spec,
+                    engine=engine,
+                    replace=bool(int(replace or 0)),
+                    delimiter=_import_delimiter(delimiter),
+                    encoding=_import_encoding(encoding),
+                    header=bool(int(header or 0)),
+                    top_n=int(limit) if limit.isdigit() else None,
+                )
+        summary["phrases_with_data"] = int(summary.get("phrases_added", 0)) + int(
+            summary.get("phrases_existing", 0)
+        )
+        return {"ok": True, **summary}
+
+    # -- T-09: «Импорт проекта Key Collector 4 (*.kc4)» -------------------
+
+    @app.post("/api/workspace/import/kc4/inspect")
+    async def workspace_import_kc4_inspect(
+        request: Request,
+        file: UploadFile | None = File(default=None),
+        path: str = Form(""),
+    ):
+        """List KC4 groups, engines and phrase count for the wizard."""
+        async with _import_source(
+            request.app.state.kap_path.parent,
+            file,
+            path,
+            prefix="keyassort-kc4-",
+            allowed=(".kc4", ".zip", ".xml", ".sqlite", ".db"),
+        ) as source:
+            imported = _call(formats.read_kc4, source)
+            source_name = source.name
+        paths = imported.group_paths()
+        return {
+            "ok": True,
+            "file": source_name,
+            "container": imported.container,
+            "groups": [
+                {
+                    "id": int(group.id),
+                    "parent_id": int(group.parent_id),
+                    "name": group.name,
+                    "path": paths.get(int(group.id), ""),
+                    "sort_order": int(group.sort_order),
+                }
+                for group in imported.groups
+            ],
+            "phrases": len(imported.phrases),
+            "engines": list(imported.engines),
+            "columns": list(imported.columns),
+            "warnings": list(imported.warnings),
+        }
+
+    @app.post("/api/workspace/import/kc4", dependencies=writable)
+    async def workspace_import_kc4(
+        request: Request,
+        file: UploadFile | None = File(default=None),
+        path: str = Form(""),
+        mode: str = Form("right"),
+        group_ids: list[int] | None = Form(default=None),
+        parent_id: int = Form(0),
+        update_params: int = Form(0),
+        update_serp: int = Form(0),
+        engine_map: list[str] | None = Form(default=None),
+    ):
+        """Import a KC4 project in ``right``/``left``/``one_list`` mode."""
+        engines: dict[str, str] = {}
+        for spec in engine_map or []:
+            raw = _form_text(spec)
+            if not raw:
+                continue
+            left, sep, right = raw.partition(":")
+            if not sep or not left.strip() or not right.strip():
+                raise WebError(f"Некорректное соответствие движка: {raw}", 400)
+            engines[left.strip()] = right.strip().casefold()
+        async with _import_source(
+            request.app.state.kap_path.parent,
+            file,
+            path,
+            prefix="keyassort-kc4-",
+            allowed=(".kc4", ".zip", ".xml", ".sqlite", ".db"),
+        ) as source:
+            with _open(request.app.state.kap_path, readonly=False) as project:
+                summary = _call(
+                    formats.import_kc4,
+                    project,
+                    source,
+                    int(parent_id or 0),
+                    mode=mode,
+                    group_ids=[int(value) for value in (group_ids or [])] or None,
+                    engine_map=engines or None,
+                    update_params=bool(int(update_params or 0)),
+                    update_serp=bool(int(update_serp or 0)),
+                )
+        return {"ok": True, **summary}
+
+    # -- T-10: «Объединение проектов KeyAssort 3.0 (*.kap)» ---------------
+
+    @app.post("/api/workspace/import/merge/inspect")
+    def workspace_import_merge_inspect(request: Request, path: str = Form("")):
+        """List the source project's tabs before merging."""
+        source = _resolve_project_path(request.app.state.kap_path.parent, path)
+        if not source.is_file():
+            raise WebError(f"Файл не найден: {source}", 400)
+        if source.suffix.lower() != ".kap":
+            raise WebError("Ожидается проект .kap", 400)
+        with _open(source, readonly=True) as project:
+            tabs = project.tabs()
+            try:
+                phrases = int(
+                    project.connection.execute(
+                        "SELECT count(*) FROM Phrases"
+                    ).fetchone()[0]
+                )
+            except sqlite3.Error:
+                phrases = 0
+        return {
+            "ok": True,
+            "file": source.name,
+            "path": str(source),
+            "tabs": tabs,
+            "phrases": phrases,
+        }
+
+    @app.post("/api/workspace/import/merge", dependencies=writable)
+    def workspace_import_merge(
+        request: Request,
+        path: str = Form(""),
+        tabs: list[int] | None = Form(default=None),
+        update_params: int = Form(0),
+        flatten: int = Form(0),
+    ):
+        """Merge selected source tabs into the open project."""
+        source = _resolve_project_path(request.app.state.kap_path.parent, path)
+        if not source.is_file():
+            raise WebError(f"Файл не найден: {source}", 400)
+        if source.suffix.lower() != ".kap":
+            raise WebError("Ожидается проект .kap", 400)
+        chosen = [int(value) for value in (tabs or [])]
+        if not chosen:
+            raise WebError("Выберите хотя бы одну вкладку", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            with _open(source, readonly=True) as origin:
+                summary = _call(
+                    formats.merge_projects,
+                    project,
+                    origin,
+                    tabs=chosen,
+                    update_params=bool(int(update_params or 0)),
+                    flatten=bool(int(flatten or 0)),
+                )
+        return {"ok": True, **summary}
+
+    # -- T-11: «Структура сайта» ------------------------------------------
+
+    @app.post("/api/workspace/import/structure", dependencies=writable)
+    async def workspace_import_structure(
+        request: Request,
+        file: UploadFile | None = File(default=None),
+        path: str = Form(""),
+        encoding: str = Form("utf-8"),
+        parent_id: int = Form(0),
+    ):
+        """Import a tab-indented site structure into the results tree."""
+        raw_encoding = _form_text(encoding)
+        chosen_encoding = (
+            None
+            if raw_encoding in ("", "auto")
+            else _import_encoding(raw_encoding)
+        )
+        async with _import_source(
+            request.app.state.kap_path.parent,
+            file,
+            path,
+            prefix="keyassort-structure-",
+            allowed=(".txt", ".text", ".csv", ".tsv"),
+        ) as source:
+            with _open(request.app.state.kap_path, readonly=False) as project:
+                result = _call(
+                    formats.import_structure_txt_report,
+                    project,
+                    source,
+                    int(parent_id or 0),
+                    encoding=chosen_encoding,
+                )
+        return {"ok": True, **result}
+
     @app.post("/api/workspace/visibility", dependencies=writable)
     def workspace_visibility(
         request: Request,
@@ -2234,6 +2840,8 @@ def create_app(
         file: UploadFile = File(...),
         column: str = Form(""),
         new_column: str = Form(""),
+        new_column_name: str = Form(""),
+        create_column: int = Form(0),
         new_url: str = Form(""),
         new_top: int = Form(10),
         new_engine: str = Form("google"),
@@ -2262,6 +2870,8 @@ def create_app(
             raise WebError("Поддерживаются файлы .xlsx и .csv", 400)
         selected = _form_text(column)
         created = _form_text(new_column)
+        oracle_create = bool(int(create_column or 0))
+        oracle_name = _form_text(new_column_name) or "Импорт позиций"
         new_url = _form_text(new_url)
         engine = "yandex" if str(new_engine).lower() == "yandex" else "google"
         system = int(search_system) if int(search_system or 0) in (1, 2) else None
@@ -2280,7 +2890,13 @@ def create_app(
             tmp_path.write_bytes(await file.read())
             with _open(request.app.state.kap_path, readonly=False) as project:
                 store = PositionStore(project)
-                if created:
+                if oracle_create:
+                    # T-12: the oracle's wizard creates only
+                    # ``PositionColumnsSettings`` (B-import artefact), so the
+                    # core helper owns the insert and no ``ColumnsSettings``
+                    # row is registered.
+                    selected = oracle_name
+                elif created:
                     selected = created
                     try:
                         store.add_column(
@@ -2300,15 +2916,23 @@ def create_app(
                     else:
                         raise WebError("Выберите столбец позиций", 400)
                 try:
-                    imported = formats.import_positions(
-                        project,
-                        tmp_path,
-                        column_name=selected,
-                        search_system=system,
-                        phrase_column=phrase_spec if mapped else None,
-                        position_columns=position_specs if mapped else None,
-                        default_date=import_date if mapped else None,
-                    )
+                    options: dict[str, Any] = {
+                        "column_name": selected,
+                        "search_system": system,
+                        "phrase_column": phrase_spec if mapped else None,
+                        "position_columns": position_specs if mapped else None,
+                        "default_date": import_date if mapped else None,
+                    }
+                    if oracle_create:
+                        options.update(
+                            create_column=True,
+                            new_column_name=oracle_name,
+                            new_top=max(1, int(new_top or 10)),
+                            new_url=new_url,
+                        )
+                        if options["search_system"] is None:
+                            options["search_system"] = 2 if engine == "google" else 1
+                    imported = formats.import_positions(project, tmp_path, **options)
                 except (KapError, formats.FormatError) as exc:
                     raise WebError(str(exc), 400) from exc
         except BaseException:

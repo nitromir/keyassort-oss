@@ -25,6 +25,18 @@
   .ka-find-table tbody tr:hover { background: #f1f7f3; }
   .ka-find-table tbody tr.selected { background: #dcefe2; }
   .ka-find-table td.ka-find-phrase { white-space: normal; }
+  .ka-import-row { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-end; }
+  .ka-import-row label { flex: 0 1 200px; }
+  .ka-import-fields > label { display: block; margin: 8px 0; }
+  .ka-import-scroll { max-height: 260px; overflow: auto; border: 1px solid #d5d5d5;
+    background: #fff; margin: 6px 0; }
+  .ka-import-table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  .ka-import-table th, .ka-import-table td { padding: 2px 6px; border-bottom: 1px solid #eee;
+    text-align: left; white-space: nowrap; }
+  .ka-import-table th { position: sticky; top: 0; background: #f3f3f3; }
+  .ka-import-checks { max-height: 190px; overflow: auto; border: 1px solid #ddd;
+    background: #fff; padding: 4px 8px; }
+  .ka-import-checks label { display: block; font-size: 12px; }
 </style>
 {% endblock %}
 {% block body_class %}workspace-body{% endblock %}
@@ -48,13 +60,13 @@
         <div class="ka-menu-sub">
           <button type="button" role="menuitem" aria-haspopup="true">Импорт</button>
           <div class="ka-menu-list" role="menu">
-            <button type="button" role="menuitem" disabled data-tip="Импорт xlsx/csv выполняется через CLI">Файл с параметрами (*.xlsx, *.csv)</button>
-            <button type="button" role="menuitem" disabled data-tip="Импорт xlsx/csv выполняется через CLI">С данными о поисковой выдаче (*.xlsx, *.csv)</button>
+            <button type="button" role="menuitem" data-action="import-params">Файл с параметрами (*.xlsx, *.csv)</button>
+            <button type="button" role="menuitem" data-action="import-serp">С данными о поисковой выдаче (*.xlsx, *.csv)</button>
             <button type="button" role="menuitem" data-action="import-phrases">Список фраз (*.txt)</button>
             <button type="button" role="menuitem" data-action="add-phrase">Ручное добавление фраз</button>
-            <button type="button" role="menuitem" disabled data-tip="Импорт .kc4 выполняется через CLI">Импорт проекта Key Collector 4 (*.kc4)</button>
-            <button type="button" role="menuitem" disabled data-tip="Объединение проектов выполняется через CLI">Объединение проектов KeyAssort 3.0 (*.kap)</button>
-            <button type="button" role="menuitem" disabled data-tip="Импорт структуры выполняется через CLI">Cтруктура сайта</button>
+            <button type="button" role="menuitem" data-action="import-kc4">Импорт проекта Key Collector 4 (*.kc4)</button>
+            <button type="button" role="menuitem" data-action="import-merge">Объединение проектов KeyAssort 3.0 (*.kap)</button>
+            <button type="button" role="menuitem" data-action="import-structure">Cтруктура сайта</button>
             <button type="button" role="menuitem" data-action="positions-import">Импорт позиций</button>
           </div>
         </div>
@@ -513,6 +525,61 @@
     </div>
   </div>
 
+  <div class="ka-overlay" data-modal="import-pre" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-import-pre-title">
+      <div class="ka-dialog-head"><span id="ka-import-pre-title">Внимание!</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <p class="ka-hint" data-import-pre-text></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-import-pre="yes">Да</button>
+        <button type="button" class="ka-btn" data-import-pre="no">Нет</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-close>Отмена</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="import-file" hidden>
+    <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-import-file-title">
+      <div class="ka-dialog-head"><span id="ka-import-file-title" data-import-file-title>Импорт</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <div data-import-file-block>
+          <label>Файл <input type="file" data-import-file-input></label>
+          <p class="ka-hint">Можно выбрать файл или указать путь к нему ниже.</p>
+        </div>
+        <label>Путь к файлу
+          <input type="text" data-import-path autocomplete="off" placeholder="Относительный путь от папки проекта">
+        </label>
+        <div class="ka-import-row" data-import-common>
+          <label>Кодировка
+            <select data-import-encoding>
+              <option value="utf-8">UTF-8</option>
+              <option value="cp1251">Win-1251</option>
+              <option value="utf-16">UTF-16</option>
+            </select>
+          </label>
+          <label data-import-delimiter-block>Разделитель
+            <select data-import-delimiter>
+              <option value=";">;</option>
+              <option value=",">,</option>
+              <option value="\t">Табуляция</option>
+              <option value="|">|</option>
+              <option value="auto">Определить автоматически</option>
+            </select>
+          </label>
+          <label class="ka-check" data-import-header-block><input type="checkbox" data-import-header checked> Первая строчка содержит названия столбцов</label>
+        </div>
+        <div data-import-fields></div>
+        <div><button type="button" class="ka-btn" data-import-inspect>Проверить файл</button></div>
+        <p class="ka-hint" data-import-result></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Отмена</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-import-run>Импорт</button>
+      </div>
+    </div>
+  </div>
+
   <div class="ka-overlay" data-modal="add-phrase" hidden>
     <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-add-phrase-title">
       <div class="ka-dialog-head"><span id="ka-add-phrase-title">Импорт списка из буфера обмена</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
@@ -952,7 +1019,7 @@
         <label>Столбец позиций <select data-positions-column-select></select></label>
         <label class="ka-check"><input type="checkbox" data-positions-new-toggle> Создать новый столбец</label>
         <div data-positions-new hidden>
-          <label>Имя <input type="text" data-positions-new-name value="CPS_1"></label>
+          <label>Имя <input type="text" data-positions-new-name value="Импорт позиций"></label>
           <label>URL сайта <input type="text" data-positions-new-url placeholder="https://example.com"></label>
           <label>ТОП <input type="number" data-positions-new-top value="10" min="1"></label>
           <label>Поисковая система
@@ -1051,5 +1118,6 @@
 </div>
 <script src="/static/workspace.js?v={{ asset_version }}" defer></script>
 <script src="/static/workspace-tools.js?v={{ asset_version }}" defer></script>
+<script src="/static/workspace-import.js?v={{ asset_version }}" defer></script>
 <script src="/static/workspace-find.js?v={{ asset_version }}" defer></script>
 {% endblock %}

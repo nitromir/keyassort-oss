@@ -861,7 +861,7 @@
     resetPositionsMapping(overlay);
     qs("[data-positions-file]", overlay).value = "";
     qs("[data-positions-new-toggle]", overlay).checked = false;
-    qs("[data-positions-new-name]", overlay).value = "";
+    qs("[data-positions-new-name]", overlay).value = "Импорт позиций";
     qs("[data-positions-new-url]", overlay).value = "";
     qs("[data-positions-new-top]", overlay).value = "10";
     syncNewColumn(overlay);
@@ -892,7 +892,8 @@
         positionsMessage(overlay, "Укажите имя нового столбца.");
         return;
       }
-      data.append("new_column", name);
+      data.append("create_column", "1");
+      data.append("new_column_name", name);
       data.append("new_url", qs("[data-positions-new-url]", overlay).value || "");
       data.append("new_top", qs("[data-positions-new-top]", overlay).value || "10");
       data.append("new_engine", qs("[data-positions-new-engine]", overlay).value || "google");

@@ -120,18 +120,18 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | ID | Feature | Priority | OSS status | Protocol | Ours | Verified |
 | --- | --- | --- | --- | --- | --- | --- |
 | POS-01 | Position collection | out-of-scope | implemented | positions-niche.md §4 | `PositionStore.check`, `positions-check` CLI | verified live 2026-12-03 (CPS_1 rows) |
-| POS-02 | Position column setup | core | implemented | positions-niche.md §1.3 | `PositionStore.columns/add_column/update_column/delete_column` | verified (schema matches docs/schema.sql) |
+| POS-02 | Position column setup | core | implemented | positions-niche.md §1.3 | `PositionStore.columns/add_column/update_column/delete_column` | verified (schema + oracle ColumnsSettings registration) |
 | POS-03 | Duplicate position column | nice | missing | positions-niche.md §1.3 | `PositionStore.duplicate_column` | partial (synthetic test only) |
-| POS-04 | Import position history | core | missing | positions-niche.md §1.3 | `PositionStore.import_history` | partial (vendor samples parsed, no oracle DB diff) |
+| POS-04 | Import position history | core | implemented | positions-niche.md §1.3 | `PositionStore.import_history`, `formats.import_positions` | RE + samples: existing CPS column, Positions only, midnight dates; oracle import completion pending |
 | POS-05 | Competitor tracking | nice | missing | positions-niche.md §1.3 | `PositionStore.competitors` | partial (derived from Positions.URLID) |
 | POS-06 | Target and relevant URL check | core | implemented | positions-niche.md §4 | `PositionStore.check`, `target_url`, `relevant_url` | verified live 2026-12-03 |
 | POS-07 | Scheduled auto-check | out-of-scope | missing | positions-niche.md §3 | — | n/a (scheduler) |
-| POS-08 | Extended history view | nice | missing | positions-niche.md §1.3 | `history_matrix`, `prune_history` | partial (prune cutoff inferred) |
+| POS-08 | Extended history view | nice | partial | positions-niche.md §1.3 | `history_matrix`, `prune_history`, `count_history` | prune preview implemented; cutoff `<` inferred |
 | POS-09 | Report export | nice | implemented | positions-niche.md §6 | `PositionStore.report` | verified live oracle export cell-for-cell |
 | POS-10 | Analysis by URL part | nice | missing | positions-niche.md §1.3 | `url_part_analysis` | partial |
 | POS-11 | Relevant page column | nice | partial | positions-niche.md §1.3 | `relevant_url` | partial |
 | POS-12 | 100k keyword claim | nice | missing | positions-niche.md §3 | — | n/a (performance claim) |
-| POS-13 | Position import schema | core | partial | positions-niche.md §1.3 | `import_history` | verified (vendor samples 2.xlsx/1.csv) |
+| POS-13 | Position import schema | core | implemented | positions-niche.md §1.3 | `import_positions` | verified (vendor samples 2.xlsx/1.csv; only Positions written) |
 | POS-14 | Display constraint | core | not-applicable | positions-niche.md §1.3 | `report` right-pane filter | verified (protocol) |
 
 ## PRF

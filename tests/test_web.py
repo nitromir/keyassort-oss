@@ -393,13 +393,36 @@ def test_workspace_positions_actions(
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
         },
-        data={"column_name": "CPS_WEB", "search_system": "2"},
+        data={
+            "new_column": "CPS_WEB",
+            "new_url": "https://www.hubspot.com",
+            "new_top": "10",
+            "new_engine": "google",
+        },
     )
     assert response.status_code == 200, response.text
     assert response.json()["imported"] > 0
+    assert response.json()["column"] == "CPS_WEB"
 
     listing = client.get("/api/workspace/positions").json()
     assert any(column["name"] == "CPS_WEB" for column in listing["columns"])
+
+    # The created column is registered like the oracle's CollectPositions row.
+    connection = sqlite3.connect(str(project_path))
+    try:
+        settings = connection.execute(
+            "SELECT ParamName, ColumnType FROM ColumnsSettings WHERE NameIn = 'CPS_WEB'"
+        ).fetchone()
+        assert settings == ("G()", 3)
+        tabs = connection.execute(
+            "SELECT IdTab FROM ColumnsSettingsByTabs WHERE NameIn = 'CPS_WEB' ORDER BY IdTab"
+        ).fetchall()
+        tab_ids = [
+            int(row[0]) for row in connection.execute("SELECT id FROM Tabs ORDER BY id")
+        ]
+        assert [int(row[0]) for row in tabs] == tab_ids
+    finally:
+        connection.close()
 
     exported = client.get("/api/workspace/positions/export.xlsx")
     assert exported.status_code == 200
@@ -426,10 +449,17 @@ def test_workspace_positions_actions(
         connection.close()
     checked = client.post(
         "/api/workspace/positions/check",
-        data={"column": "CPS_WEB", "ids": str(phrase_id), "engine": "google"},
+        data={"columns": "CPS_WEB", "ids": str(phrase_id)},
     )
     assert checked.status_code == 200, checked.text
     assert checked.json()["written"] == 1
+    # An empty phrase set needs the explicit all_phrases flag.
+    refused = client.post("/api/workspace/positions/check", data={"columns": "CPS_WEB"})
+    assert refused.status_code == 400
+
+    preview = client.get("/api/workspace/positions/prune?before=2999-01-01")
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["count"] > 0
 
     pruned = client.post(
         "/api/workspace/positions/prune", data={"before": "2999-01-01"}

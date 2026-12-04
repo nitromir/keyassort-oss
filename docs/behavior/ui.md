@@ -134,10 +134,17 @@ selected the header cell). OSS implements a practical operator+value filter
 - [x] Undo/redo buttons present and disabled (no undo stack in the web app;
       the reference shows them disabled in the observed project).
 - [x] Toolbar collapse/expand chevron.
-- [x] Menu `Файл`: overview, save-as (autosave notice), import submenu,
-      export submenu, recent projects, exit. Items whose backend is CLI-only
-      are disabled with a tooltip naming the reason.
-- [x] Menu `Сервис`: clear URLs, notifications, positions, log, settings.
+- [x] Menu `Файл`: overview, save-as (streams a consistent SQLite copy),
+      import submenu (position history maps the dated file columns onto an
+      existing `CPS_*` column; a new column is an explicit opt-in), export
+      submenu (positions `.xlsx`), recent projects, exit. `ka new` creates
+      a vendor-schema project from the CLI; the web UI opens one project per
+      server. Items whose backend is CLI-only are disabled with a tooltip
+      naming the reason.
+- [x] Menu `Сервис`: clear URLs, notifications, positions (prune with a
+      "Будет удалено строк: N" preview), log, settings. `Проверка позиций`
+      in the SERP flyout checks several columns in one run and takes each
+      engine from the column settings.
 - [x] Menu `Вид`: column manager, extended position columns (disabled: no
       position columns in the project), show hidden, expand/collapse, refresh.
 - [x] Menu `Справка`: help, update check (disabled offline), about.

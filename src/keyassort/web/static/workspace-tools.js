@@ -684,10 +684,40 @@
     if (hint) hint.textContent = text;
   }
 
-  function openPositionsImport() {
+  function syncNewColumn(overlay) {
+    var create = qs("[data-positions-new-toggle]", overlay).checked;
+    qs("[data-positions-new]", overlay).hidden = !create;
+    qs("[data-positions-column-select]", overlay).disabled = create;
+  }
+
+  async function loadPositionColumns(overlay) {
+    var select = qs("[data-positions-column-select]", overlay);
+    select.textContent = "";
+    var payload = await api("/api/workspace/positions");
+    var columns = payload.columns || [];
+    columns.forEach(function (column) {
+      var option = el("option", "", column.name);
+      option.value = column.name;
+      select.appendChild(option);
+    });
+    return columns;
+  }
+
+  async function openPositionsImport() {
     var overlay = qs('[data-modal="positions-import"]');
     qs("[data-positions-file]", overlay).value = "";
-    positionsMessage(overlay, "");
+    qs("[data-positions-new-toggle]", overlay).checked = false;
+    qs("[data-positions-new-name]", overlay).value = "";
+    qs("[data-positions-new-url]", overlay).value = "";
+    qs("[data-positions-new-top]", overlay).value = "10";
+    syncNewColumn(overlay);
+    positionsMessage(overlay, "Загрузка столбцов…");
+    try {
+      var columns = await loadPositionColumns(overlay);
+      positionsMessage(overlay, columns.length ? "" : "Столбцов нет — создайте новый.");
+    } catch (err) {
+      positionsMessage(overlay, "Ошибка: " + err.message);
+    }
     KA.openModal("positions-import");
   }
 
@@ -699,10 +729,27 @@
       positionsMessage(overlay, "Выберите файл.");
       return;
     }
+    var create = qs("[data-positions-new-toggle]", overlay).checked;
     var data = new FormData();
     data.append("file", file);
-    data.append("column_name", qs("[data-positions-column]", overlay).value || "Импорт позиций");
-    data.append("search_system", qs("[data-positions-system]", overlay).value || "1");
+    if (create) {
+      var name = (qs("[data-positions-new-name]", overlay).value || "").trim();
+      if (!name) {
+        positionsMessage(overlay, "Укажите имя нового столбца.");
+        return;
+      }
+      data.append("new_column", name);
+      data.append("new_url", qs("[data-positions-new-url]", overlay).value || "");
+      data.append("new_top", qs("[data-positions-new-top]", overlay).value || "10");
+      data.append("new_engine", qs("[data-positions-new-engine]", overlay).value || "google");
+    } else {
+      var column = qs("[data-positions-column-select]", overlay).value;
+      if (!column) {
+        positionsMessage(overlay, "Выберите столбец позиций.");
+        return;
+      }
+      data.append("column", column);
+    }
     positionsMessage(overlay, "Импорт…");
     try {
       var payload = await api("/api/workspace/positions/import", { method: "POST", body: data });
@@ -720,7 +767,19 @@
       input.value = cutoff.toISOString().slice(0, 10);
     }
     positionsMessage(overlay, "");
+    previewPositionsPrune(overlay);
     KA.openModal("positions-prune");
+  }
+
+  async function previewPositionsPrune(overlay) {
+    var before = qs("[data-positions-before]", overlay).value;
+    if (!before) return;
+    try {
+      var payload = await api("/api/workspace/positions/prune?before=" + encodeURIComponent(before));
+      positionsMessage(overlay, "Будет удалено строк: " + (payload.count || 0) + ".");
+    } catch (err) {
+      positionsMessage(overlay, "Ошибка: " + err.message);
+    }
   }
 
   async function runPositionsPrune(button) {
@@ -744,16 +803,11 @@
   async function openPositionsCheck() {
     var overlay = qs('[data-modal="positions-check"]');
     var select = qs("[data-positions-column-select]", overlay);
-    select.textContent = "";
     positionsMessage(overlay, "Загрузка столбцов…");
     try {
-      var payload = await api("/api/workspace/positions");
-      (payload.columns || []).forEach(function (column) {
-        var option = el("option", "", column.name);
-        option.value = column.name;
-        select.appendChild(option);
-      });
-      positionsMessage(overlay, (payload.columns || []).length ? "" : "В проекте нет столбцов позиций.");
+      var columns = await loadPositionColumns(overlay);
+      if (select.options.length) select.options[0].selected = true;
+      positionsMessage(overlay, columns.length ? "" : "В проекте нет столбцов позиций.");
     } catch (err) {
       positionsMessage(overlay, "Ошибка: " + err.message);
     }
@@ -762,10 +816,14 @@
 
   async function runPositionsCheck(button) {
     var overlay = button.closest(".ka-overlay");
-    var column = qs("[data-positions-column-select]", overlay).value;
+    var select = qs("[data-positions-column-select]", overlay);
+    var names = [];
+    for (var index = 0; index < select.options.length; index += 1) {
+      if (select.options[index].selected) names.push(select.options[index].value);
+    }
     var scope = qs("[data-positions-scope]", overlay).value;
-    if (!column) {
-      positionsMessage(overlay, "Выберите столбец.");
+    if (!names.length) {
+      positionsMessage(overlay, "Выберите хотя бы один столбец.");
       return;
     }
     var ids = [];
@@ -783,9 +841,9 @@
       var payload = await api("/api/workspace/positions/check", {
         method: "POST",
         body: formData({
-          column: column,
+          columns: names.join(","),
           ids: ids.join(","),
-          engine: qs("[data-positions-engine]", overlay).value || "google"
+          all_phrases: scope === "visible" ? "1" : "0"
         })
       });
       positionsMessage(overlay,
@@ -1217,8 +1275,18 @@
     qsa("[data-positions-import-run]").forEach(function (button) {
       button.addEventListener("click", function () { runPositionsImport(button); });
     });
+    qsa("[data-positions-new-toggle]").forEach(function (toggle) {
+      toggle.addEventListener("change", function () {
+        syncNewColumn(toggle.closest(".ka-overlay"));
+      });
+    });
     qsa("[data-positions-prune-run]").forEach(function (button) {
       button.addEventListener("click", function () { runPositionsPrune(button); });
+    });
+    qsa("[data-positions-before]").forEach(function (input) {
+      input.addEventListener("change", function () {
+        previewPositionsPrune(input.closest(".ka-overlay"));
+      });
     });
     qsa("[data-positions-check-run]").forEach(function (button) {
       button.addEventListener("click", function () { runPositionsCheck(button); });

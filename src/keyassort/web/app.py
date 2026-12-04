@@ -37,13 +37,13 @@ from fastapi.templating import Jinja2Templates
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from keyassort import crypto, formats
+from keyassort import KapError, crypto, formats
 from keyassort.cleaning import CleaningTools
 from keyassort.clustering import ClusterEngine, apply_clusters
 from keyassort.collect import CollectionSettings, CollectionWriter, XmlRiverCollector
 from keyassort.kap import KapProject
 from keyassort.niche import NicheAnalysis
-from keyassort.positions import PositionStore
+from keyassort.positions import PositionColumn, PositionStore
 from keyassort.serp import SerpRepository
 
 __all__ = ["create_app", "main"]
@@ -515,6 +515,40 @@ def _decrypt(value: Any) -> str:
         return crypto.decrypt_cached(str(value or ""))
     except Exception:  # pragma: no cover - defensive, decrypt is total in practice
         return str(value or "")
+
+
+def _form_text(value: str) -> str:
+    """Normalize a form field that may arrive as cp1251-as-latin-1 text.
+
+    The oracle differential run stored ``Èìïîðò ïîçèöèé`` in a column name:
+    the client sent cp1251 bytes and multipart decoded them as latin-1.  When
+    the round trip produces Cyrillic and the original has none, keep the
+    repaired text; otherwise return the input unchanged.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return text
+    try:
+        repaired = text.encode("latin-1").decode("cp1251")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+
+    def cyrillic(candidate: str) -> bool:
+        return any(
+            "а" <= char.lower() <= "я" or char.lower() == "ё" for char in candidate
+        )
+
+    return repaired if cyrillic(repaired) and not cyrillic(text) else text
+
+
+def _parse_cutoff(value: str) -> datetime.date:
+    raw = _form_text(value)
+    for pattern in ("%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            return datetime.datetime.strptime(raw, pattern).date()
+        except ValueError:
+            continue
+    raise WebError("Дата должна быть в формате ГГГГ-ММ-ДД", 400)
 
 
 def _tab_rows(conn: sqlite3.Connection, pane: str | None = None) -> list[dict[str, Any]]:
@@ -1957,34 +1991,70 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
     async def workspace_positions_import(
         request: Request,
         file: UploadFile = File(...),
-        column_name: str = Form("Импорт позиций"),
-        search_system: int = Form(1),
+        column: str = Form(""),
+        new_column: str = Form(""),
+        new_url: str = Form(""),
+        new_top: int = Form(10),
+        new_engine: str = Form("google"),
+        search_system: int = Form(0),
     ):
-        """Import a vendor position-history XLSX/CSV under one column."""
+        """Import a vendor position-history XLSX/CSV into one existing column.
+
+        Mirrors the reference wizard: the dated file columns map onto one
+        ``CPS_*`` column, only ``Positions`` is written, and the engine comes
+        from the column settings.  ``new_column`` is an explicit opt-in that
+        creates the column first (the oracle has a separate column dialog).
+        """
         suffix = Path(file.filename or "positions.xlsx").suffix.lower()
         if suffix not in (".xlsx", ".xlsm", ".csv"):
             raise WebError("Поддерживаются файлы .xlsx и .csv", 400)
-        clean = column_name.strip() or "Импорт позиций"
-        system = 2 if int(search_system or 1) == 2 else 1
+        selected = _form_text(column)
+        created = _form_text(new_column)
+        new_url = _form_text(new_url)
+        engine = "yandex" if str(new_engine).lower() == "yandex" else "google"
+        system = int(search_system) if int(search_system or 0) in (1, 2) else None
         fd, tmp_name = tempfile.mkstemp(prefix="keyassort-positions-", suffix=suffix)
         os.close(fd)
         tmp_path = Path(tmp_name)
         try:
             tmp_path.write_bytes(await file.read())
             with _open(request.app.state.kap_path, readonly=False) as project:
-                imported = formats.import_positions(
-                    project,
-                    tmp_path,
-                    column_name=clean,
-                    search_system=system,
-                )
+                store = PositionStore(project)
+                if created:
+                    selected = created
+                    try:
+                        store.add_column(
+                            PositionColumn(
+                                name=created,
+                                url=new_url,
+                                top=max(1, int(new_top or 10)),
+                            ),
+                            engine=engine,
+                        )
+                    except KapError as exc:
+                        raise WebError(str(exc), 400) from exc
+                if not selected:
+                    names = [item.name for item in store.columns()]
+                    if len(names) == 1:
+                        selected = names[0]
+                    else:
+                        raise WebError("Выберите столбец позиций", 400)
+                try:
+                    imported = formats.import_positions(
+                        project,
+                        tmp_path,
+                        column_name=selected,
+                        search_system=system,
+                    )
+                except (KapError, formats.FormatError) as exc:
+                    raise WebError(str(exc), 400) from exc
         except BaseException:
             with contextlib.suppress(OSError):
                 tmp_path.unlink()
             raise
         with contextlib.suppress(OSError):
             tmp_path.unlink()
-        return {"ok": True, "imported": int(imported), "column": clean}
+        return {"ok": True, "imported": int(imported), "column": selected}
 
     @app.get("/api/workspace/positions/export.xlsx")
     def workspace_positions_export(request: Request):
@@ -2012,19 +2082,18 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
             background=BackgroundTask(_cleanup, tmp_path),
         )
 
+    @app.get("/api/workspace/positions/prune")
+    def workspace_positions_prune_preview(request: Request, before: str = ""):
+        """Return how many ``Positions`` rows a prune would delete."""
+        parsed = _parse_cutoff(before)
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            count = PositionStore(project).count_history(parsed)
+        return {"before": parsed.isoformat(), "count": int(count)}
+
     @app.post("/api/workspace/positions/prune", dependencies=writable)
     def workspace_positions_prune(request: Request, before: str = Form(...)):
-        """Delete position rows older than ``before`` (inclusive cutoff)."""
-        raw = before.strip()
-        parsed = None
-        for pattern in ("%Y-%m-%d", "%d.%m.%Y"):
-            try:
-                parsed = datetime.datetime.strptime(raw, pattern).date()
-                break
-            except ValueError:
-                continue
-        if parsed is None:
-            raise WebError("Дата должна быть в формате ГГГГ-ММ-ДД", 400)
+        """Delete position rows older than ``before`` (exclusive cutoff)."""
+        parsed = _parse_cutoff(before)
         with _open(request.app.state.kap_path, readonly=False) as project:
             removed = PositionStore(project).prune_history(parsed)
         return {"ok": True, "removed": int(removed), "before": parsed.isoformat()}
@@ -2032,12 +2101,30 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
     @app.post("/api/workspace/positions/check", dependencies=writable)
     def workspace_positions_check(
         request: Request,
-        column: str = Form(...),
+        column: str = Form(""),
+        columns: str = Form(""),
         ids: str = Form(""),
-        engine: str = Form("google"),
+        all_phrases: int = Form(0),
+        engine: str = Form(""),
     ):
-        """Run one position check for the selected phrases via XMLRiver."""
-        engine_name = engine if engine in ("google", "yandex") else "google"
+        """Run a position check for the checked columns and phrase set.
+
+        The reference ``frmCheckPositions`` lists every position column with a
+        checkbox; each column carries its own engine (``G()``/``Y()`` in
+        ``ColumnsSettings``).  ``all_phrases=1`` is required when ``ids`` is
+        empty so an API call cannot accidentally bill a whole project.
+        """
+        names = [
+            _form_text(name)
+            for name in (columns.split(",") if columns else [column])
+            if _form_text(name)
+        ]
+        names = list(dict.fromkeys(names))
+        if not names:
+            raise WebError("Выберите столбец позиций", 400)
+        engine_name = str(engine).strip().lower()
+        if engine_name not in ("google", "yandex"):
+            engine_name = ""
         with _open(request.app.state.kap_path, readonly=False) as project:
             url = os.environ.get("XMLRIVER_URL", "").strip()
             if not url:
@@ -2058,6 +2145,8 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                     400,
                 )
             phrase_ids = [int(item) for item in ids.replace(" ", "").split(",") if item]
+            if not phrase_ids and not int(all_phrases or 0):
+                raise WebError("Не выбраны фразы для проверки", 400)
             if phrase_ids:
                 marks = ",".join("?" * len(phrase_ids))
                 rows = project.connection.execute(
@@ -2075,13 +2164,16 @@ def create_app(kap_path: str | Path, readonly: bool = False) -> FastAPI:
                 raise WebError("Не выбраны фразы для проверки", 400)
             collector = XmlRiverCollector(url, user=user or None, key=key or None)
             written = PositionStore(project).check(
-                collector, column.strip(), texts, engine=engine_name
+                collector,
+                names,
+                texts,
+                engine=engine_name or None,
             )
         return {
             "ok": True,
             "written": int(written),
             "phrases": len(texts),
-            "engine": engine_name,
+            "columns": names,
         }
 
     @app.get("/api/workspace/log")

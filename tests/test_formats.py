@@ -38,6 +38,7 @@ from keyassort.formats import (
     write_kc_xml,
 )
 from keyassort.kap import KapProject
+from keyassort.positions import PositionColumn, PositionStore
 from _kap_fixture import build_project
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -269,23 +270,30 @@ def test_import_structure_txt_clamps_depth_jumps_and_accepts_parent(project, tmp
 
 
 def test_positions_import_vendor_csv(project, kap_path):
+    PositionStore(project).add_column(PositionColumn(name="CPS_1", top=100))
     count = import_positions(project, SAMPLES / "1.csv")
     assert count == 1556
 
     conn = project.connection
     assert conn.execute("SELECT count(*) FROM Positions").fetchone()[0] == 1556
-    assert conn.execute("SELECT count(*) FROM RelevantURL").fetchone()[0] == 187
+    # The wizard writes Positions only: file URL columns are not imported.
+    assert conn.execute("SELECT count(*) FROM RelevantURL").fetchone()[0] == 0
     assert conn.execute("SELECT count(*) FROM Phrases").fetchone()[0] == 19 + 389
     assert conn.execute("SELECT count(*) FROM PositionColumnsSettings").fetchone()[0] == 1
     assert conn.execute(
         "SELECT count(*) FROM Phrases WHERE TargetURLId IS NOT NULL AND TargetURLId > 0"
-    ).fetchone()[0] == 8
+    ).fetchone()[0] == 0
 
     dates = {
         str(row[0])
         for row in conn.execute("SELECT DISTINCT Date FROM Positions ORDER BY Date")
     }
-    assert dates == {"2023-04-28", "2023-05-03", "2023-05-04", "2023-05-05"}
+    assert dates == {
+        "2023-04-28 00:00:00",
+        "2023-05-03 00:00:00",
+        "2023-05-04 00:00:00",
+        "2023-05-05 00:00:00",
+    }
 
     from keyassort.crypto import encrypt
 
@@ -293,7 +301,7 @@ def test_positions_import_vendor_csv(project, kap_path):
         "SELECT Id FROM Phrases WHERE Phrase = ?", (encrypt("ботинки купить детские"),)
     ).fetchone()[0]
     value = conn.execute(
-        "SELECT Value FROM Positions WHERE PhraseId = ? AND Date = '2023-05-05'",
+        "SELECT Value FROM Positions WHERE PhraseId = ? AND Date = '2023-05-05 00:00:00'",
         (phrase_id,),
     ).fetchone()[0]
     assert value == 13
@@ -306,6 +314,7 @@ def test_positions_import_vendor_csv(project, kap_path):
 def test_positions_import_vendor_xlsx(tmp_path):
     kap = build_project(tmp_path / "positions.kap")
     with KapProject(kap) as project:
+        PositionStore(project).add_column(PositionColumn(name="CPS_1", top=100))
         count = import_positions(project, SAMPLES / "2.xlsx")
         assert count == 1556
         assert project.connection.execute("SELECT count(*) FROM Positions").fetchone()[0] == 1556
@@ -321,6 +330,7 @@ def test_positions_export_round_trip(tmp_path):
     )
     kap = build_project(tmp_path / "positions.kap")
     with KapProject(kap) as project:
+        PositionStore(project).add_column(PositionColumn(name="CPS_1", top=100))
         assert import_positions(project, source) == 3
         target = tmp_path / "positions.xlsx"
         assert export_positions(project, target) == 2
@@ -337,17 +347,20 @@ def test_positions_export_round_trip(tmp_path):
         rows = {
             row[0]: row for row in worksheet.iter_rows(min_row=2, values_only=True)
         }
+        # Both dates of the file land in one column; the export pivots them
+        # back into dated columns.
         assert rows["купить слона"][3] == 5 and rows["купить слона"][4] == 7
-        assert rows["купить слона"][5] == "https://a.example/"
-        assert rows["купить слона"][6] == "https://b.example/"
+        assert rows["купить слона"][5] in ("", None)
+        assert rows["купить слона"][6] in ("", None)
         assert rows["слон цена"][3] == 3 and rows["слон цена"][4] is None
 
     # The exported file re-imports into a fresh project with the same history.
     kap2 = build_project(tmp_path / "roundtrip.kap")
     with KapProject(kap2) as project:
+        PositionStore(project).add_column(PositionColumn(name="CPS_1", top=100))
         assert import_positions(project, target) == 3
         history = {
-            (decrypt(row[0]), str(row[1]), int(row[2]))
+            (decrypt(row[0]), str(row[1])[:10], int(row[2]))
             for row in project.connection.execute(
                 "SELECT p.Phrase AS phrase, pos.Date AS date, pos.Value AS value "
                 "FROM Positions pos JOIN Phrases p ON p.Id = pos.PhraseId"

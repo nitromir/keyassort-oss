@@ -123,23 +123,33 @@ Schema (matches `docs/schema.sql` §PositionColumnsSettings/Positions/RelevantUR
   GoogleDomain, RegionId, Language, Device, AdvancedColumnMode,
   UrlMatchMode)`;
 - `Positions(id, PhraseId, NameIn, Date, Value, SearchSystems, URLID)` with
-  `Date` stored as `YYYY-MM-DD`;
+  `Date` stored as a midnight timestamp `YYYY-MM-DD 00:00:00` (oracle check
+  rows; import uses the same DAL format);
 - `RelevantURL(id, PhraseId, NameIn, SearchSystems, URLID, Nps)`.
 
-Verified against the vendor import samples:
+Verified against the vendor import samples and the RE/differential run:
 
 - `2.xlsx` / `1.csv`: sheet `История позиций`; headers `Ключевое слово`,
   `Теги`, `Частотность`, dated columns (`05.05.2023`, `04.05.2023`,
   `03.05.2023`, `28.04.2023`), `Целевой URL`, `Релевантный URL`; 389 data rows;
   value `101` means "outside TOP 100"; `1.csv` is UTF-16LE with BOM,
   semicolon-delimited and quoted.
-- `formats.import_positions` (CLI `positions-import`) creates one
-  `PositionColumnsSettings.NameIn` for the file and stores each dated header as
-  a `Positions.Date`; the vendor wizard tabs (`Phrase`, `PositionColumns`,
-  `ColumnForImport`, `Settings`) match this model. `PositionStore.import_history`
-  is the older per-date-column variant (one `NameIn` per dated header) and is
-  kept for callers that want that shape. The live vendor import has not been
-  run yet, so the choice between the two is RE-inferred, not diffed.
+- `formats.import_positions` (CLI `positions-import`, web `Импорт позиций`)
+  maps the dated file columns onto **one existing** `CPS_*` column. The
+  oracle wizard (`frmImportPositions`: tabs `Phrase`, `PositionColumns`,
+  `ColumnForImport`, `Settings`) picks a configured column and
+  `PositionsDAL.AddNewPositions` writes only `Positions`; `ImportedPosition`
+  has no URL fields, so `RelevantURL`, `Phrases.TargetURLId`,
+  `idUrlRelevantPage_*` and `UrlsAll` are not written. `PositionStore
+  .import_history` now delegates to the same function. Whether the wizard
+  creates unknown phrases is still unconfirmed; ours creates them as
+  ungrouped `Phrases` rows.
+- `add_column`/`duplicate_column` register the column where the vendor does:
+  `ColumnsSettings(ParamName='G()'|'Y()', ParamType='числовое', NameIn=CPS_*,
+  ParamNameNew, Position=max+1, Visible=1, ColumnType=3)` plus one
+  `ColumnsSettingsByTabs` row per tab (oracle `pos-oracle.kap`:
+  `('G()','числовое','CPS_1','G()','',1,'',15,1,3)`, tabs `(1|2,'CPS_1',1,15,0)`).
+  Deleting the column removes both registrations.
 - Duplicate column names are rejected (`IdxUniquePosSet`); `add_column` and
   `duplicate_column` enforce this.
 - `report()` writes sheet `История позиций` with the vendor columns plus
@@ -149,8 +159,10 @@ Verified against the vendor import samples:
 - `prune_history(before)` mirrors `Сервис → Удалить старые данные о позициях`
   (the dialog `frmDeleteOldPositions` has a date picker and an
   `OnDeleteClick(DateTime)` handler): it deletes `Positions.Date < cutoff` and
-  creates a `.bak` only when rows are removed. The strict `<` comparison is
-  inferred from the menu wording; the live dialog was not exercised.
+  creates a `.bak` only when rows are removed. `count_history(before)` backs
+  the dialog's `"{0} lines will be deleted."` preview. The strict `<`
+  comparison is inferred from the menu wording; the live dialog was not
+  exercised.
 - `AdvancedColumnMode` / `UrlMatchMode` are stored and exposed on
   `PositionColumn`; the `Вид → Расширенный режим столбцов позиций` rendering
   is a UI feature with no oracle comparison.
@@ -215,6 +227,16 @@ them. A requested phrase with no collected SERP rows still gets a
 `Value=0`/`URLID=-1` row, matching the vendor's one-row-per-phrase write. The
 CLI no longer substitutes the global `google_top`/`yandex_top` for the
 column's TOP.
+
+`check()` also accepts several columns per run and resolves each column's
+engine from `ColumnsSettings.ParamName` (`G()` -> Google, `Y()` -> Yandex;
+oracle `pos-oracle.kap`). This matches `frmCheckPositions`, which lists every
+position column with a checkbox and hands the checked set to
+`ParsingTasksController.GroupColumnsToEvents`; an explicit `engine` argument
+still overrides every column. The web dialog sends `columns` and requires an
+explicit `all_phrases=1` when no phrase ids are selected, so an empty request
+cannot bill a whole project (the differential run hit XMLRiver with all
+phrases otherwise).
 
 The same oracle run also wrote one `RelevantURL` row per checked phrase
 `(PhraseId, 'CPS_1', 2, -1, 0)`; a second check on the same project added 16

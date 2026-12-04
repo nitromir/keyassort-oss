@@ -1672,6 +1672,29 @@ def _header_date(value: str) -> str | None:
     return None
 
 
+def _column_search_system(conn: sqlite3.Connection, column_name: str) -> int | None:
+    """Return the engine stored for a collected-position column.
+
+    KeyAssort registers a position column in ``ColumnsSettings`` with
+    ``ColumnType = 3`` and ``ParamName`` ``G()`` (Google) or ``Y()``
+    (Yandex); ``PositionColumnsSettings`` itself carries no engine.
+    """
+    if not db.table_exists(conn, "ColumnsSettings"):
+        return None
+    row = conn.execute(
+        "SELECT ParamName FROM ColumnsSettings WHERE NameIn = ? AND ColumnType = 3 LIMIT 1",
+        (column_name,),
+    ).fetchone()
+    if row is None:
+        return None
+    prefix = str(row[0] or "").strip().upper()
+    if prefix.startswith("G"):
+        return 2
+    if prefix.startswith("Y"):
+        return 1
+    return None
+
+
 def _ensure_phrase(conn: sqlite3.Connection, text: str) -> int:
     encrypted = crypto.encrypt(text)
     row = conn.execute("SELECT Id FROM Phrases WHERE Phrase = ? LIMIT 1", (encrypted,)).fetchone()
@@ -1713,39 +1736,47 @@ def import_positions(
     project: Any,
     path: str | Path,
     *,
-    column_name: str = "Импорт позиций",
-    search_system: int = 1,
+    column_name: str | None = None,
+    search_system: int | None = None,
 ) -> int:
-    """Import a position-history table (XLSX or CSV).
+    """Import a position-history table (XLSX or CSV) into one column.
 
     The vendor samples ``2.xlsx`` and ``1.csv`` define the header:
     ``Ключевое слово``, ``Теги``, ``Частотность``, one or more ``dd.mm.yyyy``
     columns, ``Целевой URL`` and ``Релевантный URL``.  Every dated column
-    becomes a ``Positions.Date`` value under one position column
+    becomes a ``Positions.Date`` value under one **existing** position column
     (``column_name``); empty cells are skipped.
+
+    KeyAssort's wizard maps the file onto an existing ``CPS_*`` column
+    (``ColumnForImport``) and ``PositionsDAL.AddNewPositions`` writes only
+    ``Positions``: no ``RelevantURL``, ``Phrases.TargetURLId`` or
+    ``UrlsAll`` rows (Ghidra/ILSpy report 2026-12-04).  The engine comes from
+    the column rather than from a free choice: ``ColumnsSettings.ParamName``
+    is ``G()`` for Google and ``Y()`` for Yandex.
 
     Args:
         project: Open :class:`keyassort.kap.KapProject`.
         path: XLSX or CSV file.
-        column_name: ``PositionColumnsSettings.NameIn`` created for the import.
-        search_system: ``1`` for Yandex, ``2`` for Google (the sample does not
-            identify the engine).
+        column_name: Existing ``PositionColumnsSettings.NameIn``; the first
+            configured column when ``None``.
+        search_system: ``1`` for Yandex, ``2`` for Google; inferred from the
+            column settings when ``None``.
 
     Returns:
         Number of ``Positions`` rows inserted or updated.
 
+    Raises:
+        FormatError: If the file has no dated columns, the named column does
+            not exist, or the project has no position columns at all.
+
     Note:
         Re-importing the same file updates matching
         ``(PhraseId, NameIn, Date, SearchSystems)`` rows instead of duplicating
-        them.  ``Теги`` and ``Частотность`` are ignored; the reference dialog
-        only maps the phrase and position columns.  Phrases that do not exist
-        in the project are created as ungrouped ``Phrases`` rows so the
-        history survives until they are moved to the right pane.
-
-        ponytail: one position column per file and a caller-supplied engine.
-        Ceiling: the reference dialog can create several columns and map each
-        dated column separately. Upgrade: add a column/engine mapping argument
-        when the UI needs it.
+        them.  ``Теги``, ``Частотность``, ``Целевой URL`` and
+        ``Релевантный URL`` are ignored, matching the reference wizard.
+        Phrases that do not exist in the project are created as ungrouped
+        ``Phrases`` rows so the history survives until they are moved to the
+        right pane (the reference behaviour is unconfirmed).
     """
     target = Path(path)
     if not target.exists():
@@ -1762,18 +1793,10 @@ def import_positions(
     if phrase_index is None:
         phrase_index = 0
     date_columns: list[tuple[int, str]] = []
-    target_url_index = relevant_url_index = None
     for index, value in enumerate(header):
-        text = value.strip()
-        date = _header_date(text)
+        date = _header_date(value)
         if date:
             date_columns.append((index, date))
-            continue
-        low = text.casefold()
-        if "целевой" in low or low in ("target url", "target"):
-            target_url_index = index
-        elif "релевант" in low or low in ("relevant url", "relevant"):
-            relevant_url_index = index
     if not date_columns:
         raise FormatError(
             f"{target.name} has no position date columns (expected dd.mm.yyyy headers)"
@@ -1785,14 +1808,26 @@ def import_positions(
         conn.execute(_POSITIONS_TABLE_DDL)
         conn.execute(_POSITIONS_DDL)
         conn.execute(_RELEVANT_URL_DDL)
-        exists = conn.execute(
-            "SELECT 1 FROM PositionColumnsSettings WHERE NameIn = ? LIMIT 1", (column_name,)
-        ).fetchone()
-        if exists is None:
-            conn.execute(
-                "INSERT INTO PositionColumnsSettings (NameIn, TOP) VALUES (?, 10)",
-                (column_name,),
+        names = [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT NameIn FROM PositionColumnsSettings ORDER BY NameIn"
             )
+        ]
+        if column_name is None:
+            if not names:
+                raise FormatError(
+                    "project has no position columns; create one before importing"
+                )
+            column_name = names[0]
+        elif column_name not in names:
+            raise FormatError(
+                f"position column {column_name!r} not found; existing: "
+                + (", ".join(names) or "none")
+            )
+        system = int(search_system or _column_search_system(conn, column_name) or 1)
+        if system not in (1, 2):
+            system = 1
         for row in rows[1:]:
             if not row:
                 continue
@@ -1800,59 +1835,28 @@ def import_positions(
             if not text:
                 continue
             phrase_id = _ensure_phrase(conn, text)
-            target_url = ""
-            if target_url_index is not None and target_url_index < len(row):
-                target_url = row[target_url_index].strip()
-            target_url_id = _ensure_url(conn, target_url)
-            if target_url_id is not None:
-                conn.execute(
-                    "UPDATE Phrases SET TargetURLId = ? WHERE Id = ? AND (TargetURLId IS NULL OR TargetURLId < 0)",
-                    (target_url_id, phrase_id),
-                )
-            relevant_url = ""
-            if relevant_url_index is not None and relevant_url_index < len(row):
-                relevant_url = row[relevant_url_index].strip()
-            relevant_url_id = _ensure_url(conn, relevant_url)
-            if relevant_url_id is not None and db.table_exists(conn, "RelevantURL"):
-                existing = conn.execute(
-                    "SELECT id FROM RelevantURL WHERE PhraseId = ? AND NameIn = ? "
-                    "AND SearchSystems = ? AND URLID = ? LIMIT 1",
-                    (phrase_id, column_name, search_system, relevant_url_id),
-                ).fetchone()
-                if existing is None:
-                    cursor = conn.execute(
-                        "INSERT INTO RelevantURL (PhraseId, NameIn, SearchSystems, URLID, Nps) "
-                        "VALUES (?, ?, ?, ?, 0)",
-                        (phrase_id, column_name, search_system, relevant_url_id),
-                    )
-                    relevant_id = int(cursor.lastrowid or 0)
-                else:
-                    relevant_id = int(existing[0])
-                column = "idUrlRelevantPage_Y" if search_system == 1 else "idUrlRelevantPage_G"
-                conn.execute(
-                    f"UPDATE Phrases SET {column} = ? WHERE Id = ?", (relevant_id, phrase_id)
-                )
             for index, date in date_columns:
                 if index >= len(row) or not row[index].strip():
                     continue
                 value = _as_int(row[index], default=-1)
                 if value < 0:
                     continue
+                stored_date = f"{date} 00:00:00"
                 existing = conn.execute(
                     "SELECT id FROM Positions WHERE PhraseId = ? AND NameIn = ? "
                     "AND Date = ? AND SearchSystems = ? LIMIT 1",
-                    (phrase_id, column_name, date, search_system),
+                    (phrase_id, column_name, stored_date, system),
                 ).fetchone()
                 if existing is None:
                     conn.execute(
                         "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        (phrase_id, column_name, date, value, search_system, target_url_id),
+                        "VALUES (?, ?, ?, ?, ?, -1)",
+                        (phrase_id, column_name, stored_date, value, system),
                     )
                 else:
                     conn.execute(
-                        "UPDATE Positions SET Value = ?, URLID = ? WHERE id = ?",
-                        (value, target_url_id, int(existing[0])),
+                        "UPDATE Positions SET Value = ? WHERE id = ?",
+                        (value, int(existing[0])),
                     )
                 written += 1
     return written
@@ -1921,7 +1925,7 @@ def export_positions(
     dates: list[str] = []
     if positions_exists and chosen_name is not None:
         dates = [
-            str(row[0])
+            str(row[0])[:10]
             for row in conn.execute(
                 "SELECT DISTINCT Date FROM Positions WHERE NameIn = ? AND SearchSystems = ? "
                 "ORDER BY Date DESC",
@@ -1965,7 +1969,7 @@ def export_positions(
                     "values": {},
                 },
             )
-            item["values"][str(row["date"])] = row["value"]
+            item["values"][str(row["date"])[:10]] = row["value"]
         for item in by_phrase.values():
             values = [
                 _excel_number(item["values"].get(date, ""))

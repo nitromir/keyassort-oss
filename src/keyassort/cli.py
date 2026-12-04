@@ -728,7 +728,7 @@ def cmd_positions_import(args: argparse.Namespace) -> int:
         count = formats.import_positions(
             project,
             args.file,
-            column_name=args.column_name,
+            column_name=args.column,
             search_system=args.search_system,
         )
     print(f"imported {count} position row(s) from {args.file}")
@@ -1510,9 +1510,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     positions_import.add_argument("project")
     positions_import.add_argument("file")
-    positions_import.add_argument("--column-name", default="Импорт позиций")
     positions_import.add_argument(
-        "--search-system", type=int, choices=(1, 2), default=1
+        "--column",
+        default=None,
+        help="existing position column (default: the first configured one)",
+    )
+    positions_import.add_argument("--column-name", dest="column", help=argparse.SUPPRESS)
+    positions_import.add_argument(
+        "--search-system", type=int, choices=(1, 2), default=None
     )
     positions_import.set_defaults(func=cmd_positions_import)
 

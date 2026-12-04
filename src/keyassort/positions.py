@@ -21,13 +21,16 @@ keeps its history -- ``history()`` returns it -- and the history becomes
 visible after the phrase is moved to the right pane.  ``report()`` therefore
 writes only phrases that have a ``ResTable`` leaf.
 
-Fidelity notes (the reference project has no position rows to compare with):
+Fidelity notes (oracle RE + differential runs, 2026-12-04):
 
-* ``import_history()`` creates one column per dated header of the vendor
-  sample (``2.xlsx`` / ``1.csv``).  Parsing parameters are inferred:
-  ``ParsingType = 0`` (unknown source), ``TOP = 100`` (the sample uses 101
-  for "outside top 100") and ``SearchSystems = 1`` (Yandex) because the
-  sample carries no engine.
+* ``import_history()`` maps the dated headers of the vendor sample
+  (``2.xlsx`` / ``1.csv``) onto one **existing** ``CPS_*`` column and writes
+  only ``Positions``.  The reference wizard maps the phrase column and the
+  dated columns; ``Целевой URL``/``Релевантный URL`` are not imported.
+* Position columns are registered in ``ColumnsSettings`` with
+  ``ColumnType = 3`` and ``ParamName = 'G()'``/``'Y()'`` (the engine), plus a
+  ``ColumnsSettingsByTabs`` row per tab; the vendor GUI does not show a
+  column without them.
 * The vendor sample has a ``Теги`` column but the schema has no tag field;
   ``report()`` writes an empty ``Теги`` column.
 * There is no competitor table.  ``competitors()`` derives hosts from
@@ -198,6 +201,19 @@ def _parse_header_date(value: Any) -> str | None:
         except ValueError:
             continue
     return None
+
+
+def _iso_date(value: Any) -> str:
+    """Return the ``yyyy-mm-dd`` prefix of a stored ``Positions.Date``.
+
+    KeyAssort writes midnight timestamps (``2026-12-03 00:00:00``) through its
+    DAL while imported history may carry the bare date; every reader (history,
+    report, prune, export) compares the date part only.
+    """
+    text = str(value or "").strip()
+    if len(text) >= 10 and text[4:5] == "-" and text[7:8] == "-":
+        return text[:10]
+    return text
 
 
 def _position_value(value: Any) -> int | None:
@@ -387,10 +403,56 @@ class PositionStore:
     def check(
         self,
         collector: Any,
+        column_name: str | Iterable[str],
+        phrases: Iterable[str],
+        *,
+        engine: str | None = None,
+        top_n: int | None = None,
+        region: str | int | None = None,
+        domain: str | None = None,
+        language: str | None = None,
+        device: str | None = None,
+    ) -> int:
+        """Run a position check for one or more columns.
+
+        KeyAssort's ``frmCheckPositions`` shows every configured column with a
+        checkbox and groups the checked ones into one collection run
+        (``ParsingTasksController.GroupColumnsToEvents``).  The engine is a
+        property of the column: the matching ``ColumnsSettings`` row stores
+        ``G()`` for Google and ``Y()`` for Yandex, so ``engine=None`` reads it
+        from there.  An explicit ``engine`` overrides every column.
+
+        Returns:
+            The number of ``Positions`` rows written.
+        """
+        names = (
+            [column_name]
+            if isinstance(column_name, str)
+            else [str(name) for name in column_name]
+        )
+        selected = list(dict.fromkeys(phrases))
+        total = 0
+        for name in dict.fromkeys(names):
+            total += self._check_column(
+                collector,
+                name,
+                selected,
+                engine=engine,
+                top_n=top_n,
+                region=region,
+                domain=domain,
+                language=language,
+                device=device,
+            )
+        return total
+
+    def _check_column(
+        self,
+        collector: Any,
         column_name: str,
         phrases: Iterable[str],
         *,
-        engine: str = "google",
+        engine: str | None = None,
         top_n: int | None = None,
         region: str | int | None = None,
         domain: str | None = None,
@@ -411,6 +473,12 @@ class PositionStore:
         check.
         """
         column = self._column(column_name)
+        conn = self._connection()
+        if engine is None:
+            engine = self._column_engine(conn, column_name) or "google"
+        engine = str(engine).strip().lower()
+        if engine not in ("google", "yandex"):
+            engine = "google"
         limit = max(1, int(top_n or column.top or 20))
         selected = list(dict.fromkeys(phrases))
         if region is None:
@@ -430,7 +498,6 @@ class PositionStore:
             language=language,
             device=device,
         )
-        conn = self._connection()
         phrase_ids: dict[str, int] = {}
         for row in conn.execute("SELECT Id, Phrase FROM Phrases"):
             text = crypto.decrypt_cached(str(row[1] or ""))
@@ -490,7 +557,68 @@ class PositionStore:
                 written += 1
         return written
 
-    def add_column(self, column: PositionColumn) -> int:
+    @staticmethod
+    def _column_engine(conn: Any, column_name: str) -> str | None:
+        """Read the engine of a collected-position column.
+
+        The vendor keeps it outside ``PositionColumnsSettings``: the matching
+        ``ColumnsSettings`` row is ``('G()', 'числовое', 'CPS_1', ..., 3)`` for
+        Google and ``Y()`` for Yandex (oracle ``pos-oracle.kap``).  ``None``
+        means the column predates the registration or has no engine.
+        """
+        if not db.table_exists(conn, "ColumnsSettings"):
+            return None
+        row = conn.execute(
+            "SELECT ParamName FROM ColumnsSettings "
+            "WHERE NameIn = ? AND ColumnType = 3 LIMIT 1",
+            (column_name,),
+        ).fetchone()
+        if row is None:
+            return None
+        prefix = str(row[0] or "").strip().upper()
+        if prefix.startswith("G"):
+            return "google"
+        if prefix.startswith("Y"):
+            return "yandex"
+        return None
+
+    @staticmethod
+    def _register_column(conn: Any, name: str, engine: str) -> None:
+        """Add the ``ColumnsSettings``/``ColumnsSettingsByTabs`` rows.
+
+        Oracle ``pos-oracle.kap`` after creating ``CPS_1``:
+        ``('G()', 'числовое', 'CPS_1', 'G()', '', 1, '', 15, 1, 3)`` and
+        ``(IdTab, 'CPS_1', 1, 15, 0)`` for both tabs.  Without these rows the
+        vendor GUI does not show the position column at all.
+        """
+        if not db.table_exists(conn, "ColumnsSettings"):
+            return
+        param = "Y()" if str(engine).lower() == "yandex" else "G()"
+        position = int(
+            conn.execute(
+                "SELECT COALESCE(MAX(Position), 0) + 1 FROM ColumnsSettings"
+            ).fetchone()[0]
+        )
+        conn.execute(
+            "INSERT INTO ColumnsSettings (ParamName, ParamType, NameIn, ParamNameNew, "
+            "GrOper, prImp, WSType, Position, Visible, ColumnType) "
+            "VALUES (?, 'числовое', ?, ?, '', 1, '', ?, 1, 3)",
+            (param, name, param, position),
+        )
+        if not db.table_exists(conn, "ColumnsSettingsByTabs"):
+            return
+        tabs = [
+            int(row[0]) for row in conn.execute("SELECT id FROM Tabs ORDER BY id")
+        ] or [1, 2]
+        for tab in tabs:
+            conn.execute(
+                "INSERT INTO ColumnsSettingsByTabs "
+                "(IdTab, NameIn, Visible, Position, AdvancedColumnMode) "
+                "VALUES (?, ?, 1, ?, 0)",
+                (tab, name, position),
+            )
+
+    def add_column(self, column: PositionColumn, *, engine: str = "google") -> int:
         """Insert a position column and return its SQLite rowid.
 
         Raises:
@@ -525,6 +653,7 @@ class PositionStore:
                     int(column.url_match_mode),
                 ),
             )
+            self._register_column(conn, name, engine)
             return int(cursor.lastrowid or 0)
 
     def duplicate_column(
@@ -562,6 +691,9 @@ class PositionStore:
                 "Device, AdvancedColumnMode, UrlMatchMode FROM PositionColumnsSettings "
                 "WHERE NameIn = ?",
                 (target, name),
+            )
+            self._register_column(
+                conn, target, self._column_engine(conn, name) or "google"
             )
             if copy_history:
                 conn.execute(
@@ -642,6 +774,15 @@ class PositionStore:
             conn.execute("DELETE FROM Positions WHERE NameIn = ?", (name,))
             conn.execute("DELETE FROM RelevantURL WHERE NameIn = ?", (name,))
             conn.execute("DELETE FROM PositionColumnsSettings WHERE NameIn = ?", (name,))
+            if db.table_exists(conn, "ColumnsSettings"):
+                conn.execute(
+                    "DELETE FROM ColumnsSettings WHERE NameIn = ? AND ColumnType = 3",
+                    (name,),
+                )
+            if db.table_exists(conn, "ColumnsSettingsByTabs"):
+                conn.execute(
+                    "DELETE FROM ColumnsSettingsByTabs WHERE NameIn = ?", (name,)
+                )
 
     # ------------------------------------------------------------------
     # history
@@ -663,7 +804,7 @@ class PositionStore:
         ).fetchall()
         return [
             PositionPoint(
-                date=str(row["Date"] or ""),
+                date=_iso_date(row["Date"]),
                 value=_int(row["Value"]),
                 search_system=_int(row["SearchSystems"], 1),
                 url_id=int(row["URLID"]) if row["URLID"] is not None else None,
@@ -714,7 +855,7 @@ class PositionStore:
             phrase_id = int(row["PhraseId"])
             column = str(row["NameIn"])
             points.setdefault(phrase_id, {}).setdefault(column, {})[
-                str(row["Date"] or "")
+                _iso_date(row["Date"])
             ] = _int(row["Value"])
         if not points:
             return []
@@ -746,101 +887,76 @@ class PositionStore:
             )
         return result
 
-    def import_history(self, path: str | Path) -> int:
-        """Import the vendor position-history file and return rows stored.
+    def import_history(
+        self,
+        path: str | Path,
+        *,
+        column_name: str | None = None,
+        search_system: int | None = None,
+    ) -> int:
+        """Import a position-history file into one configured column.
 
-        Accepts the ``2.xlsx`` / ``1.csv`` shape: ``Ключевое слово``,
-        ``Теги``, ``Частотность``, dated columns (``DD.MM.YYYY``),
-        ``Целевой URL`` and ``Релевантный URL``.  Each dated header becomes a
-        position column; re-importing a file replaces the data of those
-        columns.  Rows whose phrase is not in the project are skipped.
+        KeyAssort's ``frmImportPositions`` wizard maps the phrase column and
+        one or more dated position columns of the file onto an **existing**
+        ``CPS_*`` column (``ColumnForImport``); it does not create a column
+        and does not write ``RelevantURL`` or ``Phrases.TargetURLId``.  This
+        method follows that model and delegates to
+        :func:`keyassort.formats.import_positions`.
+
+        Args:
+            path: XLSX or CSV history file.
+            column_name: Existing ``PositionColumnsSettings.NameIn``; the first
+                configured column when ``None``.  A project without columns
+                gets ``CPS_1`` so the legacy CLI path still works.
+            search_system: ``1`` Yandex / ``2`` Google; inferred from the
+                column's ``ColumnsSettings.ParamName`` when ``None``.
 
         Raises:
             KapError: If the file has no dated columns or the project is
                 read-only.
         """
-        rows = _read_rows(path)
-        if not rows:
-            raise KapError(f"position file {path} is empty")
-        header = [str(value or "").strip() for value in rows[0]]
-        phrase_index = next(
-            (index for index, value in enumerate(header) if value.casefold() in _PHRASE_HEADERS),
-            0,
-        )
-        date_columns = [
-            (index, value, _parse_header_date(value))
-            for index, value in enumerate(header)
-            if _parse_header_date(value)
-        ]
-        if not date_columns:
-            raise KapError(f"position file {path} has no dated position columns")
-        target_index = next(
-            (index for index, value in enumerate(header) if value.casefold() in _TARGET_HEADERS),
-            None,
-        )
-        relevant_index = next(
-            (index for index, value in enumerate(header) if value.casefold() in _RELEVANT_HEADERS),
-            None,
-        )
-        names = [name for _, name, _ in date_columns]
+        from .formats import import_positions
 
         conn = self._require_write()
-        phrases: dict[str, int] = {}
-        for row in conn.execute("SELECT Id, Phrase FROM Phrases"):
-            text = crypto.decrypt_cached(str(row["Phrase"] or "")).strip().casefold()
-            if text:
-                phrases.setdefault(text, int(row["Id"]))
-
-        inserted = 0
-        url_cache: dict[str, int] = {}
-        with db.transaction(conn):
-            self._ensure_schema(conn)
-            placeholders = ",".join("?" * len(names))
-            conn.execute(f"DELETE FROM Positions WHERE NameIn IN ({placeholders})", names)
-            for name in names:
-                # ponytail: TOP=100/ParsingType=0 inferred from the sample;
-                # refine when a project with configured columns is available.
-                conn.execute(
-                    "INSERT OR IGNORE INTO PositionColumnsSettings (NameIn, ParsingType, TOP) "
-                    "VALUES (?, 0, 100)",
-                    (name,),
+        self._ensure_schema(conn)
+        if column_name is None:
+            row = conn.execute(
+                "SELECT NameIn FROM PositionColumnsSettings ORDER BY NameIn LIMIT 1"
+            ).fetchone()
+            if row is not None:
+                column_name = str(row[0])
+            else:
+                column_name = "CPS_1"
+                self.add_column(
+                    PositionColumn(name=column_name, top=100),
+                    engine="yandex" if search_system == 1 else "google",
                 )
-            for row in rows[1:]:
-                phrase_id = phrases.get(_cell(row, phrase_index).casefold())
-                if phrase_id is None:
-                    continue
-                for index, name, iso_date in date_columns:
-                    value = _position_value(row[index] if index < len(row) else None)
-                    if value is None:
-                        continue
-                    conn.execute(
-                        "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems) "
-                        "VALUES (?, ?, ?, ?, 1)",
-                        (phrase_id, name, iso_date, value),
-                    )
-                    inserted += 1
-                target = _cell(row, target_index)
-                if target:
-                    url_id = self._url_id(conn, target, url_cache)
-                    conn.execute(
-                        "UPDATE Phrases SET TargetURLId = ? WHERE Id = ? "
-                        "AND (TargetURLId IS NULL OR TargetURLId <= 0)",
-                        (url_id, phrase_id),
-                    )
-                relevant = _cell(row, relevant_index)
-                if relevant:
-                    url_id = self._url_id(conn, relevant, url_cache)
-                    conn.execute(
-                        "DELETE FROM RelevantURL WHERE PhraseId = ? AND NameIn = '' "
-                        "AND SearchSystems = 1",
-                        (phrase_id,),
-                    )
-                    conn.execute(
-                        "INSERT INTO RelevantURL (PhraseId, NameIn, SearchSystems, URLID, Nps) "
-                        "VALUES (?, '', 1, ?, 0)",
-                        (phrase_id, url_id),
-                    )
-        return inserted
+        return import_positions(
+            self._project,
+            path,
+            column_name=column_name,
+            search_system=search_system,
+        )
+
+    def count_history(self, before: str | date) -> int:
+        """Count ``Positions`` rows that :meth:`prune_history` would delete.
+
+        The oracle dialog reports ``"{0} lines will be deleted."`` before the
+        confirmation, so the UI needs the same preview.  The comparison uses
+        the date part only, because stored rows may carry a midnight time.
+        """
+        cutoff = _parse_header_date(before)
+        if cutoff is None:
+            raise KapError(f"invalid position cutoff date {before!r}")
+        conn = self._connection()
+        if not db.table_exists(conn, "Positions"):
+            return 0
+        return int(
+            conn.execute(
+                "SELECT count(*) FROM Positions WHERE substr(Date, 1, 10) < ?",
+                (cutoff,),
+            ).fetchone()[0]
+        )
 
     def prune_history(self, before: str | date) -> int:
         """Delete position snapshots older than ``before`` (POS-08 pruning).
@@ -861,16 +977,14 @@ class PositionStore:
         if cutoff is None:
             raise KapError(f"invalid position cutoff date {before!r}")
         conn = self._require_write()
-        with db.transaction(conn):
-            self._ensure_schema(conn)
-            pending = conn.execute(
-                "SELECT count(*) FROM Positions WHERE Date < ?", (cutoff,)
-            ).fetchone()[0]
+        pending = self.count_history(cutoff)
         if not pending:
             return 0
         self._project.make_backup()
         with db.transaction(conn):
-            cursor = conn.execute("DELETE FROM Positions WHERE Date < ?", (cutoff,))
+            cursor = conn.execute(
+                "DELETE FROM Positions WHERE substr(Date, 1, 10) < ?", (cutoff,)
+            )
             return int(cursor.rowcount or 0)
 
     # ------------------------------------------------------------------
@@ -901,10 +1015,10 @@ class PositionStore:
     def relevant_url(self, phrase_id: int, column_name: str) -> str | None:
         """Return the relevant page stored for a phrase and column.
 
-        ``RelevantURL`` rows for the column are preferred; a row with an empty
-        ``NameIn`` (written by :meth:`import_history`) is the fallback.  When
-        neither exists, ``Phrases.idUrlRelevantPage_Y/G`` is used according to
-        the search system observed for the column (default Yandex).
+        ``RelevantURL`` rows for the column are preferred.  When none exists,
+        ``Phrases.idUrlRelevantPage_Y/G`` is used according to the search
+        system observed for the column (default Yandex).  Import does not
+        write ``RelevantURL``; only a live position check does.
         """
         conn = self._connection()
         if db.table_exists(conn, "RelevantURL"):
@@ -1045,7 +1159,7 @@ class PositionStore:
             names,
         ):
             points.setdefault(int(row["PhraseId"]), []).append(
-                (str(row["NameIn"]), str(row["Date"] or ""), _int(row["Value"]))
+                (str(row["NameIn"]), _iso_date(row["Date"]), _int(row["Value"]))
             )
 
         report_rows: list[dict[str, Any]] = []

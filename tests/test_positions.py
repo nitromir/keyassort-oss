@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from keyassort import KapError
+from keyassort.formats import FormatError
 from keyassort.kap import KapProject
 from keyassort.niche import NicheAnalysis
 from keyassort.positions import PositionColumn, PositionStore
@@ -128,26 +129,37 @@ def test_import_history_xlsx_vendor_shape(project: KapProject, tmp_path: Path) -
         ],
     )
     store = PositionStore(project)
-    assert store.import_history(source) == 3
+    assert store.import_history(source) == 5
 
     columns = {column.name: column for column in store.columns()}
-    assert set(columns) == {"05.05.2023", "04.05.2023"}
-    assert columns["05.05.2023"].top == 100
-    assert columns["05.05.2023"].parsing_type == 0
+    assert set(columns) == {"CPS_1"}
+    assert columns["CPS_1"].top == 100
+    assert columns["CPS_1"].parsing_type == 0
 
-    points = store.history(phrase_id, "05.05.2023")
-    assert [(p.date, p.value, p.search_system) for p in points] == [("2023-05-05", 13, 1)]
-    assert store.history(phrase_id, "04.05.2023")[0].value == 11
-    assert store.target_url(phrase_id, "05.05.2023") == "https://target.example/landing"
-    assert store.relevant_url(phrase_id, "05.05.2023") == "https://relevant.example/page"
+    points = store.history(phrase_id, "CPS_1")
+    assert [(p.date, p.value, p.search_system) for p in points] == [
+        ("2023-05-04", 11, 1),
+        ("2023-05-05", 13, 1),
+    ]
+    assert store.history(phrase_id, "CPS_1")[1].value == 13
+    # The reference wizard maps only the phrase and dated columns: the URL
+    # columns of the file are ignored and no RelevantURL/UrlsAll rows appear.
+    assert store.target_url(phrase_id, "CPS_1") is None
+    assert store.relevant_url(phrase_id, "CPS_1") is None
     target_id = project.connection.execute(
         "SELECT TargetURLId FROM Phrases WHERE Id = ?", (phrase_id,)
     ).fetchone()[0]
-    assert target_id > 0
+    assert target_id < 0
+    stored = project.connection.execute(
+        "SELECT Date FROM Positions WHERE PhraseId = ? ORDER BY Date LIMIT 1",
+        (phrase_id,),
+    ).fetchone()[0]
+    assert stored == "2023-05-04 00:00:00"
+    assert project.connection.execute("SELECT count(*) FROM RelevantURL").fetchone()[0] == 0
 
-    # Re-import refreshes the columns instead of duplicating points.
-    assert store.import_history(source) == 3
-    assert len(store.history(phrase_id, "05.05.2023")) == 1
+    # Re-import refreshes the same points instead of duplicating them.
+    assert store.import_history(source) == 5
+    assert len(store.history(phrase_id, "CPS_1")) == 2
 
 
 def test_import_history_csv_utf16_semicolon(project: KapProject, tmp_path: Path) -> None:
@@ -160,14 +172,14 @@ def test_import_history_csv_utf16_semicolon(project: KapProject, tmp_path: Path)
     source.write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))
     store = PositionStore(project)
     assert store.import_history(source) == 1
-    assert store.history(phrase_id, "07.06.2024")[0].value == 4
+    assert store.history(phrase_id, "CPS_1")[0].value == 4
 
 
 def test_import_history_requires_dated_columns(project: KapProject, tmp_path: Path) -> None:
     source = _vendor_xlsx(
         tmp_path / "plain.xlsx", ["Ключевое слово", "Теги"], [["crm demo", "tag"]]
     )
-    with pytest.raises(KapError):
+    with pytest.raises(FormatError):
         PositionStore(project).import_history(source)
 
 
@@ -184,10 +196,10 @@ def test_left_pane_history_is_stored_but_not_reported(
     )
     store = PositionStore(project)
     assert store.import_history(source) == 2
-    assert [p.value for p in store.history(cluster_phrase.phrase_id, "01.01.2024")] == [7]
+    assert [p.value for p in store.history(cluster_phrase.phrase_id, "CPS_1")] == [7, 4]
 
     report = tmp_path / "left-report.xlsx"
-    assert store.report(report, ["01.01.2024", "02.01.2024"]) == 0
+    assert store.report(report, ["CPS_1"]) == 0
 
 
 def test_report_vendor_shape_and_dynamics(project: KapProject, tmp_path: Path) -> None:
@@ -219,22 +231,23 @@ def test_report_vendor_shape_and_dynamics(project: KapProject, tmp_path: Path) -
     store = PositionStore(project)
     store.import_history(source)
     report = tmp_path / "report.xlsx"
-    assert store.report(report, ["05.05.2023", "04.05.2023"]) == 1
+    assert store.report(report, ["CPS_1"]) == 1
 
     workbook = openpyxl.load_workbook(report)
     try:
         sheet = workbook["История позиций"]
         header = [cell.value for cell in sheet[1]]
         assert header[:3] == ["Ключевое слово", "Теги", "Частотность"]
-        assert header[3:5] == ["05.05.2023", "04.05.2023"]
-        assert header[5:] == ["Целевой URL", "Релевантный URL", "Динамика"]
+        assert header[3:] == ["CPS_1", "Целевой URL", "Релевантный URL", "Динамика"]
         row = [cell.value for cell in sheet[2]]
         assert row[0] == "crm for agency"
         assert float(row[2]) == 100.0
-        assert (row[3], row[4]) == (13, 11)
-        assert row[5] == "https://target.example/landing"
-        assert row[6] == "https://relevant.example/page"
-        assert row[7] == 2  # latest minus earliest: the phrase dropped
+        assert row[3] == 13
+        # Import maps only the phrase and dated columns; URL cells of the file
+        # are not copied into the project.
+        assert row[4] in ("", None)
+        assert row[5] in ("", None)
+        assert row[6] == 2  # latest minus earliest: the phrase dropped
     finally:
         workbook.close()
 

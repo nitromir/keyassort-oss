@@ -90,6 +90,19 @@ def _confirm(question: str, assume_yes: bool) -> bool:
     return answer in ("y", "yes", "д", "да")
 
 
+def _confirm_clear(question: str) -> bool:
+    """Очистку разрешает только точный «Да».
+
+    Оракул: ``Import.CheckToClearLeftTab`` — bool из диалога
+    «Да (очистить вкладку) / Нет (добавить) / Отмена»
+    (docs/dotnet-dump.txt:35179, FALSIFICATION.md:168). Иной ввод и
+    не-интерактивный stdin — отказ, данные не трогаем.
+    """
+    if not sys.stdin.isatty():
+        return False
+    return input(f"{question} (введите «Да»): ") == "Да"
+
+
 def _open(args: argparse.Namespace, readonly: bool | None = None) -> KapProject:
     mode = bool(getattr(args, "readonly", False)) if readonly is None else readonly
     return KapProject(args.project, readonly=mode)
@@ -217,14 +230,24 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 
 def cmd_import(args: argparse.Namespace) -> int:
+    if args.clear and args.group is not None:
+        raise KapError("--clear clears the left tab; omit --group")
     with _open(args) as project:
+        if args.clear and not _confirm_clear(
+            "Очистить фразы левой вкладки перед импортом?"
+        ):
+            print("aborted")
+            return 1
         result = project.import_phrases(
             args.file,
             args.group,
             column=args.column,
             fmt=args.format,
             sheet=args.sheet,
+            clear=args.clear,
         )
+        if args.clear:
+            print("cleared the left tab")
         print(
             f"imported {result['added']} phrase(s), skipped {result['skipped']} duplicate(s)"
         )
@@ -1289,6 +1312,11 @@ def build_parser() -> argparse.ArgumentParser:
     imp.add_argument("--column", default="0", help="column index or header name")
     imp.add_argument("--format", default=None, help="csv, tsv or xlsx (default: by suffix)")
     imp.add_argument("--sheet", default=None, help="worksheet name for XLSX")
+    imp.add_argument(
+        "--clear",
+        action="store_true",
+        help="replace the left-tab phrases first (asks for exact «Да»)",
+    )
     imp.add_argument("-v", "--verbose", action="store_true")
     imp.set_defaults(func=cmd_import)
 

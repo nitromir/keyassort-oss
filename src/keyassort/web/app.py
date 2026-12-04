@@ -1991,6 +1991,60 @@ def create_app(
         request.app.state.kap_path = target
         return {"ok": True, "path": str(target)}
 
+    @app.post("/api/workspace/import/text", dependencies=writable)
+    def workspace_import_text(
+        request: Request, text: str = Form(""), clear: bool = Form(False)
+    ):
+        """Import a pasted phrase list into the left pane.
+
+        Mirrors ``frmImportFromBuffer``: one phrase per line, blank lines are
+        skipped, duplicates are reported instead of inserted twice.  ``clear``
+        is the oracle's «Да» (replace everything on the tab) and is only sent
+        after the user confirms the pre-import prompt.
+        """
+        lines = [line.strip() for line in text.splitlines()]
+        lines = [line for line in lines if line]
+        if not lines:
+            raise WebError("Список фраз пуст", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            result = _call(project.add_left_phrases, lines, clear=bool(clear))
+        return {"ok": True, **{k: result[k] for k in ("added", "skipped")}}
+
+    @app.post("/api/workspace/import/phrases", dependencies=writable)
+    def workspace_import_phrases(
+        request: Request,
+        path: str = Form(...),
+        encoding: str = Form("utf-8"),
+        clear: bool = Form(False),
+    ):
+        """Import a TXT/CSV/XLSX phrase file into the left pane.
+
+        The oracle asks for UTF-8 or Win-1251 before reading a TXT; the same
+        choice is passed here.  Relative paths resolve against the current
+        project directory, like «Открыть проект».
+        """
+        raw = path.strip().strip('"')
+        if not raw:
+            raise WebError("Укажите путь к файлу", 400)
+        target = Path(raw).expanduser()
+        if not target.is_absolute():
+            target = request.app.state.kap_path.parent / target
+        target = target.resolve()
+        if not target.is_file():
+            raise WebError(f"Файл не найден: {target}", 400)
+        if target.suffix.lower() not in (".txt", ".text", ".csv", ".tsv", ".xlsx"):
+            raise WebError("Ожидается TXT, CSV или XLSX", 400)
+        enc = "cp1251" if str(encoding).lower() in ("cp1251", "win-1251", "windows-1251") else "utf-8-sig"
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            result = _call(
+                project.import_phrases,
+                target,
+                None,
+                encoding=enc,
+                clear=bool(clear),
+            )
+        return {"ok": True, **{k: result[k] for k in ("added", "skipped")}}
+
     @app.post("/api/workspace/visibility", dependencies=writable)
     def workspace_visibility(
         request: Request,

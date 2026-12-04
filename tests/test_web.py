@@ -24,6 +24,7 @@ pytest.importorskip("fastapi.testclient", reason="fastapi test client is require
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from keyassort import crypto  # noqa: E402
 from keyassort.kap import KapProject  # noqa: E402
 from keyassort.web.app import _sort_nodes, create_app  # noqa: E402
 
@@ -2451,11 +2452,77 @@ def test_workspace_open_project_refused_when_readonly(
     assert "error" in response.json()
 
 
+def test_workspace_import_text_adds_left_phrases(
+    client: TestClient, project_path: Path
+) -> None:
+    """«Ручное добавление фраз» inserts a multiline list into the left pane."""
+    response = client.post(
+        "/api/workspace/import/text",
+        data={"text": "manual alpha\nmanual beta\n", "clear": "0"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["added"] == 2
+
+    with KapProject(str(project_path), readonly=True) as project:
+        rows = project.connection.execute(
+            "SELECT Id, Phrase FROM Phrases WHERE idTab = 1 ORDER BY Id DESC LIMIT 2"
+        ).fetchall()
+        texts = {crypto.decrypt(str(row[1])) for row in rows}
+        assert texts == {"manual alpha", "manual beta"}
+        ids = [int(row[0]) for row in rows]
+        marks = ",".join("?" * len(ids))
+        values = project.connection.execute(
+            f"SELECT COUNT(*) FROM ParValueImp WHERE ID IN ({marks})", ids
+        ).fetchone()[0]
+        assert values == 2
+        flags = project.connection.execute(
+            f"SELECT Cluster, Visible, idTab FROM Phrases WHERE Id IN ({marks})", ids
+        ).fetchall()
+        assert {tuple(row) for row in flags} == {(0, 1, 1)}
+
+
+def test_workspace_import_text_clear_replaces_left_phrases(
+    client: TestClient, project_path: Path
+) -> None:
+    response = client.post(
+        "/api/workspace/import/text",
+        data={"text": "only surviving phrase", "clear": "1"},
+    )
+    assert response.status_code == 200, response.text
+    with KapProject(str(project_path), readonly=True) as project:
+        left = project.connection.execute(
+            "SELECT Phrase FROM Phrases WHERE idTab = 1"
+        ).fetchall()
+        assert len(left) == 1
+        assert crypto.decrypt(str(left[0][0])) == "only surviving phrase"
+
+
+def test_workspace_import_phrases_file(
+    client: TestClient, project_path: Path, tmp_path: Path
+) -> None:
+    source = tmp_path / "phrases.txt"
+    source.write_text("file alpha\nfile beta\n", encoding="utf-8")
+    response = client.post(
+        "/api/workspace/import/phrases",
+        data={"path": str(source), "encoding": "utf-8", "clear": "0"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["added"] == 2
+    with KapProject(str(project_path), readonly=True) as project:
+        rows = project.connection.execute(
+            "SELECT Phrase FROM Phrases WHERE idTab = 1 ORDER BY Id DESC LIMIT 2"
+        ).fetchall()
+        assert {crypto.decrypt(str(row[0])) for row in rows} == {"file alpha", "file beta"}
+
+
 def test_workspace_dead_controls_removed_and_add_phrase_dialog(client: TestClient) -> None:
     body = client.get("/").text
     assert "data-columns-mode" not in body
     assert 'data-modal="add-phrase"' in body
-    assert "data-add-phrase-group" in body
+    assert "data-add-phrase-text" in body
+    assert 'data-modal="import-mode"' in body
+    assert 'data-modal="import-text"' in body
+    assert 'data-action="import-phrases"' in body
 
 
 def test_workspace_autocheck_ui_controls(client: TestClient) -> None:

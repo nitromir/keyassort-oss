@@ -2190,13 +2190,18 @@ class KapProject:
             result = self.add_phrases(group_id, phrases)
             return int(result["added"])
 
-    def add_left_phrases(self, texts: Iterable[str]) -> dict[str, Any]:
+    def add_left_phrases(self, texts: Iterable[str], *, clear: bool = False) -> dict[str, Any]:
         """Import phrases into the left pane (unclustered bucket).
 
         The reference ``Файл → Импорт → Список фраз`` writes only ``Phrases``
         and ``ParValueImp``: ``Cluster = 0`` (unclustered), ``Visible = 1``,
         ``idTab = 1``, ``SortOrder`` 1..N and no ``ResTable`` leaf
         (``oracle-filled.kap``, 3 imported phrases).
+
+        Args:
+            texts: Phrase lines; blank lines are ignored.
+            clear: Delete every phrase of the active left tab first (the
+                oracle's «Да» answer in the pre-import prompt).
 
         Returns:
             ``{"added": n, "added_row_ids": [...], "skipped": n,
@@ -2211,6 +2216,18 @@ class KapProject:
             added: list[int] = []
             skipped: list[str] = []
             with transaction(conn):
+                if clear:
+                    ids = [
+                        int(row[0])
+                        for row in conn.execute(
+                            "SELECT Id FROM Phrases WHERE idTab = 1"
+                        ).fetchall()
+                    ]
+                    self._purge_phrases(ids)
+                    existing = {
+                        crypto.decrypt_cached(str(row[0]))
+                        for row in conn.execute("SELECT Phrase FROM Phrases")
+                    }
                 for raw in texts:
                     clean = (raw or "").strip()
                     if not clean:
@@ -2260,8 +2277,11 @@ class KapProject:
         column: str | int = 0,
         fmt: str | None = None,
         sheet: str | None = None,
+        *,
+        encoding: str = "utf-8-sig",
+        clear: bool = False,
     ) -> dict[str, Any]:
-        """Import phrases from CSV or XLSX and return a detailed summary.
+        """Import phrases from TXT/CSV/XLSX and return a detailed summary.
 
         Args:
             path: Source file.
@@ -2269,14 +2289,18 @@ class KapProject:
                 imports into the left pane (``add_left_phrases``), matching
                 ``Файл → Импорт → Список фраз``.
             column: Column index or header name holding the phrase text.
-            fmt: ``csv``/``tsv``/``xlsx`` override (default: by suffix).
+            fmt: ``csv``/``tsv``/``txt``/``xlsx`` override (default: by suffix).
             sheet: Worksheet name for XLSX.
+            encoding: Text encoding for TXT/CSV (oracle asks UTF-8/Win-1251).
+            clear: Replace the phrases of the active left tab first.
         """
         with self._lock:
             self._require_write()
-            phrases = importer.read_phrases(path, column=column, fmt=fmt, sheet=sheet)
+            phrases = importer.read_phrases(
+                path, column=column, fmt=fmt, sheet=sheet, encoding=encoding
+            )
             if group_id is None:
-                return self.add_left_phrases(phrases)
+                return self.add_left_phrases(phrases, clear=clear)
             return self.add_phrases(int(group_id), phrases)
 
     # ------------------------------------------------------------------

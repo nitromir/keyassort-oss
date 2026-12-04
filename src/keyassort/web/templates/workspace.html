@@ -26,7 +26,7 @@
           <div class="ka-menu-list" role="menu">
             <button type="button" role="menuitem" disabled data-tip="Импорт xlsx/csv выполняется через CLI">Файл с параметрами (*.xlsx, *.csv)</button>
             <button type="button" role="menuitem" disabled data-tip="Импорт xlsx/csv выполняется через CLI">С данными о поисковой выдаче (*.xlsx, *.csv)</button>
-            <button type="button" role="menuitem" disabled data-tip="Импорт txt выполняется через CLI">Список фраз (*.txt)</button>
+            <button type="button" role="menuitem" data-action="import-phrases">Список фраз (*.txt)</button>
             <button type="button" role="menuitem" data-action="add-phrase">Ручное добавление фраз</button>
             <button type="button" role="menuitem" disabled data-tip="Импорт .kc4 выполняется через CLI">Импорт проекта Key Collector 4 (*.kc4)</button>
             <button type="button" role="menuitem" disabled data-tip="Объединение проектов выполняется через CLI">Объединение проектов KeyAssort 3.0 (*.kap)</button>
@@ -436,21 +436,71 @@
     </div>
   </div>
 
+  <div class="ka-overlay" data-modal="import-mode" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-import-mode-title">
+      <div class="ka-dialog-head"><span id="ka-import-mode-title">Внимание!</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <p class="ka-hint" data-import-mode-text></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-import-mode="replace">Да</button>
+        <button type="button" class="ka-btn" data-import-mode="append">Нет</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-close>Отмена</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="import-text" hidden>
+    <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-import-text-title">
+      <div class="ka-dialog-head"><span id="ka-import-text-title">Импорт списка из буфера обмена</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <label>Фразы, по одной на строку
+          <textarea data-import-text rows="12" spellcheck="false"></textarea>
+        </label>
+        <p class="ka-hint" data-import-text-hint></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Отмена</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="import-text">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="import-phrases-file" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-import-phrases-title">
+      <div class="ka-dialog-head"><span id="ka-import-phrases-title">Импорт списка фраз</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <label>Путь к файлу (*.txt, *.csv, *.xlsx)
+          <input type="text" data-import-phrases-path autocomplete="off" placeholder="C:\Проекты\фразы.txt">
+        </label>
+        <label>Кодировка
+          <select data-import-phrases-encoding>
+            <option value="utf-8">UTF-8</option>
+            <option value="cp1251">Win-1251</option>
+          </select>
+        </label>
+        <p class="ka-hint">Относительный путь считается от папки текущего проекта.</p>
+        <p class="ka-hint" data-import-phrases-result></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Отмена</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="import-phrases">OK</button>
+      </div>
+    </div>
+  </div>
+
   <div class="ka-overlay" data-modal="add-phrase" hidden>
     <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-add-phrase-title">
-      <div class="ka-dialog-head"><span id="ka-add-phrase-title">Новая фраза</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-head"><span id="ka-add-phrase-title">Импорт списка из буфера обмена</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
-        <label>Группа
-          <select data-add-phrase-group></select>
-        </label>
-        <label>Ключевая фраза
-          <input type="text" data-add-phrase-text autocomplete="off">
+        <label>Фразы, по одной на строку
+          <textarea data-add-phrase-text rows="12" spellcheck="false"></textarea>
         </label>
         <p class="ka-hint" data-add-phrase-hint></p>
       </div>
       <div class="ka-dialog-foot">
         <button type="button" class="ka-btn" data-close>Отмена</button>
-        <button type="button" class="ka-btn ka-btn-primary" data-confirm="add-phrase">Добавить</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="add-phrase">OK</button>
       </div>
     </div>
   </div>

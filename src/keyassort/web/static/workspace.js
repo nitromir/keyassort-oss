@@ -16,7 +16,7 @@
     "cluster", "new-group", "rename", "delete", "remove", "add-phrase",
     "visibility", "color", "move", "save-columns", "settings", "clear-urls",
     "collect", "replace", "export-list", "autocheck-run", "new-project",
-    "open-project"
+    "open-project", "import-phrases"
   ];
   var PALETTE = [
     "#fde2e2", "#fcefd2", "#fbf7c9", "#ddf3d8",
@@ -100,6 +100,9 @@
     busy: false,
     controllers: {},
     hidden: localStorage.getItem("ka.hidden") === "1",
+    importKind: "text",
+    importClear: false,
+    addPhraseGroup: 0,
     exportList: [],
     palette: loadPalette(),
     settings: loadSettings(),
@@ -1523,41 +1526,129 @@
     return groups;
   }
 
-  function openAddPhrase(groupId) {
-    var select = qs("[data-add-phrase-group]");
-    var groups = groupOptions("results");
-    select.textContent = "";
-    groups.forEach(function (group) {
-      var option = el("option", "", "  ".repeat(Math.min(group.depth, 6)) + group.name);
-      option.value = String(group.id);
-      select.appendChild(option);
-    });
-    if (groupId && groups.some(function (group) { return group.id === Number(groupId); })) {
-      select.value = String(groupId);
+  function startImport(kind) {
+    state.importKind = kind;
+    state.importClear = false;
+    var overlay = qs('[data-modal="import-mode"]');
+    var text = kind === "phrases"
+      ? "При нажатии «да» все фразы на вкладке будут безвозвратно удалены из проекта и заменены новыми. При нажатии «нет» новые фразы будут добавлены к существующим."
+      : "При нажатии «да» все фразы на вкладке будут безвозвратно удалены из проекта и заменены новыми. При нажатии «нет» новые фразы будут добавлены к существующим.";
+    qs("[data-import-mode-text]", overlay).textContent = text;
+    openModal("import-mode");
+  }
+
+  function chooseImportMode(mode) {
+    state.importClear = mode === "replace";
+    var overlay = qs('[data-modal="import-mode"]');
+    overlay.hidden = true;
+    if (state.importKind === "phrases") {
+      var file = qs('[data-modal="import-phrases-file"]');
+      qs("[data-import-phrases-path]", file).value = "";
+      qs("[data-import-phrases-result]", file).textContent = "";
+      openModal("import-phrases-file");
+      setTimeout(function () { qs("[data-import-phrases-path]", file).focus(); }, 0);
+    } else {
+      var text = qs('[data-modal="import-text"]');
+      qs("[data-import-text]", text).value = "";
+      qs("[data-import-text-hint]", text).textContent = "";
+      openModal("import-text");
+      setTimeout(function () { qs("[data-import-text]", text).focus(); }, 0);
     }
-    var input = qs("[data-add-phrase-text]");
+  }
+
+  async function runImportText() {
+    var overlay = qs('[data-modal="import-text"]');
+    var area = qs("[data-import-text]", overlay);
+    var hint = qs("[data-import-text-hint]", overlay);
+    var lines = area.value.split(/\r?\n/).map(function (line) { return line.trim(); })
+      .filter(function (line) { return line; });
+    if (!lines.length) {
+      hint.textContent = "Список фраз пуст.";
+      hint.style.color = "#a5342a";
+      area.focus();
+      return;
+    }
+    var button = qs('[data-confirm="import-text"]', overlay);
+    button.disabled = true;
+    try {
+      var payload = await api("/api/workspace/import/text", {
+        method: "POST",
+        body: formData({ text: lines.join("\n"), clear: state.importClear ? "1" : "0" })
+      });
+      overlay.hidden = true;
+      setStatus("Добавлено фраз: " + payload.added +
+        (payload.skipped ? ", пропущено: " + payload.skipped : ""));
+      await loadTree("clusters");
+      renderTab("clusters");
+    } catch (err) {
+      hint.textContent = err.message;
+      hint.style.color = "#a5342a";
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function runImportPhrases() {
+    var overlay = qs('[data-modal="import-phrases-file"]');
+    var input = qs("[data-import-phrases-path]", overlay);
+    var hint = qs("[data-import-phrases-result]", overlay);
+    var path = input.value.trim();
+    if (!path) {
+      hint.textContent = "Укажите путь к файлу.";
+      hint.style.color = "#a5342a";
+      input.focus();
+      return;
+    }
+    var button = qs('[data-confirm="import-phrases"]', overlay);
+    button.disabled = true;
+    try {
+      var payload = await api("/api/workspace/import/phrases", {
+        method: "POST",
+        body: formData({
+          path: path,
+          encoding: qs("[data-import-phrases-encoding]", overlay).value,
+          clear: state.importClear ? "1" : "0"
+        })
+      });
+      overlay.hidden = true;
+      setStatus("Добавлено фраз: " + payload.added +
+        (payload.skipped ? ", пропущено: " + payload.skipped : ""));
+      await loadTree("clusters");
+      renderTab("clusters");
+    } catch (err) {
+      hint.textContent = err.message;
+      hint.style.color = "#a5342a";
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function openAddPhrase(groupId) {
+    state.addPhraseGroup = Number(groupId || 0);
+    var overlay = qs('[data-modal="add-phrase"]');
+    var input = qs("[data-add-phrase-text]", overlay);
+    var hint = qs("[data-add-phrase-hint]", overlay);
     input.value = "";
-    var hint = qs("[data-add-phrase-hint]");
-    hint.textContent = groups.length ? "" : "В правой части нет групп: создайте группу.";
+    hint.textContent = state.addPhraseGroup ? "" : "Выберите группу в правой части.";
     hint.style.color = "";
     openModal("add-phrase");
-    input.focus();
+    setTimeout(function () { input.focus(); }, 0);
   }
 
   async function runAddPhraseDialog() {
     var overlay = qs('[data-modal="add-phrase"]');
-    var select = qs("[data-add-phrase-group]", overlay);
     var input = qs("[data-add-phrase-text]", overlay);
     var hint = qs("[data-add-phrase-hint]", overlay);
-    var groupId = Number(select.value || 0);
-    var text = input.value.trim();
+    var groupId = state.addPhraseGroup;
+    var lines = input.value.split(/\r?\n/).map(function (line) { return line.trim(); })
+      .filter(function (line) { return line; });
     if (!groupId) {
       hint.textContent = "Выберите группу.";
       hint.style.color = "#a5342a";
       return;
     }
-    if (!text) {
-      hint.textContent = "Введите фразу.";
+    if (!lines.length) {
+      hint.textContent = "Введите фразы.";
       hint.style.color = "#a5342a";
       input.focus();
       return;
@@ -1565,15 +1656,19 @@
     var button = qs('[data-confirm="add-phrase"]', overlay);
     button.disabled = true;
     try {
-      await api("/api/workspace/phrases", {
-        method: "POST",
-        body: formData({
-          group_id: groupId, text: text,
-          tab_id: state.tabs.results.tabId || ""
-        })
-      });
+      var added = 0;
+      for (var i = 0; i < lines.length; i += 1) {
+        await api("/api/workspace/phrases", {
+          method: "POST",
+          body: formData({
+            group_id: groupId, text: lines[i],
+            tab_id: state.tabs.results.tabId || ""
+          })
+        });
+        added += 1;
+      }
       overlay.hidden = true;
-      setStatus("Фраза добавлена: " + text);
+      setStatus("Добавлено фраз: " + added);
       await loadTree("results");
       expandPath("results", groupId);
       renderTab("results");
@@ -2149,6 +2244,17 @@
     qsa('[data-confirm="add-phrase"]').forEach(function (button) {
       button.addEventListener("click", runAddPhraseDialog);
     });
+    qsa('[data-confirm="import-text"]').forEach(function (button) {
+      button.addEventListener("click", runImportText);
+    });
+    qsa('[data-confirm="import-phrases"]').forEach(function (button) {
+      button.addEventListener("click", runImportPhrases);
+    });
+    qsa("[data-import-mode]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        chooseImportMode(button.getAttribute("data-import-mode"));
+      });
+    });
     qsa('[data-confirm="new-project"]').forEach(function (button) {
       button.addEventListener("click", runNewProjectDialog);
     });
@@ -2167,12 +2273,16 @@
         if (event.key === "Enter") { event.preventDefault(); runNewProjectDialog(); }
       });
     }
-    var addPhraseInput = qs("[data-add-phrase-text]");
-    if (addPhraseInput) {
-      addPhraseInput.addEventListener("keydown", function (event) {
-        if (event.key === "Enter") { event.preventDefault(); runAddPhraseDialog(); }
+    [qs("[data-add-phrase-text]"), qs("[data-import-text]")].forEach(function (area) {
+      if (!area) return;
+      area.addEventListener("keydown", function (event) {
+        if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+          event.preventDefault();
+          if (area.hasAttribute("data-import-text")) runImportText();
+          else runAddPhraseDialog();
+        }
       });
-    }
+    });
 
     document.addEventListener("keydown", function (event) {
       if (event.key === "Escape") {
@@ -2229,10 +2339,8 @@
     registerAction("visibility", function () { toggleVisibility(); });
     registerAction("add-export", function () { addToExport(); });
     registerAction("export-list", function () { downloadExportList(); });
-    registerAction("add-phrase", function () {
-      var group = selectedEntries("group")[0];
-      openAddPhrase(group && group.tab === "results" ? Number(group.id) : 0);
-    });
+    registerAction("add-phrase", function () { startImport("text"); });
+    registerAction("import-phrases", function () { startImport("phrases"); });
     registerAction("expand-all", function (source) { expandAll((source && source.dataset.pane) || currentTab()); });
     registerAction("collapse-all", function (source) { collapseAll((source && source.dataset.pane) || currentTab()); });
     registerAction("filter", function (source) { applyFilter(source.dataset.pane); });

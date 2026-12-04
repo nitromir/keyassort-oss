@@ -345,4 +345,4 @@ def test_cluster_sentinel_is_protected(kap_path: Path) -> None:
     with KapProject(kap_path) as project:
         with pytest.raises(KapError):
             project.delete_group(-1, tab="clusters")
-        assert project.group(-1, tab="clusters").name == "Все кластеры"
+        assert project.group(-1, tab="clusters").name == "НЕ СГРУППИРОВАНО"

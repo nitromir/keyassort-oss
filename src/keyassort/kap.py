@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
-from . import crypto, db, exporter, importer, languages
+from . import crypto, db, exporter, importer, languages, project_seed
 from .db import (
     CLUSTER_TAB,
     CLUSTER_TAB_ID,
@@ -111,6 +111,85 @@ class KapProject:
         ...         print(group.name, group.phrase_count)
     """
 
+    @classmethod
+    def create(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        overwrite: bool = False,
+    ) -> "KapProject":
+        """Create a new vendor-compatible ``.kap`` project and open it.
+
+        The database is built from the full vendor schema (21 tables, 17
+        indexes) plus the seed rows a fresh KeyAssort project contains:
+        ``Properties`` (45 rows), ``ColumnsSettings`` (15),
+        ``ColumnsSettingsByTabs`` (15 × 2 tabs), two ``Tabs``, the
+        ``НЕ СГРУППИРОВАНО`` sentinel cluster and the empty-URL placeholder
+        (``UrlsAll.id = 18``, ``ListUrls``).
+
+        Args:
+            path: Destination ``.kap`` path; parent directories are created.
+            overwrite: Replace an existing file.  Without it an existing path
+                raises :class:`KapError` instead of being touched.
+
+        Raises:
+            KapError: If the target exists and ``overwrite`` is false.
+        """
+        target = Path(path).expanduser().resolve()
+        if target.exists():
+            if not overwrite:
+                raise KapError(f"project already exists: {target}")
+            target.unlink()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        schema_sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+        conn = sqlite3.connect(str(target))
+        try:
+            conn.executescript(schema_sql)
+            conn.executemany(
+                "INSERT INTO Properties (PropertyName, PropertyValue, Description) "
+                "VALUES (?, ?, ?)",
+                project_seed.PROPERTIES,
+            )
+            conn.executemany(
+                "INSERT INTO ColumnsSettings (ParamName, ParamType, NameIn, ParamNameNew, "
+                "GrOper, prImp, WSType, Position, Visible, ColumnType) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                project_seed.COLUMNS_SETTINGS,
+            )
+            conn.executemany(
+                "INSERT INTO ColumnsSettingsByTabs (IdTab, NameIn, Visible, Position, "
+                "AdvancedColumnMode) VALUES (?, ?, ?, ?, ?)",
+                project_seed.COLUMNS_SETTINGS_BY_TABS,
+            )
+            conn.executemany(
+                "INSERT INTO Tabs (id, Name, TypeTab, URLforClustering, Disabled, Position) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                project_seed.TABS,
+            )
+            conn.execute(
+                "INSERT INTO Clusters (Id, ParentID, Name, Visible, BackColor, PhraseID, "
+                "Disabled, idUrlSite, idTab, StrongClustering, SortOrder) "
+                "VALUES (-1, 0, ?, 1, -1, 0, 0, -1, 1, 0, 1)",
+                (crypto.encrypt("НЕ СГРУППИРОВАНО"),),
+            )
+            conn.execute(
+                "INSERT INTO UrlsAll (id, url, host, LocalPath, Protocol) "
+                "VALUES (?, '', '', '', '')",
+                (project_seed.EMPTY_URL_ID,),
+            )
+            conn.execute(
+                "INSERT INTO ListUrls (id_url) VALUES (?)",
+                (project_seed.EMPTY_URL_ID,),
+            )
+            conn.commit()
+        except BaseException:
+            conn.close()
+            with contextlib.suppress(OSError):
+                target.unlink()
+            raise
+        conn.close()
+        return cls(target)
+
     def __init__(self, path: str | os.PathLike[str], readonly: bool = False) -> None:
         self.path = Path(path).expanduser().resolve()
         self.readonly = bool(readonly)
@@ -139,9 +218,6 @@ class KapProject:
                 if name.startswith(_PARAM_PREFIX)
             ]
             self._tables: set[str] | None = None
-            if not self.readonly:
-                # Additive, idempotent and required for a linear import path.
-                db.ensure_performance_indexes(self._conn)
         except Exception:
             self._conn.close()
             self._closed = True

@@ -209,7 +209,7 @@ def build_project(path: str | Path) -> Path:
         conn.execute(
             "INSERT INTO Clusters (Id, ParentID, Name, Visible, idTab, SortOrder) "
             "VALUES (-1, 0, ?, 1, 1, 1)",
-            (encrypt("Все кластеры"),),
+            (encrypt("НЕ СГРУППИРОВАНО"),),
         )
         for index, name in enumerate(("купить", "заказать"), start=1):
             conn.execute(

@@ -71,9 +71,10 @@ REQUIRED_TABLES: tuple[str, ...] = (
 #: the import path goes from 4.4 to ~13,000 rows/s at 500k phrases.
 #:
 #: The ``ka_`` prefix keeps them distinguishable from KeyAssort's own indexes
-#: (``idxParID``, ``ind_cluster``, ...).  They are ordinary SQLite objects and
-#: change no data, so a vendor file stays readable; ``CREATE INDEX IF NOT
-#: EXISTS`` makes creation idempotent and safe to repeat on every open.
+#: (``idxParID``, ``ind_cluster``, ...).  They are **not** created on open:
+#: writing them into a vendor file changes its ``sqlite_master`` and breaks
+#: byte-level parity.  Call :func:`ensure_performance_indexes` explicitly for
+#: bulk imports when throughput matters more than a vendor-identical file.
 PERFORMANCE_INDEXES: tuple[tuple[str, str, str], ...] = (
     ("ka_phrases_phrase", "Phrases", "Phrase"),
     ("ka_phrases_cluster_sort", "Phrases", "Cluster, SortOrder"),
@@ -207,9 +208,10 @@ def missing_tables(conn: sqlite3.Connection, required: Sequence[str] = REQUIRED_
 def ensure_performance_indexes(conn: sqlite3.Connection) -> list[str]:
     """Create the additive :data:`PERFORMANCE_INDEXES` that are still missing.
 
-    Called on read/write opens only; read-only connections must not write to
-    the file.  Each index is created with ``IF NOT EXISTS``, so the call is
-    idempotent and cheap once the indexes exist.
+    Explicit opt-in: :class:`~keyassort.kap.KapProject` no longer calls this on
+    open, because the extra ``ka_*`` indexes change a vendor file's
+    ``sqlite_master``.  Bulk import paths may call it themselves.  Each index
+    is created with ``IF NOT EXISTS``, so the call is idempotent.
 
     Args:
         conn: Writable connection to a ``.kap`` database.

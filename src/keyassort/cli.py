@@ -127,6 +127,13 @@ def _resolve_phrase_id(
 # ----------------------------------------------------------------------
 # commands
 # ----------------------------------------------------------------------
+def cmd_new(args: argparse.Namespace) -> int:
+    """Create a vendor-compatible empty project."""
+    KapProject.create(args.project, overwrite=bool(args.force)).close()
+    print(f"created: {args.project}")
+    return 0
+
+
 def cmd_info(args: argparse.Namespace) -> int:
     with _open(args, readonly=True) as project:
         info = project.info()
@@ -1208,6 +1215,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"keyassort-oss {__version__}")
     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    new = subparsers.add_parser("new", help="create a new empty project")
+    new.add_argument("project")
+    new.add_argument("--force", action="store_true", help="replace an existing file")
+    new.set_defaults(func=cmd_new)
 
     info = subparsers.add_parser("info", help="project summary")
     info.add_argument("project")

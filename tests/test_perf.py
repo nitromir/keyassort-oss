@@ -85,9 +85,13 @@ def _build_seeded_project(path: Path, count: int) -> Path:
 # ---------------------------------------------------------------------------
 # indexes
 # ---------------------------------------------------------------------------
-def test_performance_indexes_created_on_write_open(kap_path: Path) -> None:
+def test_performance_indexes_are_explicit_opt_in(kap_path: Path) -> None:
     with KapProject(kap_path) as project:
         conn = project.connection
+        # Opening must not add ka_* objects: vendor files stay byte-identical.
+        assert not PERF_INDEX_NAMES & _index_names(project)
+        created = db.ensure_performance_indexes(conn)
+        assert set(created) == PERF_INDEX_NAMES
         names = _index_names(project)
         for name, _table, columns in db.PERFORMANCE_INDEXES:
             assert name in names
@@ -105,6 +109,8 @@ def test_readonly_open_does_not_create_indexes(tmp_path: Path) -> None:
     with KapProject(path, readonly=True) as project:
         assert not PERF_INDEX_NAMES & _index_names(project)
     with KapProject(path) as project:
+        assert not PERF_INDEX_NAMES & _index_names(project)
+        db.ensure_performance_indexes(project.connection)
         assert PERF_INDEX_NAMES <= _index_names(project)
 
 
@@ -215,6 +221,7 @@ def test_xlsx_export_uses_write_only_mode(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 def test_real_project_copy_keeps_integrity(real_kap_path: Path) -> None:
     with KapProject(real_kap_path) as project:
+        db.ensure_performance_indexes(project.connection)
         assert PERF_INDEX_NAMES <= _index_names(project)
         report = project.validate()
         assert report["integrity_check"] == "ok"

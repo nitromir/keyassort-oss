@@ -51,7 +51,7 @@ def test_tree_returns_hierarchy(project: KapProject) -> None:
 def test_tree_clusters(project: KapProject) -> None:
     roots = project.tree(tab="clusters")
     names = [root.name for root in roots]
-    assert "Все кластеры" in names
+    assert "НЕ СГРУППИРОВАНО" in names
     assert {"купить", "заказать"}.issubset(set(names))
 
 

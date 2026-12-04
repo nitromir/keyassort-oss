@@ -48,6 +48,34 @@ def test_create_group_top_level_and_errors(project: KapProject) -> None:
         project.create_group("orphan", parent_id=999_999)
 
 
+def test_import_phrases_without_group_goes_left(kap_path: Path, tmp_path: Path) -> None:
+    source = tmp_path / "phrases.txt"
+    source.write_text("alpha\nbeta\n", encoding="utf-8")
+    with KapProject(kap_path) as project:
+        leaves_before = project.connection.execute(
+            "SELECT count(*) FROM ResTable WHERE isGroup = 0"
+        ).fetchone()[0]
+        result = project.import_phrases(source)
+        assert result["added"] == 2
+        rows = _raw(
+            project,
+            "SELECT Cluster, Visible, idTab, SortOrder, Phrase FROM Phrases "
+            "WHERE Cluster = 0 ORDER BY SortOrder",
+        )
+        assert [
+            (int(row["Cluster"]), int(row["Visible"]), int(row["idTab"])) for row in rows
+        ] == [(0, 1, 1), (0, 1, 1)]
+        assert [crypto.decrypt(row["Phrase"]) for row in rows] == ["alpha", "beta"]
+        # The reference phrase-list import does not touch ResTable.
+        assert project.connection.execute(
+            "SELECT count(*) FROM ResTable WHERE isGroup = 0"
+        ).fetchone()[0] == leaves_before
+        assert project.connection.execute(
+            "SELECT count(*) FROM ParValueImp p JOIN Phrases ph ON ph.Id = p.ID "
+            "WHERE ph.Cluster = 0"
+        ).fetchone()[0] == 2
+
+
 def test_rename_group(project: KapProject) -> None:
     group_id = _group_id(project, "agency")
     project.rename_group(group_id, "агентство")

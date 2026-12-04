@@ -1264,7 +1264,12 @@ def build_parser() -> argparse.ArgumentParser:
     imp = subparsers.add_parser("import", help="import phrases from CSV or XLSX")
     imp.add_argument("project")
     imp.add_argument("file")
-    imp.add_argument("--group", type=int, required=True)
+    imp.add_argument(
+        "--group",
+        type=int,
+        default=None,
+        help="right-pane group id; omit to import into the left pane",
+    )
     imp.add_argument("--column", default="0", help="column index or header name")
     imp.add_argument("--format", default=None, help="csv, tsv or xlsx (default: by suffix)")
     imp.add_argument("--sheet", default=None, help="worksheet name for XLSX")

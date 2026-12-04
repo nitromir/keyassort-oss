@@ -2190,19 +2190,94 @@ class KapProject:
             result = self.add_phrases(group_id, phrases)
             return int(result["added"])
 
+    def add_left_phrases(self, texts: Iterable[str]) -> dict[str, Any]:
+        """Import phrases into the left pane (unclustered bucket).
+
+        The reference ``Файл → Импорт → Список фраз`` writes only ``Phrases``
+        and ``ParValueImp``: ``Cluster = 0`` (unclustered), ``Visible = 1``,
+        ``idTab = 1``, ``SortOrder`` 1..N and no ``ResTable`` leaf
+        (``oracle-filled.kap``, 3 imported phrases).
+
+        Returns:
+            ``{"added": n, "added_row_ids": [...], "skipped": n,
+            "skipped_texts": [...]}``, like :meth:`add_phrases`.
+        """
+        with self._lock:
+            conn = self._require_write()
+            existing = {
+                crypto.decrypt_cached(str(row[0]))
+                for row in conn.execute("SELECT Phrase FROM Phrases")
+            }
+            added: list[int] = []
+            skipped: list[str] = []
+            with transaction(conn):
+                for raw in texts:
+                    clean = (raw or "").strip()
+                    if not clean:
+                        continue
+                    if clean in existing:
+                        skipped.append(clean)
+                        continue
+                    encrypted = crypto.encrypt(clean)
+                    next_id = (
+                        int(
+                            conn.execute("SELECT COALESCE(MAX(Id), 0) FROM Phrases").fetchone()[0]
+                        )
+                        + 1
+                    )
+                    sort_order = (
+                        int(
+                            conn.execute(
+                                "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases "
+                                "WHERE Cluster = 0"
+                            ).fetchone()[0]
+                        )
+                        + 1
+                    )
+                    conn.execute(
+                        "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, "
+                        "BackColor, Disabled, idTab, SortOrder) "
+                        "VALUES (?, ?, 0, 1, 0, -1, 0, 1, ?)",
+                        (next_id, encrypted, sort_order),
+                    )
+                    conn.execute(
+                        "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
+                        (next_id, encrypted),
+                    )
+                    existing.add(clean)
+                    added.append(next_id)
+            return {
+                "added": len(added),
+                "added_row_ids": added,
+                "skipped": len(skipped),
+                "skipped_texts": skipped[:50],
+            }
+
     def import_phrases(
         self,
         path: str | os.PathLike[str],
-        group_id: int,
+        group_id: int | None = None,
         column: str | int = 0,
         fmt: str | None = None,
         sheet: str | None = None,
     ) -> dict[str, Any]:
-        """Import phrases from CSV or XLSX and return a detailed summary."""
+        """Import phrases from CSV or XLSX and return a detailed summary.
+
+        Args:
+            path: Source file.
+            group_id: Right-pane group to receive the phrases; ``None``
+                imports into the left pane (``add_left_phrases``), matching
+                ``Файл → Импорт → Список фраз``.
+            column: Column index or header name holding the phrase text.
+            fmt: ``csv``/``tsv``/``xlsx`` override (default: by suffix).
+            sheet: Worksheet name for XLSX.
+        """
         with self._lock:
             self._require_write()
             phrases = importer.read_phrases(path, column=column, fmt=fmt, sheet=sheet)
-            return self.add_phrases(group_id, phrases)
+            if group_id is None:
+                return self.add_left_phrases(phrases)
+            return self.add_phrases(int(group_id), phrases)
 
     # ------------------------------------------------------------------
     # languages

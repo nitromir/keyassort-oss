@@ -250,6 +250,45 @@ together with the text/word-count filter, so a page reload keeps the view.
 - [x] `Лог` reads the project `Log` table; `Проверка позиций` shows the
       position columns and row count.
 
+## Parity wave fix-parity-tails (2026-12-05)
+
+Сводка закрытых P0/P1-хвостов (change `openspec/changes/fix-parity-tails`):
+
+- **Позиции**: диалог проверки — мультивыбор столбцов + область `left/right/both`,
+  движок из `PositionColumnsSettings.ParsingType` (enum `Google=0, Yandex=1,
+  YandexXML=2`); одна строка `Positions` на (фраза, столбец, дата); импорт
+  пишет только `Positions` в существующий `NameIn` (`CPS_*`), `URLID NULL`,
+  свободное имя отменено; новые колонки регистрируются в
+  `ColumnsSettings`/`ColumnsSettingsByTabs` (`G()`/`Y()`, `ColumnType=3`);
+  prune — GET-счётчик «будет удалено N строк» + `confirm=1`, граница строго `<`.
+- **Find&Replace**: modeless-окно (фон пропускает клики), клик строки
+  подсвечивает и скроллит строку в панели, «Текущая вкладка» фиксируется на
+  старте поиска, `Visible=0` не участвуют; «удалить» — hard DELETE через
+  `KapProject.delete_phrases` с перепаковкой `SortOrder` и чисткой ссылок
+  (multi-leaf удаляется целиком, пустые группы сохраняются); замена по
+  выделению, пустая замена — skip-and-continue с сообщением; regex исполняет
+  Python `re` на сервере.
+- **Сбор**: режимы `add`/`checked` включены; статус «Обработано N из M» при
+  обрыве; пустой активный движок → 400 без записи; кластеры только активного
+  движка; TOP/регион per-engine (`OSS.CollectTop/Region_*`); активный движок
+  персистится в `Properties.OSS.ActiveEngine`; «Сравнить топы» — по явным
+  источникам, не зависит от активного движка.
+- **Групповые операции**: «Перенести влево» (зеркалирование в `Clusters`),
+  «Сбросить целевой URL» (`TargetURLId` → NULL/-1 по схеме), cut/paste между
+  группами и панелями, «Сбросить кластеризации» (фразы не теряются), «Искать
+  фразу в Google» (Alt+Click), ручное добавление фразы в правую панель;
+  CLI `import --clear` принимает только точное «Да».
+- **Импорт выдачи/merge**: SERP-поля `ListUrls/nps/prSpectr/prNewRes`,
+  схлопывание хостов, переимпорт заменяет `SprUrls`, merge-дедуп/mapping,
+  clamp глубины `MAX_IMPORT_DEPTH=64`; реальная `.kc4`-фикстура
+  `tests/data/oracle-export.kc4` (фрагмент экспорта оракула) валидирует
+  `write_kc_xml`.
+- **Параметры**: data-type override (`ColumnsSettings.ParamType`) и
+  clear-append (очистка прежних значений перед добавлением).
+- **Референсы тестов**: frozen `bozzone-ref.kap` предпочтительнее живого
+  файла, тесты пишут только по копиям (`tests/test_reference_policy.py`);
+  инцидент autosave оракула — `D:/Temp/ka-ui-test/specs/INCIDENT-autosave-bozzone.md`.
+
 ## Remaining divergences
 
 1. **Filtering is client-side.** The reference filters the whole table; the
@@ -279,6 +318,20 @@ together with the text/word-count filter, so a page reload keeps the view.
    consumer of the vendor `AutoCollect*` schedule; a browser cannot keep the
    original timer alive, so the UI exposes `Проверить сейчас` and the API
    accepts `force=1` for an out-of-schedule run.
+8. **Regex dialect is Python `re`, not .NET.** Named groups `(?<name>…)`,
+   `\p{…}` categories, atomic groups and `$`/`$'` replacement tokens return
+   HTTP 400; `$1`, `${name}`, `$&`, `$$`, `$0` are converted. Documented in
+   the find-replace change report.
+9. **Active engine storage.** The oracle keeps the choice only in the static
+   `GlobalParams.dataCollectionSettings.SearchSystem` (lost on exit); the web
+   clone persists `OSS.ActiveEngine` in `Properties` so a browser session can
+   restore it — deliberately more durable than the original.
+10. **Single cluster tree.** `Clusters` has no `SearchSystem` column in the
+    oracle schema, so a Yandex clustering run resets `Phrases.Cluster` for
+    phrases that only belonged to Google clusters; Google `Clusters` rows
+    themselves stay. Matches the vendor's one-tree model.
+11. **Find-delete keeps emptied groups** (SortOrder/parentID untouched) —
+    the oracle's group-prune behaviour is unproven ([O] in the change).
 
 ## Verification (browser run, 2026-12-03, 1536x864)
 

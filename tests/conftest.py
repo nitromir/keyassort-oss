@@ -32,6 +32,14 @@ REAL_KAP = next(
     (path for path in _REFERENCE_CANDIDATES if path.is_file()),
     _REFERENCE_CANDIDATES[-1],
 )
+# frozen-референс предпочтительнее живого; fallback — с явной пометкой в логе
+if REAL_KAP.name != "bozzone-ref.kap":
+    import warnings
+
+    warnings.warn(
+        f"frozen reference bozzone-ref.kap not found, falling back to {REAL_KAP}",
+        stacklevel=1,
+    )
 
 
 @pytest.fixture()

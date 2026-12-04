@@ -514,6 +514,7 @@ class PositionStore:
         domain: str | None = None,
         language: str | None = None,
         device: str | None = None,
+        now: datetime | None = None,
     ) -> int:
         """Run a position check for one or more columns.
 
@@ -522,7 +523,8 @@ class PositionStore:
         (``ParsingTasksController.GroupColumnsToEvents``).  The engine is a
         property of the column: ``PositionColumnsSettings.ParsingType`` holds
         it (``ParsingServicesEnum``: Google=0, Yandex=1, YandexXML=2), so no
-        caller-side engine choice exists.
+        caller-side engine choice exists.  ``now`` sets the check day for
+        scheduled runs and tests (default: real time).
 
         Returns:
             The number of ``Positions`` rows written.
@@ -544,6 +546,7 @@ class PositionStore:
                 domain=domain,
                 language=language,
                 device=device,
+                now=now,
             )
         return total
 
@@ -558,6 +561,7 @@ class PositionStore:
         domain: str | None = None,
         language: str | None = None,
         device: str | None = None,
+        now: datetime | None = None,
     ) -> int:
         """Collect SERP data and write one ``Positions`` row per phrase.
 
@@ -603,7 +607,7 @@ class PositionStore:
         cache: dict[str, int] = {}
         written = 0
         # дата-день проверки: дедуп (фраза, колонка, дата) — ровно одна строка
-        day = datetime.now().strftime("%Y-%m-%d")
+        day = (now or datetime.now()).strftime("%Y-%m-%d")
         with db.transaction(conn):
             self._ensure_schema(conn)
             self._require_column(conn, column_name)

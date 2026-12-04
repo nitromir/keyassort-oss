@@ -37,13 +37,13 @@
 
 ## 4. Батч 4 — Group-operations + params (spec: group-operations, params-settings)
 
-- [ ] 4.1 Меню правой панели: «Перенести влево», «Сбросить целевой URL», cut/paste, «Сбросить кластеризации» — с перепаковкой деревьев (workspace.js, app.py, kap.py)
-- [ ] 4.2 «Искать фразу в Google»: URL поиска в новой вкладке (workspace.js) — open question №3
-- [ ] 4.3 Ручное добавление фразы в правую панель с выбором целевой группы (workspace.js, app.py)
-- [x] 4.4 CLI `--clear` с точной семантикой подтверждения «Да»; отказ → данные целы (cli.py) — коммит 7bf249d
-- [ ] 4.5 Параметры: data-type override и clear-append (app.py, workspace-tools.js)
-- [ ] 4.6 Тесты: targeted (`tests/test_web.py`, `tests/test_cli*`), `node --check`
-- [ ] 4.7 Smoke UI: все пункты меню, добавление фразы; отчёт
+- [x] 4.1 «Перенести влево»/«Сбросить целевой URL»/cut-paste/«Сбросить кластеризации» — коммит 6d5c955 (transfer_nodes/reset_*)
+- [x] 4.2 «Искать фразу в Google» + Alt+Click — 6d5c955
+- [x] 4.3 Ручное добавление фразы в правую панель (выбор целевой группы) — 6d5c955
+- [x] 4.4 CLI `--clear` с точной семантикой «Да» — коммит 7bf249d
+- [x] 4.5 Параметры: data-type override (`ParamType`), clear-append (`IsRemoveOld`) — 6d5c955
+- [x] 4.6 Тесты (test_group_ops/test_params_settings, 134 зелёные) + node --check + ruff — 6d5c955
+- [ ] 4.7 Smoke UI — делает контролёр в финале
 
 ## 5. Батч 5 — Import-formats (spec: import-formats)
 
@@ -51,7 +51,7 @@
 - [x] 5.2 Переимпорт выдачи: старые `SprUrls` заменяются — formats.py
 - [x] 5.3 Merge: дедуп фраз/хостов, mapping, движок источника — formats.py
 - [x] 5.4 Clamp глубины: `MAX_IMPORT_DEPTH=64`, фразы не теряются — formats.py
-- [ ] 5.5 Фильтры файловых диалогов — отложено в batch4-ui (workspace.html/tools)
+- [x] 5.5 Фильтры файловых диалогов (.kap / .xlsx,.csv / .csv,.txt) — 6d5c955
 - [x] 5.6 `.kc4`-фикстура `tests/data/oracle-export.kc4` (реальный фрагмент экспорта оракула) + тест write_kc_xml
 - [x] 5.7 Тесты (181 зелёные) + ruff — хвост: serp.py import_serp_urls вне зоны → batch3
 - [ ] 5.8 Smoke UI: импорт выдачи, merge; отчёт

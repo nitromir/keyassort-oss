@@ -51,6 +51,7 @@ ka tree project.kap
 ka groups project.kap --language ru
 ka phrases project.kap --group 123 --search "crm"
 ka export project.kap --group 123 --format xlsx -o group.xlsx
+ka import project.kap keywords.txt
 ka import project.kap --group 123 keywords.csv
 ka serp-import project.kap serp.csv --engine google
 ka cluster project.kap --mode middle --strength 3 --top-n 10 --engine google

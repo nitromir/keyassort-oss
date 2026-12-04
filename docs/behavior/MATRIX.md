@@ -158,7 +158,7 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 
 | ID | Feature | Priority | OSS status | Protocol | Ours | Verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| PRJ-01 | Project lifecycle | core | partial | todo | — | — |
+| PRJ-01 | Project lifecycle | core | partial | ui.md §menus | `KapProject.create` seed byte-identical to `oracle-empty.kap` (24 Properties, 7 columns, root group); GUI open pending | DB diff |
 | PRJ-02 | Autosave | core | implemented | todo | — | — |
 | PRJ-03 | Project logs | nice | partial | ui.md §dialogs | `Сервис → Лог` reads the project `Log` table | browser |
 | PRJ-04 | Database engine change | core | implemented | kap-format.md §1 | sqlite3 over the project file | verified |
@@ -169,7 +169,7 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 | PRJ-09 | No temporary file | nice | implemented | todo | — | — |
 | PRJ-10 | `.kap` SQLite with encrypted names | core | implemented | kap-format.md §2 | `crypto.encrypt/decrypt` | verified |
 | PRJ-11 | Settings file location | nice | not-applicable | todo | — | — |
-| PRJ-12 | Project merge | core | missing | todo | — | — |
+| PRJ-12 | Project merge | core | partial | todo | `formats.merge_projects` (id remap, parameter mapping) | synthetic test |
 
 ## SET
 

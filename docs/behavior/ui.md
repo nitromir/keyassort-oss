@@ -205,7 +205,16 @@ together with the text/word-count filter, so a page reload keeps the view.
 - [x] `Настройки кластеризации`.
 - [x] `Управление столбцами` (left/right tabs, tab selector, checklist,
       apply).
-- [x] `Найти и заменить` (find and replace tabs in one dialog, scope, case).
+- [x] `Найти и заменить`: two tabs (`Найти`/`Заменить`) and one shared table
+      `Область | Вкладка | Группа | Найденая фраза`. Controls per tab: query,
+      replace (replace tab), case, area (`Слева и справа`/`Только слева`/
+      `Только справа`), tabs (`Текущая вкладка`/`Все вкладки`), mode
+      (`Обычный`/`Регулярное выражение`), words (`Часть фразы`/`Слово
+      целиком`/`Фраза целиком`), counter `Найдено фраз: N`. `Заменить (F1)`
+      replaces the current row, `Заменить всё` replaces the whole result and
+      prints `Было произведено замен N`; closing after a rename offers the
+      `frmReParsingDialog` engine choice (`Только Яндекс`/`Только Google`/
+      `Обе поисковые системы`). .NET `$1` replacement syntax is accepted.
 - [x] `Неявные дубли` (scope, exact word form, exclusion list).
 - [x] `Стоп-слова` (list, scope, word-form dependency).
 - [x] `Топ тематики` `frmTop` popup: Yandex/Google tabs, columns

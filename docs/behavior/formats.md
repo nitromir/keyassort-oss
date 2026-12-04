@@ -159,13 +159,14 @@ the missing confirmation.
 
 | Path | Behavior | Status |
 | --- | --- | --- |
-| `Файл с параметрами (*.xlsx,*.csv)` | `importer.read_phrases` + `KapProject.add_phrases`; column by index or header name; duplicates skipped | partial: no data-type override or column mapping (IO-01, IO-09, IO-10) |
-| `С данными о поисковой выдаче` | `serp.SerpRepository.import_csv` accepts `phrase,position,url,engine` and `phrase,URL1..URLn` | implemented in `serp.py`; no oracle file |
-| `Список фраз (*.txt)` | line-based, UTF-8/UTF-16 BOM/CP1251, commas stay inside a phrase | fixed in this wave (IO-03, IO-12) |
-| `Импорт проекта Key Collector 4 (*.kc4)` | SQLite/ZIP/XML probing, heuristic table and column discovery, compressed text | implemented; no real `.kc4` sample (IO-05) |
-| `Cтруктура сайта` | tab indentation, depth jumps clamped to parent+1 | implemented (IO-07) |
-| `Импорт позиций` | `1.csv` (UTF-16LE, `;`) and `2.xlsx` samples; any date order; re-import updates `(PhraseId, NameIn, Date, SearchSystems)`; missing phrases created ungrouped | verified on the vendor samples (IO-08, IO-15) |
-| `Объединение проектов KeyAssort 3.0` | ids remapped, phrase texts reused, parameter mapping, SERP copy | implemented; tabs flattened (documented deviation, IO-06) |
+| `Файл с параметрами (*.xlsx,*.csv)` | `importer.inspect_param_file`/`read_param_rows` + `KapProject.import_param_rows`; explicit header, `;`/XLSX first sheet, STR/NUM detection, `P_S*`/`P_N*`, new `ColumnsSettings`/`ByTabs`, optional structure/update-on-duplicate | core implemented (T-01/T-02/T-03); web wizard pending |
+| `С данными о поисковой выдаче` | `serp.inspect_serp_file`/`read_serp_rows`/`import_serp_urls`; phrase+URL columns, `SprUrls`/`UrlsAll`, per-engine replace | core implemented (T-08); web dialog pending |
+| `Список фраз (*.txt)` | line-based, explicit UTF-8/Win-1251, commas stay inside a phrase; pre-import replace/append | web + core implemented (`import-mode`, `add_left_phrases(clear=...)`) |
+| `Ручное добавление фраз` | multiline «Импорт списка из буфера обмена»; left-pane `Phrases`+`ParValueImp` | web implemented |
+| `Импорт проекта Key Collector 4 (*.kc4)` | `formats.import_kc4(mode=one_list/left/right, group_ids, engine_map, update_params/update_serp)`; SQLite/ZIP/XML probing | core implemented (T-09); web dialog pending |
+| `Cтруктура сайта` | tab indentation, explicit encoding, `parent_id`, `groups_created/groups_reused` | core implemented (T-11); web dialog pending |
+| `Импорт позиций` | `1.csv`/`2.xlsx`; `create_column`, `Date YYYY-MM-DD`, new phrases `Cluster=-1`, re-import updates `Value` and keeps `URLID` | core implemented (T-12); URL fields deferred to replay |
+| `Объединение проектов KeyAssort 3.0` | `merge_projects(tabs=[...])` preserves selected `Tabs`/`TypeTab`/`Position` and remaps ids; `tabs=None` keeps legacy flatten | core implemented (T-10); web dialog pending |
 
 `import_positions` ignores `Теги` and `Частотность`, maps `Целевой URL` to
 `Phrases.TargetURLId` and `Релевантный URL` to `RelevantURL`, and skips empty

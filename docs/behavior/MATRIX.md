@@ -75,21 +75,21 @@ Generated from `docs/audit/feature-matrix.json`. Update the last three columns b
 
 | ID | Feature | Priority | OSS status | Protocol | Ours | Verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| IO-01 | Import with parameters | core | partial | probe | `importer.read_phrases`/`resolve_column`; no type override or column mapping | controlled fixture |
-| IO-02 | Import with SERP data | core | implemented | probe | `serp.SerpRepository.import_csv` (long and URL1..URLn shapes) | `test_serp.py` |
-| IO-03 | Import phrase list | core | implemented | probe | `importer.read_phrases` line-based TXT, UTF-8/UTF-16/CP1251 | `test_formats.py` |
-| IO-04 | Manual and clipboard import | core | partial | probe | web POST /phrases, one phrase per request | `test_web.py` |
-| IO-05 | Import Key Collector 4 | core | implemented | probe | `formats.read_kc4`/`import_kc4`; SQLite/ZIP/XML probing | `test_formats.py` |
-| IO-06 | Merge KeyAssort projects | core | partial | probe | `formats.merge_projects`; tabs flattened (documented) | `test_formats.py` |
-| IO-07 | Import site structure | core | implemented | probe | `formats.import_structure_txt`; tab depth, jumps clamped | `test_formats.py` |
-| IO-08 | Import positions | core | implemented | probe | `formats.import_positions`; vendor `1.csv`/`2.xlsx` | `test_formats.py` |
-| IO-09 | Import structure with parameters | nice | missing | probe | structure column not read by the parameters import | — |
-| IO-10 | Re-import and update parameters | core | partial | probe | re-import updates positions; phrase parameters are skipped | `test_formats.py` |
+| IO-01 | Import with parameters | core | implemented | probe | `importer.inspect_param_file`/`read_param_rows` + `KapProject.import_param_rows` (types, mapping, structure, update-on-duplicate) | web wizard pending |
+| IO-02 | Import with SERP data | core | implemented | probe | `serp.inspect_serp_file`/`import_serp_urls` (phrase+URL columns, per-engine replace) | web dialog pending |
+| IO-03 | Import phrase list | core | implemented | probe | `importer.read_phrases` line-based TXT, explicit UTF-8/Win-1251 | `test_formats.py` |
+| IO-04 | Manual and clipboard import | core | implemented | probe | multiline `POST /api/workspace/import/text` → `add_left_phrases`; right-pane paste pending | `test_web.py` |
+| IO-05 | Import Key Collector 4 | core | implemented | probe | `formats.import_kc4(mode=one_list/left/right, group_ids, engine_map, update_*)` | `test_kc4_import_modes.py` |
+| IO-06 | Merge KeyAssort projects | core | implemented | probe | `formats.merge_projects(tabs=[...])` preserves selected tabs; legacy flatten explicit | `test_merge_tabs.py` |
+| IO-07 | Import site structure | core | implemented | probe | `import_structure_txt(encoding=...)`, parent, groups_created/reused | `test_web_structure_import.py` |
+| IO-08 | Import positions | core | implemented | probe | `create_column`, `Date YYYY-MM-DD`, new phrases `Cluster=-1`, `URLID` kept | `test_positions_import_oracle.py` |
+| IO-09 | Import structure with parameters | nice | partial | probe | `import_param_rows(structure=..., update_structure_on_duplicate=...)`; wizard column mapping pending | — |
+| IO-10 | Re-import and update parameters | core | implemented | probe | `pr_update_params` updates only empty/default `P_*` | `test_import_params_db.py` |
 | IO-11 | Large Excel import | core | partial | probe | streaming `iter_phrases_xlsx` (read_only) | — |
-| IO-12 | Encoding autodetection | core | partial | probe | TXT: BOM + UTF-8/CP1251 fallback; CSV: explicit encoding | `test_formats.py` |
-| IO-13 | Ignore invalid URLs | nice | missing | probe | `serp.import_csv` always skips invalid URLs (no toggle) | `test_serp.py` |
+| IO-12 | Encoding autodetection | core | implemented | probe | TXT/CSV explicit encoding (UTF-8/CP1251/UTF-16); XLSX native | `test_importer_header.py` |
+| IO-13 | Ignore invalid URLs | nice | missing | probe | `serp.import_serp_urls` skips invalid URLs (no toggle) | `test_web_serp_import.py` |
 | IO-14 | Import hotkeys | nice | missing | probe | no CLI hotkeys (web/CLI only) | — |
-| IO-15 | CSV sample encoding | nice | partial | probe | `import_positions` accepts the UTF-16LE `1.csv` sample | `test_formats.py` |
+| IO-15 | CSV sample encoding | nice | implemented | probe | `import_positions` accepts the UTF-16LE `1.csv` sample | `test_positions_import_oracle.py` |
 | IO-16 | Excel export with three sheets | core | implemented | verified | `formats.export_three_sheet`; cell parity with `marked.xlsx` | `test_formats_parity.py` |
 | IO-17 | Key Collector export | core | implemented | probe | `formats.write_kc_xml`; metadata shape, no KC4 confirmation | `test_formats_parity.py` |
 | IO-18 | SERP export | core | implemented | verified | `serp.export_csv`; byte parity with `serp-top5.csv` | `test_formats_parity.py` |

@@ -87,10 +87,7 @@
 
   function markRow(index) {
     qsa("[data-find-rows] tr[data-index]").forEach(function (tr) {
-      var selected = Number(tr.dataset.index) === index;
-      tr.classList.toggle("selected", selected);
-      var box = tr.querySelector("input[type=checkbox]");
-      if (box) box.checked = selected;
+      tr.classList.toggle("selected", Number(tr.dataset.index) === index);
     });
     findState.current = index;
   }
@@ -101,28 +98,17 @@
     findState.rows.forEach(function (row, index) {
       var tr = document.createElement("tr");
       tr.dataset.index = String(index);
-      var cell = document.createElement("td");
-      var box = document.createElement("input");
-      box.type = "checkbox";
-      cell.appendChild(box);
-      tr.appendChild(cell);
       tr.appendChild(el("td", "", row.area === "left" ? "Слева" : "Справа"));
       tr.appendChild(el("td", "", row.tab_name || ""));
       tr.appendChild(el("td", "", row.group || ""));
       tr.appendChild(el("td", "ka-find-phrase", row.text || ""));
-      tr.addEventListener("click", function (event) {
-        if (event.target !== box) markRow(index);
-      });
-      box.addEventListener("change", function () {
-        tr.classList.toggle("selected", box.checked);
-        if (box.checked) findState.current = index;
-      });
+      tr.addEventListener("click", function () { markRow(index); });
       body.appendChild(tr);
     });
     if (!findState.rows.length) {
       var empty = document.createElement("tr");
       var td = el("td", "ka-hint", findState.searched ? "Совпадений нет." : "");
-      td.colSpan = 5;
+      td.colSpan = 4;
       empty.appendChild(td);
       body.appendChild(empty);
       findState.current = -1;
@@ -260,13 +246,11 @@
   }
 
   function openFind() {
-    var selected = KA.selectedEntries("phrase")[0];
     var findQuery = qs("[data-find-query]");
     var replaceQuery = qs("[data-find-query-replace]");
-    if (selected && selected.text) {
-      if (!findQuery.value) findQuery.value = selected.text;
-      if (!replaceQuery.value) replaceQuery.value = selected.text;
-    }
+    findQuery.value = "";
+    replaceQuery.value = "";
+    qs("[data-find-replace]").value = "";
     switchPanel("find");
     renderRows();
     KA.openModal("find");

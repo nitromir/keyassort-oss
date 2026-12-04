@@ -98,3 +98,60 @@ def test_create_is_readable_by_raw_sqlite(tmp_path: Path) -> None:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_create_matches_fresh_oracle_project(tmp_path: Path) -> None:
+    """Every row and the schema text match ``oracle-empty.kap``.
+
+    The fixture is a project created by KeyAssort's ``Файл → Создать новый
+    проект`` and closed before any import.  The only difference is the two
+    ``Log`` rows the oracle appends when it opens a project; our create path
+    does not log, so ``Log`` and its ``sqlite_sequence`` entry are skipped.
+    """
+    oracle_path = Path(__file__).parent / "fixtures" / "kap" / "oracle-empty.kap"
+    target = tmp_path / "fresh.kap"
+    KapProject.create(target).close()
+
+    ours = sqlite3.connect(str(target))
+    oracle = sqlite3.connect(f"file:{oracle_path.as_posix()}?mode=ro", uri=True)
+    try:
+        tables = [
+            str(row[0])
+            for row in oracle.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        ]
+        assert tables
+        for table in tables:
+            if table == "Log":
+                continue
+            assert ours.execute(f'SELECT * FROM "{table}"').fetchall() == oracle.execute(
+                f'SELECT * FROM "{table}"'
+            ).fetchall(), table
+
+        def sequence(conn: sqlite3.Connection) -> list[tuple[str, int]]:
+            return [
+                (str(row[0]), int(row[1]))
+                for row in conn.execute("SELECT name, seq FROM sqlite_sequence")
+                if row[0] != "Log"
+            ]
+
+        assert sequence(ours) == sequence(oracle)
+
+        def schema(conn: sqlite3.Connection) -> dict[str, str]:
+            return {
+                str(row[0]): str(row[1]).replace("\r\n", "\n")
+                for row in conn.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"
+                )
+            }
+
+        assert schema(ours) == schema(oracle)
+        for pragma in ("page_size", "encoding", "user_version", "journal_mode"):
+            assert ours.execute(f"PRAGMA {pragma}").fetchone()[0] == oracle.execute(
+                f"PRAGMA {pragma}"
+            ).fetchone()[0], pragma
+    finally:
+        ours.close()
+        oracle.close()

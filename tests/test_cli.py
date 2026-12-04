@@ -55,6 +55,7 @@ def test_parser_has_all_commands() -> None:
         "cluster",
         "positions",
         "positions-import",
+        "positions-add-column",
         "positions-report",
         "positions-duplicate",
         "positions-history",
@@ -235,3 +236,44 @@ def test_collect_wordstat_writes_phrases_wordstat_edges(
         }
     assert (seed_id, seed_id) in rows
     assert (child_id, seed_id) in rows
+
+
+def test_positions_add_column_registers_vendor_rows(tmp_path: Path) -> None:
+    from keyassort.kap import KapProject
+
+    kap_path = tmp_path / "fresh.kap"
+    KapProject.create(kap_path).close()
+    assert (
+        main(
+            [
+                "positions-add-column",
+                str(kap_path),
+                "--name",
+                "CPS_X",
+                "--url",
+                "https://x.example",
+                "--top",
+                "5",
+                "--engine",
+                "yandex",
+            ]
+        )
+        == 0
+    )
+    conn = sqlite3.connect(kap_path)
+    try:
+        settings = conn.execute(
+            "SELECT URL, TOP FROM PositionColumnsSettings WHERE NameIn = 'CPS_X'"
+        ).fetchone()
+        assert settings == ("https://x.example", 5)
+        column = conn.execute(
+            "SELECT ParamName, ColumnType FROM ColumnsSettings WHERE NameIn = 'CPS_X'"
+        ).fetchone()
+        assert column == ("Y()", 3)
+        tabs = conn.execute(
+            "SELECT count(*) FROM ColumnsSettingsByTabs WHERE NameIn = 'CPS_X'"
+        ).fetchone()[0]
+        expected = conn.execute("SELECT count(*) FROM Tabs").fetchone()[0]
+        assert tabs == expected
+    finally:
+        conn.close()

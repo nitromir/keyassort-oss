@@ -26,7 +26,7 @@ from .db import CLUSTER_TAB, RESULT_TAB, KapError
 from .kap import KapProject
 from .models import Group
 from .niche import NicheAnalysis
-from .positions import PositionStore
+from .positions import PositionColumn, PositionStore
 from .serp import ENGINE_IDS, SerpRepository
 
 __all__ = ["build_parser", "main"]
@@ -732,6 +732,25 @@ def cmd_positions_import(args: argparse.Namespace) -> int:
             search_system=args.search_system,
         )
     print(f"imported {count} position row(s) from {args.file}")
+    return 0
+
+
+def cmd_positions_add_column(args: argparse.Namespace) -> int:
+    with _open(args) as project:
+        rowid = PositionStore(project).add_column(
+            PositionColumn(
+                name=args.name,
+                url=args.url,
+                top=args.top,
+                subdomain=1 if args.subdomain else 0,
+                google_domain=args.domain,
+                region_id=args.region,
+                language=args.language,
+                device=args.device,
+            ),
+            engine=args.engine,
+        )
+    print(f"created position column {args.name!r} (rowid {rowid})")
     return 0
 
 
@@ -1525,6 +1544,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--search-system", type=int, choices=(1, 2), default=None
     )
     positions_import.set_defaults(func=cmd_positions_import)
+
+    positions_add = subparsers.add_parser(
+        "positions-add-column", help="create a collected-position column"
+    )
+    positions_add.add_argument("project")
+    positions_add.add_argument("--name", required=True)
+    positions_add.add_argument("--url", default="")
+    positions_add.add_argument("--top", type=int, default=10)
+    positions_add.add_argument("--engine", choices=("google", "yandex"), default="google")
+    positions_add.add_argument("--subdomain", action="store_true")
+    positions_add.add_argument("--domain", default="")
+    positions_add.add_argument("--region", type=int, default=0)
+    positions_add.add_argument("--language", default="")
+    positions_add.add_argument("--device", type=int, choices=(0, 1, 2), default=0)
+    positions_add.set_defaults(func=cmd_positions_add_column)
 
     positions_report = subparsers.add_parser(
         "positions-report", help="export position history"

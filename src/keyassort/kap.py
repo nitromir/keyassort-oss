@@ -1372,9 +1372,10 @@ class KapProject:
         """Delete master ``Phrases`` rows and every table that references them.
 
         Mirrors ``kap_delete_groups.py``: ``SprUrls``, ``ResTable`` leaves,
-        ``PhrasesWordstat``, ``PhraseYandexIds``, ``RelevantURL``,
-        ``Positions``, ``ParValueImp`` and ``Phrases`` are cleaned together so
-        no orphan rows are left behind.
+        ``PhrasesWordstat`` (edges where the phrase is the child or the
+        parent), ``PhraseYandexIds``, ``RelevantURL``, ``Positions``,
+        ``ParValueImp`` and ``Phrases`` are cleaned together so no orphan
+        rows are left behind.
 
         Returns:
             Number of ``Phrases`` rows removed.
@@ -1395,6 +1396,9 @@ class KapProject:
             )
             if "PhrasesWordstat" in tables:
                 conn.execute(f"DELETE FROM PhrasesWordstat WHERE Id IN ({placeholders})", chunk)
+                conn.execute(
+                    f"DELETE FROM PhrasesWordstat WHERE ParentId IN ({placeholders})", chunk
+                )
             if "PhraseYandexIds" in tables:
                 conn.execute(
                     f"DELETE FROM PhraseYandexIds WHERE PhraseId IN ({placeholders})", chunk
@@ -1752,6 +1756,91 @@ class KapProject:
                 self._renumber_phrases(group_id)
                 if phrase_id:
                     self._release_phrases([phrase_id])
+
+    def delete_phrases(self, phrase_ids: Iterable[int]) -> dict[str, int]:
+        """Delete master phrases and every row that references them.
+
+        This is the context-menu «Удалить» path of the Find&Replace window.
+        The oracle collects ``phrasesToRemoveId`` (a ``HashSet<long>``) and
+        removes those rows, so this is a hard ``DELETE``, not
+        ``Phrases.Visible = 0``.  A phrase can be linked to several
+        ``ResTable`` groups; every leaf of every deleted phrase is removed.
+
+        Repacking: ``ResTable.SortOrder`` of the remaining leaves is
+        recalculated in every affected group (0-based and contiguous).  Groups
+        that lose their last phrase are kept together with their
+        ``SortOrder``/``parentID`` (the oracle diff that would justify pruning
+        is not proven; the design default is "leave empty groups as is"), so
+        the ``Clusters`` tree is not rebuilt.
+
+        A ``.bak`` copy is created first.  Unknown ids are ignored.
+
+        Args:
+            phrase_ids: ``Phrases.Id`` values to delete.
+
+        Returns:
+            ``{"deleted": n, "rows": n, "empty_groups": n}`` where ``deleted``
+            is the number of removed ``Phrases`` rows, ``rows`` the number of
+            removed ``ResTable`` leaves and ``empty_groups`` the affected
+            groups left without children.
+        """
+        with self._lock:
+            conn = self._require_write()
+            ids = sorted({int(value) for value in phrase_ids if int(value) > 0})
+            if not ids:
+                return {"deleted": 0, "rows": 0, "empty_groups": 0}
+            existing: list[int] = []
+            parents: set[int] = set()
+            leaves = 0
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                existing.extend(
+                    int(row[0])
+                    for row in conn.execute(
+                        f"SELECT Id FROM Phrases WHERE Id IN ({placeholders})", chunk
+                    )
+                )
+                parents.update(
+                    int(row[0])
+                    for row in conn.execute(
+                        f"SELECT DISTINCT parentID FROM ResTable "
+                        f"WHERE isGroup = 0 AND PhraseID IN ({placeholders})",
+                        chunk,
+                    )
+                )
+                leaves += int(
+                    conn.execute(
+                        f"SELECT count(*) FROM ResTable WHERE isGroup = 0 "
+                        f"AND PhraseID IN ({placeholders})",
+                        chunk,
+                    ).fetchone()[0]
+                )
+            if not existing:
+                return {"deleted": 0, "rows": 0, "empty_groups": 0}
+            self.make_backup()
+            with transaction(conn):
+                purged = self._purge_phrases(existing)
+                if "Clusters" in self._existing_tables():
+                    for start in range(0, len(existing), 500):
+                        chunk = existing[start : start + 500]
+                        placeholders = ",".join("?" * len(chunk))
+                        conn.execute(
+                            f"UPDATE Clusters SET PhraseID = 0 WHERE PhraseID IN ({placeholders})",
+                            chunk,
+                        )
+                for parent_id in sorted(parents):
+                    self._renumber_phrases(parent_id)
+                empty_groups = 0
+                for parent_id in sorted(parents):
+                    row = conn.execute(
+                        "SELECT isGroup, EXISTS(SELECT 1 FROM ResTable WHERE parentID = ?) "
+                        "FROM ResTable WHERE id = ?",
+                        (parent_id, parent_id),
+                    ).fetchone()
+                    if row is not None and int(row[0] or 0) and not int(row[1] or 0):
+                        empty_groups += 1
+            return {"deleted": purged, "rows": leaves, "empty_groups": empty_groups}
 
     def move_phrase(self, phrase_row_id: int, new_group_id: int) -> None:
         """Move a phrase row to another group, appending it at the end.

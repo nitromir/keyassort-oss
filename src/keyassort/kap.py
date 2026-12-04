@@ -2376,8 +2376,16 @@ class KapProject:
         prepared: list[dict[str, Any]] = []
         seen: dict[str, dict[str, Any]] = {}
         used_columns: set[str] = set()
-        names: dict[str, str] = {str(k): str(v) for k, v in (param_names or {}).items()}
-        kinds: dict[str, str] = {str(k): str(v) for k, v in (param_types or {}).items()}
+        names: dict[str, str] = {
+            str(key): str(value)
+            for key, value in (getattr(rows, "param_names", None) or {}).items()
+        }
+        kinds: dict[str, str] = {
+            str(key): str(value)
+            for key, value in (getattr(rows, "param_types", None) or {}).items()
+        }
+        names.update({str(key): str(value) for key, value in (param_names or {}).items()})
+        kinds.update({str(key): str(value) for key, value in (param_types or {}).items()})
         counters: dict[str, Any] = {
             "added": 0,
             "skipped": 0,

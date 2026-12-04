@@ -29,12 +29,7 @@ def test_import_params_left_writes_phrases_params_and_columns(tmp_path, project)
         "\n",
     )
     rows = _rows(source)
-    summary = project.import_param_rows(
-        rows,
-        target="left",
-        param_names={"P_N1": "volume"},
-        param_types={"P_N1": "NUM"},
-    )
+    summary = project.import_param_rows(rows, target="left")
     assert summary["added"] == 2
     assert summary["duplicates"] == 1
     assert summary["columns_added"] == 1
@@ -79,9 +74,7 @@ def test_import_params_xlsx_text_column_and_no_op_repeat(tmp_path, project):
     workbook.save(source)
 
     rows = read_param_rows(source, phrase_column=0, param_columns={1: "P_S3"})
-    summary = project.import_param_rows(
-        rows, param_names={"P_S3": "language"}, param_types={"P_S3": "STR"}
-    )
+    summary = project.import_param_rows(rows)
     assert summary["added"] == 2
     params = project.connection.execute(
         "SELECT P_S3 FROM ParValueImp ORDER BY ID"

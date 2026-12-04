@@ -29,8 +29,11 @@ adds two independent filters, ``ExportOnlyChecked`` for groups and phrases
 Key Collector 4 container
 -------------------------
 
-No ``.kc4`` sample ships with this repository, so the format was identified
-from the KeyAssort 3.2.5 assembly metadata (``docs/dotnet-types.json``):
+``tests/data/oracle-export.kc4`` is a real KeyAssort 3.2.5 export (a group
+subtree of ``D:/Temp/ka-ui-test/export-test.kc4``), so the XML shape below is
+pinned by a fixture.  The repository still does not ship a SQLite ``.kc4``
+sample, so that branch was identified from the KeyAssort 3.2.5 assembly
+metadata (``docs/dotnet-types.json``):
 
 * ``KeyAssort.Import.ImportKeyCollector.DataAccessLayerKeyCollector`` holds a
   ``System.Data.SQLite.SQLiteConnection`` named ``ConnectionKC`` and reads the
@@ -116,6 +119,11 @@ STRUCTURE_FOOTER = "Отчёт сгенерирован в программе Ke
 #: Minimum number of phrases a domain needs for the «ТОП тематики» sheet.
 TOP_THEMATIC_MIN = 10
 
+#: Лимит глубины дерева при импорте. В оракуле константы нет: ILProtector
+#: скрывает тела, а в UI глубина ограничена косвенно (``app.MAX_TREE_DEPTH``).
+#: Более глубокие уровни схлопываются в группу лимита, фразы сохраняются.
+MAX_IMPORT_DEPTH = 64
+
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
@@ -154,6 +162,8 @@ class ImportedPhrase:
         group_id: Source group id, ``0`` when the phrase has no group.
         params: Extra keyword parameters keyed by the source column name.
         serp: SERP URLs per search engine, ordered by position.
+        serp_details: SERP rows per engine with ``url``/``position``/``nps``/
+            ``prSpectr``/``prNewRes``/``Disabled`` (oracle ``DataRowStruct``).
         source_id: Source keyword id (``Phrases.idKK`` for Key Collector).
     """
 
@@ -161,6 +171,7 @@ class ImportedPhrase:
     group_id: int = 0
     params: dict[str, Any] = field(default_factory=dict)
     serp: dict[str, list[str]] = field(default_factory=dict)
+    serp_details: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     source_id: int = 0
 
 
@@ -175,6 +186,7 @@ class ImportedProject:
         phrases: Phrases in source order.
         engines: Search-engine names found in the file.
         columns: Parameter column descriptors with ``name``/``label``/``type``.
+        list_urls: URLs pinned in the source ``ListUrls`` table.
         warnings: Non-fatal findings (missing tables, decompression, ...).
         meta: Tables and columns the reader actually used.
     """
@@ -185,6 +197,7 @@ class ImportedProject:
     phrases: list[ImportedPhrase] = field(default_factory=list)
     engines: list[str] = field(default_factory=list)
     columns: list[dict[str, str]] = field(default_factory=list)
+    list_urls: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     meta: dict[str, Any] = field(default_factory=dict)
 
@@ -242,6 +255,52 @@ def _domain(url: str) -> str:
         return ""
     scheme = (parts.scheme or "http").lower()
     return f"{scheme}://{parts.netloc.lower()}"
+
+
+def _host_key(url: str) -> str:
+    """Вернуть хост URL: нижний регистр, без ``www.`` и хвостовой точки."""
+    try:
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").casefold().rstrip(".")
+    return host[4:] if host.startswith("www.") else host
+
+
+def _collapse_serp_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Схлопнуть SERP-строки: один URL на хост, без повторов URL.
+
+    Строки сортируются по ``position`` (первая позиция остаётся), поэтому
+    побеждает лучшая позиция хоста. ``npp`` перенумеровывается 1..N позже.
+    """
+    ordered = sorted(
+        rows,
+        key=lambda row: (int(row.get("position") or 0), str(row.get("url") or "")),
+    )
+    seen_hosts: set[str] = set()
+    seen_urls: set[str] = set()
+    result: list[dict[str, Any]] = []
+    for row in ordered:
+        url = str(row.get("url") or "").strip()
+        if not url:
+            continue
+        host = _host_key(url)
+        if (host and host in seen_hosts) or url in seen_urls:
+            continue
+        if host:
+            seen_hosts.add(host)
+        seen_urls.add(url)
+        result.append(
+            {
+                "url": url,
+                "position": int(row.get("position") or 0),
+                "nps": int(row.get("nps") or 0),
+                "prSpectr": int(row.get("prSpectr") or 0),
+                "prNewRes": int(row.get("prNewRes") or 0),
+                "Disabled": int(row.get("Disabled") or 0),
+            }
+        )
+    return result
 
 
 def _decode_plain(data: bytes) -> str | None:
@@ -640,7 +699,7 @@ def _read_kc4_sqlite(path: Path, container: str) -> ImportedProject:
             ("serpurls", "serp_urls", "serp", "urls", "url", "results"),
             ("serp", "url"),
         )
-        serp_rows: dict[int, dict[str, list[tuple[int, str]]]] = defaultdict(
+        serp_rows: dict[int, dict[str, list[dict[str, Any]]]] = defaultdict(
             lambda: defaultdict(list)
         )
         if serp_table:
@@ -653,6 +712,10 @@ def _read_kc4_sqlite(path: Path, container: str) -> ImportedProject:
             s_engine = _pick_column(
                 s_cols, ("searchengineid", "searchengine", "engineid", "engine", "searchsystem")
             )
+            s_nps = _pick_column(s_cols, ("nps",))
+            s_spectr = _pick_column(s_cols, ("prspectr",))
+            s_newres = _pick_column(s_cols, ("prnewres",))
+            s_disabled = _pick_column(s_cols, ("disabled",))
             if s_key and s_url:
                 order = f' ORDER BY "{s_key}", "{s_pos}"' if s_pos else ""
                 for row in conn.execute(f'SELECT * FROM "{serp_table}"{order}'):
@@ -667,14 +730,29 @@ def _read_kc4_sqlite(path: Path, container: str) -> ImportedProject:
                         engine = engines.get(_as_int(engine_value)) or (
                             "Google" if _as_int(engine_value) == 2 else "Yandex"
                         )
-                    position = _as_int(_row_value(row, s_pos), default=len(serp_rows[key][engine]) + 1)
-                    serp_rows[key][engine].append((position, url))
+                    position = _as_int(
+                        _row_value(row, s_pos), default=len(serp_rows[key][engine]) + 1
+                    )
+                    serp_rows[key][engine].append(
+                        {
+                            "url": url,
+                            "position": position,
+                            "nps": _as_int(_row_value(row, s_nps)),
+                            "prSpectr": _as_int(_row_value(row, s_spectr)),
+                            "prNewRes": _as_int(_row_value(row, s_newres)),
+                            "Disabled": _as_int(_row_value(row, s_disabled)),
+                        }
+                    )
                 imported.meta["serp_table"] = serp_table
                 imported.meta["serp_columns"] = {
                     "keyword": s_key,
                     "url": s_url,
                     "position": s_pos,
                     "engine": s_engine,
+                    "nps": s_nps,
+                    "prSpectr": s_spectr,
+                    "prNewRes": s_newres,
+                    "Disabled": s_disabled,
                 }
             else:
                 serp_table = None
@@ -692,6 +770,27 @@ def _read_kc4_sqlite(path: Path, container: str) -> ImportedProject:
                 imported.meta["serp_columns"] = {"keyword": keyword_id, "urls": url_columns}
             else:
                 imported.warnings.append("no SERP data found in the KC4 file")
+
+        # ``ListUrls`` ссылается на ``UrlsAll.id`` (схема KeyAssort); читаем
+        # закреплённые URL, чтобы перенести их в целевой проект.
+        listurls_table = next((name for name in tables if name.lower() == "listurls"), None)
+        urlsall_table = next((name for name in tables if name.lower() == "urlsall"), None)
+        if listurls_table and urlsall_table:
+            list_col = _pick_column(_columns(conn, listurls_table), ("id_url", "urlid", "id"))
+            all_id = _pick_column(_columns(conn, urlsall_table), ("id",))
+            all_url = _pick_column(_columns(conn, urlsall_table), ("url", "link"))
+            if list_col and all_id and all_url:
+                urls = {
+                    int(row[0]): str(row[1])
+                    for row in conn.execute(
+                        f'SELECT "{all_id}", "{all_url}" FROM "{urlsall_table}"'
+                    )
+                }
+                for row in conn.execute(f'SELECT "{list_col}" FROM "{listurls_table}"'):
+                    url = urls.get(_as_int(row[0]))
+                    if url:
+                        imported.list_urls.append(url)
+                imported.meta["list_urls_table"] = listurls_table
 
         group_ids = {group.id for group in imported.groups}
         synthetic_groups: dict[tuple[str, ...], int] = {}
@@ -741,27 +840,31 @@ def _read_kc4_sqlite(path: Path, container: str) -> ImportedProject:
                 params[name] = value
             params.update(param_values.get(source_id, {}))
             serp: dict[str, list[str]] = {}
+            serp_details: dict[str, list[dict[str, Any]]] = {}
             if serp_table:
                 for engine, values in serp_rows.get(source_id, {}).items():
-                    seen: set[str] = set()
-                    ordered: list[str] = []
-                    for _, url in sorted(values, key=lambda item: item[0]):
-                        if url not in seen:
-                            seen.add(url)
-                            ordered.append(url)
-                    if ordered:
-                        serp[engine] = ordered
+                    collapsed = _collapse_serp_rows(values)
+                    if collapsed:
+                        serp[engine] = [row["url"] for row in collapsed]
+                        serp_details[engine] = collapsed
             elif keyword_id:
-                for name in imported.meta.get("serp_columns", {}).get("urls", []):
+                url_columns = imported.meta.get("serp_columns", {}).get("urls", [])
+                fallback: list[dict[str, Any]] = []
+                for position, name in enumerate(url_columns, start=1):
                     url, _ = _cell_text(_row_value(row, name))
                     if url:
-                        serp.setdefault("Google", []).append(url)
+                        fallback.append({"url": url, "position": position})
+                collapsed = _collapse_serp_rows(fallback)
+                if collapsed:
+                    serp["Google"] = [item["url"] for item in collapsed]
+                    serp_details["Google"] = collapsed
             imported.phrases.append(
                 ImportedPhrase(
                     text=text,
                     group_id=group_id,
                     params=params,
                     serp=serp,
+                    serp_details=serp_details,
                     source_id=source_id if keyword_id else 0,
                 )
             )
@@ -860,6 +963,8 @@ def _read_kc4_xml(data: bytes, path: Path, container: str) -> ImportedProject:
                             break
                 params: dict[str, Any] = {}
                 serp: dict[str, list[str]] = {}
+                serp_details: dict[str, list[dict[str, Any]]] = {}
+                collected: dict[str, list[dict[str, Any]]] = defaultdict(list)
                 children: list[ET.Element] = []
                 for child in element:
                     child_tag = tag_of(child)
@@ -889,13 +994,31 @@ def _read_kc4_xml(data: bytes, path: Path, container: str) -> ImportedProject:
                             or child.attrib.get("Engine")
                             or "Google"
                         )
-                        serp.setdefault(engine, []).append(url)
+                        collected[engine].append(
+                            {
+                                "url": url,
+                                "position": _as_int(
+                                    child.attrib.get("position")
+                                    or child.attrib.get("Position")
+                                ),
+                                "nps": _as_int(child.attrib.get("nps")),
+                                "prSpectr": _as_int(child.attrib.get("prSpectr")),
+                                "prNewRes": _as_int(child.attrib.get("prNewRes")),
+                                "Disabled": _as_int(child.attrib.get("Disabled")),
+                            }
+                        )
+                for engine, rows in collected.items():
+                    collapsed = _collapse_serp_rows(rows)
+                    if collapsed:
+                        serp[engine] = [row["url"] for row in collapsed]
+                        serp_details[engine] = collapsed
                 imported.phrases.append(
                     ImportedPhrase(
                         text=text,
                         group_id=group_ids.get(phrase_chain, 0),
                         params=params,
                         serp=serp,
+                        serp_details=serp_details,
                         source_id=_as_int(
                             element.attrib.get("Id")
                             or element.attrib.get("id")
@@ -1058,14 +1181,12 @@ def write_kc_xml(
     Note:
         The element names follow the shape exposed by
         ``KeyAssort.Export.ExportXmlFormatKC`` (``GetGroups`` plus
-        ``PhraseParamsXML {Name, Label, DataType}``).  Key Collector's
-        published schema is not available, so the writer is intentionally
-        self-describing and :func:`read_kc4` can read it back.
-
-        ponytail: element/attribute names are inferred from metadata, not from
-        a published schema. Ceiling: a real KC4 import may expect different
-        casing. Upgrade: validate one export in Key Collector 4 and pin the
-        names in a fixture.
+        ``PhraseParamsXML {Name, Label, DataType}``).  The structure (root
+        ``XMLFieldsKC``, ``groups``/``group name``/``phrases``/``phrase
+        text``/``params``/``param``/``urls``/``url engine position``) is
+        pinned by the real oracle export fixture
+        ``tests/data/oracle-export.kc4``; the writer can read that file back
+        through :func:`read_kc4`.
     """
     target = Path(path)
     labels = _param_labels(project)
@@ -1560,13 +1681,25 @@ def _find_child_group(project: Any, tab: str, parent_id: int, name: str) -> int 
 
 
 def _ensure_group_path(
-    project: Any, path: Any, tab: str, parent_id: int = 0
+    project: Any,
+    path: Any,
+    tab: str,
+    parent_id: int = 0,
+    *,
+    max_depth: int = MAX_IMPORT_DEPTH,
 ) -> tuple[int, int, int]:
-    """Создать/найти путь групп; вернуть ``(leaf_id, created, reused)``."""
+    """Создать/найти путь групп; вернуть ``(leaf_id, created, reused)``.
+
+    Уровни глубже ``max_depth`` схлопываются в группу лимита: фраза всё
+    равно получит существующую группу, поэтому не теряется.
+    """
     tab = db.normalize_tab(tab)
     parent = int(parent_id)
     created = reused = 0
+    depth = 0
     for name in _split_group_path(path):
+        if depth >= int(max_depth):
+            break
         found = _find_child_group(project, tab, parent, name)
         if found is None:
             found = project._insert_group(name, parent, tab)
@@ -1574,6 +1707,7 @@ def _ensure_group_path(
         else:
             reused += 1
         parent = found
+        depth += 1
     return parent, created, reused
 
 
@@ -1730,9 +1864,11 @@ def import_structure_txt(
     """Import a tab-indented category tree into the results tab.
 
     Each line is ``"\\t" * depth + name``.  A depth jump of more than one level
-    is clamped to the previous level + 1 so malformed files still import.
-    Existing groups with the same name under the same parent are reused, so a
-    repeated import does not duplicate the tree.
+    is clamped to the previous level + 1 so malformed files still import, and
+    nesting deeper than :data:`MAX_IMPORT_DEPTH` collapses into the level at
+    the limit (names stay as siblings, so no group is lost).  Existing groups
+    with the same name under the same parent are reused, so a repeated import
+    does not duplicate the tree.
 
     Args:
         project: Open :class:`keyassort.kap.KapProject`.
@@ -1776,6 +1912,8 @@ def import_structure_txt(
                 continue
             if previous_depth >= 0 and depth > previous_depth + 1:
                 depth = previous_depth + 1
+            if depth >= MAX_IMPORT_DEPTH:
+                depth = MAX_IMPORT_DEPTH - 1
             if depth >= len(chain):
                 depth = len(chain) - 1
             parent = chain[depth]
@@ -2565,6 +2703,22 @@ def _apply_params(
     return len(updates)
 
 
+def _source_serp_engine(source: Any) -> int:
+    """Движок SERP из настроек источника (``Properties.SearchSystem``).
+
+    Оракул берёт движок из ``GlobalParams.dataCollectionSettings``; в ``.kap``
+    это ключ ``SearchSystem`` (1 Yandex / 2 Google). Без ключа — Google.
+    """
+    conn = source.connection
+    if db.table_exists(conn, "Properties"):
+        row = conn.execute(
+            "SELECT PropertyValue FROM Properties WHERE PropertyName = 'SearchSystem'"
+        ).fetchone()
+        if row is not None and _as_int(row[0]) in (1, 2):
+            return _as_int(row[0])
+    return 2
+
+
 def _copy_serp(
     source: Any,
     target: Any,
@@ -2580,9 +2734,13 @@ def _copy_serp(
         and db.table_exists(target_conn, "UrlsAll")
     ):
         return
+    source_engine = _source_serp_engine(source)
+    summary["serp_engine"] = source_engine
     url_cache: dict[str, int] = {}
     for row in target_conn.execute("SELECT id, url FROM UrlsAll"):
         url_cache[str(row["url"])] = int(row["id"])
+    seen_hosts: dict[tuple[int, int], set[str]] = defaultdict(set)
+    seen_urls: dict[tuple[int, int], set[str]] = defaultdict(set)
     source_ids = list(phrase_map)
     for start in range(0, len(source_ids), 400):
         chunk = source_ids[start : start + 400]
@@ -2601,6 +2759,18 @@ def _copy_serp(
             url = str(row["url"] or "")
             if new_phrase is None or not url:
                 continue
+            engine = _as_int(row["engine"])
+            if engine not in (1, 2):
+                engine = source_engine
+            key = (new_phrase, engine)
+            host = str(row["host"] or "").strip().casefold() or _host_key(url)
+            if host and host in seen_hosts[key]:
+                continue
+            if url in seen_urls[key]:
+                continue
+            host_key = host[4:] if host.startswith("www.") else host
+            if host_key in seen_hosts[key]:
+                continue
             url_id = url_cache.get(url)
             if url_id is None:
                 cursor = target_conn.execute(
@@ -2616,7 +2786,7 @@ def _copy_serp(
                 url_cache[url] = url_id
             exists = target_conn.execute(
                 "SELECT 1 FROM SprUrls WHERE id_phrase = ? AND npp = ? AND SearchSystem = ? LIMIT 1",
-                (new_phrase, int(row["npp"]), int(row["engine"] or 0)),
+                (new_phrase, int(row["npp"]), engine),
             ).fetchone()
             if exists is not None:
                 continue
@@ -2631,9 +2801,11 @@ def _copy_serp(
                     int(row["prSpectr"] or 0),
                     int(row["prNewRes"] or 0),
                     int(row["Disabled"] or 0),
-                    int(row["engine"] or 0),
+                    engine,
                 ),
             )
+            seen_hosts[key].add(host_key)
+            seen_urls[key].add(url)
             summary["serp_rows_added"] += 1
 
 
@@ -2994,6 +3166,9 @@ def merge_projects(
     The results tree, cluster tree, phrases, parameters and SERP rows of
     ``source`` are copied into ``target``.  Source ids are remapped; phrase
     texts already present in ``target`` are reused instead of duplicated.
+    SERP rows keep their engine, duplicate hosts collapse per phrase/engine,
+    and rows with an unknown engine fall back to the source project's
+    ``Properties.SearchSystem`` (``summary["serp_engine"]``).
 
     Args:
         target: Open read/write :class:`keyassort.kap.KapProject`.
@@ -3282,9 +3457,11 @@ def import_kc4(
     * ``right`` (default) - ``ResTable`` группы/листья, ``Cluster=-1``.
 
     Existing phrases are reused by text, groups are reused by name under the
-    same parent, so importing twice is idempotent.  SERP rows are only written
-    when the phrase has no rows for that engine, unless ``update_serp=True``
-    replaces that engine's block.
+    same parent, so importing twice is idempotent.  SERP rows are written with
+    the oracle ``nps``/``prSpectr``/``prNewRes``/``Disabled`` fields per
+    ``DataRowStruct``; duplicate hosts collapse to the best position and the
+    previous engine block is deleted before the insert (``cmdDelUrls``), so a
+    re-import never accumulates rows.  ``ListUrls`` pins are copied too.
 
     Args:
         project: Open read/write :class:`keyassort.kap.KapProject`.
@@ -3296,7 +3473,8 @@ def import_kc4(
             imports every group.
         engine_map: Key Collector engine name -> ``yandex``/``google``.
         update_params: Перезаписывать непустые ``ParValueImp``.
-        update_serp: Заменять существующие ``SprUrls`` выбранного движка.
+        update_serp: Оставлен для совместимости: оракул (``cmdDelUrls``)
+            всегда чистит старые ``SprUrls`` импортируемых фраз.
 
     Returns:
         Summary with ``mode``, ``groups``, ``phrases``, ``phrases_added``,
@@ -3329,6 +3507,7 @@ def import_kc4(
         "phrases_moved": 0,
         "serp_rows": 0,
         "params": 0,
+        "list_urls": 0,
         "warnings": list(imported.warnings),
     }
     tab = CLUSTER_TAB if goal == "left" else RESULT_TAB
@@ -3403,34 +3582,42 @@ def import_kc4(
         return len(updates)
 
     def write_serp(phrase_id: int, item: ImportedPhrase) -> None:
-        for engine, urls in item.serp.items():
+        blocks = item.serp_details or {
+            engine: [
+                {"url": url, "position": position}
+                for position, url in enumerate(urls, start=1)
+            ]
+            for engine, urls in item.serp.items()
+        }
+        for engine, values in blocks.items():
             code = engine_code(engine)
             if code is None:
                 continue
-            exists = conn.execute(
-                "SELECT 1 FROM SprUrls WHERE id_phrase = ? AND SearchSystem = ? LIMIT 1",
+            collapsed = _collapse_serp_rows(values)
+            if not collapsed:
+                continue
+            # Оракул (cmdDelUrls) чистит блок движка всегда: переимпорт не копит дубли.
+            conn.execute(
+                "DELETE FROM SprUrls WHERE id_phrase = ? AND SearchSystem = ?",
                 (phrase_id, code),
-            ).fetchone()
-            if exists is not None:
-                if not update_serp:
-                    continue
-                conn.execute(
-                    "DELETE FROM SprUrls WHERE id_phrase = ? AND SearchSystem = ?",
-                    (phrase_id, code),
-                )
-            position = 0
-            for url in urls:
-                clean_url = (url or "").strip()
-                if not clean_url:
-                    continue
-                url_id = _ensure_url(conn, clean_url)
+            )
+            for position, row in enumerate(collapsed, start=1):
+                url_id = _ensure_url(conn, row["url"])
                 if url_id is None:
                     continue
-                position += 1
                 conn.execute(
-                    "INSERT INTO SprUrls (id_phrase, npp, id_url, SearchSystem) "
-                    "VALUES (?, ?, ?, ?)",
-                    (phrase_id, position, url_id, code),
+                    "INSERT INTO SprUrls (id_phrase, npp, id_url, nps, prSpectr, "
+                    "prNewRes, Disabled, SearchSystem) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        phrase_id,
+                        position,
+                        url_id,
+                        int(row.get("nps") or 0),
+                        int(row.get("prSpectr") or 0),
+                        int(row.get("prNewRes") or 0),
+                        int(row.get("Disabled") or 0),
+                        code,
+                    ),
                 )
                 summary["serp_rows"] += 1
 
@@ -3438,6 +3625,8 @@ def import_kc4(
         group_map: dict[int, int] = {0: int(parent_id)}
         if goal != "one_list":
             placing: set[int] = set()
+            depth_of: dict[int, int] = {0: 0}
+            clamp_of: dict[int, int] = {0: int(parent_id)}
 
             def place_group(gid: int, parent_new: int | None = None) -> None:
                 if gid in group_map or gid not in by_id:
@@ -3456,6 +3645,13 @@ def import_kc4(
                     new_parent = parent_new
                 else:
                     new_parent = int(parent_id)
+                depth = depth_of.get(source_parent, 0) + 1
+                depth_of[gid] = depth
+                if depth > MAX_IMPORT_DEPTH:
+                    new_parent = clamp_of.get(source_parent, int(parent_id))
+                    clamp_of[gid] = new_parent
+                else:
+                    clamp_of[gid] = gid
                 found = _find_child_group(project, tab, new_parent, group.name)
                 if found is None:
                     found = project._insert_group(group.name, new_parent, tab)
@@ -3584,4 +3780,15 @@ def import_kc4(
                 )
             summary["params"] += write_params(phrase_id, item.params, update_params)
             write_serp(phrase_id, item)
+        if imported.list_urls and db.table_exists(conn, "ListUrls"):
+            known = {
+                int(row[0]) for row in conn.execute("SELECT id_url FROM ListUrls")
+            }
+            for url in imported.list_urls:
+                url_id = _ensure_url(conn, url)
+                if url_id is None or url_id in known:
+                    continue
+                conn.execute("INSERT INTO ListUrls (id_url) VALUES (?)", (url_id,))
+                known.add(url_id)
+                summary["list_urls"] += 1
     return summary

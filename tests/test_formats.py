@@ -606,17 +606,25 @@ def _build_kc4_sqlite(path: Path, with_groups: bool = True) -> Path:
         conn.execute("INSERT INTO SearchEngines (Id, Name) VALUES (2, 'Google')")
         conn.execute(
             "CREATE TABLE SerpUrls (KeywordId INTEGER, SearchEngineId INTEGER, "
-            "Position INTEGER, Url BLOB)"
+            "Position INTEGER, Url BLOB, nps INTEGER, prSpectr INTEGER, "
+            "prNewRes INTEGER, Disabled INTEGER)"
         )
         conn.executemany(
-            "INSERT INTO SerpUrls (KeywordId, SearchEngineId, Position, Url) VALUES (?, ?, ?, ?)",
+            "INSERT INTO SerpUrls (KeywordId, SearchEngineId, Position, Url, nps, "
+            "prSpectr, prNewRes, Disabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                (1, 2, 1, "https://google.example/one"),
-                (1, 2, 2, "https://google.example/two"),
-                (1, 1, 1, "https://yandex.example/one"),
-                (2, 2, 1, "https://google.example/three"),
+                (1, 2, 1, "https://google.example/one", 0, 1, 0, 0),
+                (1, 2, 2, "https://google.example/two", 1, 0, 1, 0),
+                (1, 1, 1, "https://yandex.example/one", 0, 0, 0, 0),
+                (2, 2, 1, "https://google.example/three", 0, 0, 0, 0),
             ],
         )
+        conn.execute("CREATE TABLE UrlsAll (Id INTEGER PRIMARY KEY, Url TEXT)")
+        conn.execute(
+            "INSERT INTO UrlsAll (Id, Url) VALUES (1, 'https://pinned.example/page')"
+        )
+        conn.execute("CREATE TABLE ListUrls (Id_url INTEGER)")
+        conn.execute("INSERT INTO ListUrls (Id_url) VALUES (1)")
         conn.commit()
     finally:
         conn.close()
@@ -639,11 +647,11 @@ def test_read_kc4_sqlite_groups_params_and_serp(tmp_path):
     assert by_text["купить слона"].params["P_N1"] == 100
     assert by_text["купить слона"].params["P_N2"] == 500
     assert by_text["купить слона"].params["Comment"] == "note"
-    assert by_text["купить слона"].serp["Google"] == [
-        "https://google.example/one",
-        "https://google.example/two",
-    ]
+    assert by_text["купить слона"].serp["Google"] == ["https://google.example/one"]
+    assert by_text["купить слона"].serp_details["Google"][0]["nps"] == 0
+    assert by_text["купить слона"].serp_details["Google"][0]["prSpectr"] == 1
     assert by_text["купить слона"].serp["Yandex"] == ["https://yandex.example/one"]
+    assert imported.list_urls == ["https://pinned.example/page"]
     assert any("compressed" in warning for warning in imported.warnings)
 
 
@@ -660,10 +668,15 @@ def test_import_kc4_writes_groups_phrases_params_and_serp(tmp_path):
     target = tmp_path / "target.kap"
     build_project(target)
     with KapProject(target) as project:
+        # Минимальная фикстура .kap не содержит ListUrls; в реальной схеме
+        # (docs/schema.sql) таблица есть всегда.
+        with transaction(project.connection):
+            project.connection.execute("CREATE TABLE IF NOT EXISTS ListUrls (id_url INTEGER NULL)")
         summary = import_kc4(project, source)
         assert summary["groups"] == 2
         assert summary["phrases"] == 2
-        assert summary["serp_rows"] == 4
+        assert summary["serp_rows"] == 3
+        assert summary["list_urls"] == 1
         assert summary["params"] >= 4
 
         names = {group.name for group in project.groups()}
@@ -673,19 +686,31 @@ def test_import_kc4_writes_groups_phrases_params_and_serp(tmp_path):
         rows = project.connection.execute(
             "SELECT count(*) FROM SprUrls WHERE id_phrase = ?", (phrase.phrase_id,)
         ).fetchone()[0]
-        assert rows == 3
+        assert rows == 2
+        details = project.connection.execute(
+            "SELECT npp, nps, prSpectr, prNewRes FROM SprUrls "
+            "WHERE id_phrase = ? AND SearchSystem = 2 ORDER BY npp",
+            (phrase.phrase_id,),
+        ).fetchall()
+        assert [tuple(row) for row in details] == [(1, 0, 1, 0)]
+        pinned = project.connection.execute(
+            "SELECT count(*) FROM ListUrls"
+        ).fetchone()[0]
+        assert pinned == 1
         params = project.connection.execute(
             "SELECT P_N1, P_N2 FROM ParValueImp WHERE ID = ?", (phrase.phrase_id,)
         ).fetchone()
         assert tuple(params) == (100, 500)
 
-        # Importing again reuses phrases and does not duplicate SERP rows.
+        # Повторный импорт чистит старый блок движка (cmdDelUrls) и пишет заново:
+        # число строк не растёт.
         again = import_kc4(project, source)
         assert again["phrases"] == 2
-        assert again["serp_rows"] == 0
+        assert again["serp_rows"] == 3
+        assert again["list_urls"] == 0
         assert project.connection.execute(
             "SELECT count(*) FROM SprUrls WHERE id_phrase = ?", (phrase.phrase_id,)
-        ).fetchone()[0] == 3
+        ).fetchone()[0] == 2
 
 
 def test_read_kc4_sqlite_text_group_path(tmp_path):

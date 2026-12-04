@@ -1,0 +1,91 @@
+<?xml version='1.0' encoding='utf-8'?>
+<XMLFieldsKC>
+  <groups>
+    <group name="АНГЛИЙСКИЙ">
+      <phrases></phrases>
+      <groups>
+        <group name="lms learning management system">
+          <phrases>
+            <phrase text="learning management systems lms">
+              <params>
+                <param Name="P_N1" Label="Min search volume" DataType="numeric">0</param>
+                <param Name="P_N10" Label="P_N10" DataType="numeric">0</param>
+                <param Name="P_N10Date" Label="P_N10Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N1Date" Label="P_N1Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N2" Label="Max search volume" DataType="numeric">0</param>
+                <param Name="P_N2Date" Label="P_N2Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N3" Label="Competition index" DataType="numeric">0</param>
+                <param Name="P_N3Date" Label="P_N3Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N4" Label="CPC" DataType="numeric">0</param>
+                <param Name="P_N4Date" Label="P_N4Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N5" Label="P_N5" DataType="numeric">0</param>
+                <param Name="P_N5Date" Label="P_N5Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N6" Label="P_N6" DataType="numeric">0</param>
+                <param Name="P_N6Date" Label="P_N6Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N7" Label="P_N7" DataType="numeric">0</param>
+                <param Name="P_N7Date" Label="P_N7Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N8" Label="P_N8" DataType="numeric">0</param>
+                <param Name="P_N8Date" Label="P_N8Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N9" Label="P_N9" DataType="numeric">0</param>
+                <param Name="P_N9Date" Label="P_N9Date" DataType="numeric">1900-01-01 00:00:00</param>
+              </params>
+              <urls>
+                <url engine="Google" position="1">https://ava-inc.com/en/blog-post/importance-of-lms-today-learning-management-systems/</url>
+                <url engine="Google" position="2">https://www.linkedin.com/pulse/what-lms-comprehensive-guide-learning-management-systems-2024-spg7f</url>
+                <url engine="Google" position="3">https://frontcore.com/blog/the-power-of-learning-management-systems-lms/</url>
+                <url engine="Google" position="4">https://www.heropa.com/glossary/learning-management-system-lms</url>
+                <url engine="Google" position="5">https://accessally.com/blog/types-learning-management-system/</url>
+                <url engine="Google" position="6">https://www.bccd.org.uk/learning-management-system-lms-definition-benefits-trends-challenges/</url>
+                <url engine="Google" position="7">https://knowledge.pltw.org/s/article/What-is-a-Learning-Management-System-LMS</url>
+                <url engine="Google" position="8">https://raccoongang.com/blog/what-lms-learn-basics/</url>
+                <url engine="Google" position="9">https://en.online-learning.bg/learning-management-systems</url>
+                <url engine="Google" position="10">https://education.adaptit.tech/knowledge-hub/what-is-a-lms/</url>
+              </urls>
+            </phrase>
+            <phrase text="lms crm">
+              <params>
+                <param Name="P_N1" Label="Min search volume" DataType="numeric">50</param>
+                <param Name="P_N10" Label="P_N10" DataType="numeric">0</param>
+                <param Name="P_N10Date" Label="P_N10Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N1Date" Label="P_N1Date" DataType="numeric">2026-12-01 00:00:00</param>
+                <param Name="P_N2" Label="Max search volume" DataType="numeric">50</param>
+                <param Name="P_N2Date" Label="P_N2Date" DataType="numeric">2026-12-01 00:00:00</param>
+                <param Name="P_N3" Label="Competition index" DataType="numeric">40</param>
+                <param Name="P_N3Date" Label="P_N3Date" DataType="numeric">2026-12-01 00:00:00</param>
+                <param Name="P_N4" Label="CPC" DataType="numeric">1347.04</param>
+                <param Name="P_N4Date" Label="P_N4Date" DataType="numeric">2026-12-01 00:00:00</param>
+                <param Name="P_N5" Label="P_N5" DataType="numeric">0</param>
+                <param Name="P_N5Date" Label="P_N5Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N6" Label="P_N6" DataType="numeric">0</param>
+                <param Name="P_N6Date" Label="P_N6Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N7" Label="P_N7" DataType="numeric">0</param>
+                <param Name="P_N7Date" Label="P_N7Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N8" Label="P_N8" DataType="numeric">0</param>
+                <param Name="P_N8Date" Label="P_N8Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_N9" Label="P_N9" DataType="numeric">0</param>
+                <param Name="P_N9Date" Label="P_N9Date" DataType="numeric">1900-01-01 00:00:00</param>
+                <param Name="P_S1" Label="Competition" DataType="string">Medium</param>
+                <param Name="P_S2" Label="Market" DataType="string">US</param>
+                <param Name="P_S3" Label="Language" DataType="string">en</param>
+                <param Name="P_S4" Label="Vertical" DataType="string">infoproducts</param>
+              </params>
+              <urls>
+                <url engine="Google" position="1">https://www.youtube.com/watch?v=ZDNBAMrD4LE</url>
+                <url engine="Google" position="2">https://sendpulse.com/ru/features/edu/lms</url>
+                <url engine="Google" position="3">https://amsales.ru/journal/lms-sistema-kak-vybrat-platformu-obucheniya/</url>
+                <url engine="Google" position="4">https://edumotion.ru/blog/chto-takoe-lms/</url>
+                <url engine="Google" position="5">https://www.ispring.ru/elearning-insights/6-best-lms-in-russia-by-users-opinion</url>
+                <url engine="Google" position="6">https://sendpulse.com/ru/blog/how-to-choose-an-lms</url>
+                <url engine="Google" position="7">https://hrbp.ru/blog/chto-takoe-lms-dlya-biznesa</url>
+                <url engine="Google" position="8">https://workspace.ru/blog/5-populyarnyh-lms-dlya-onlayn-obucheniya-obzor-i-sovety-po-vyboru-ot-komandy-purrweb/</url>
+                <url engine="Google" position="9">https://getcourse.ru/blog?tagNames=CRM</url>
+                <url engine="Google" position="10">https://blog.eduson.academy/articles/biznes/crm-sistemy-kakimi-byvayut-i-kak-vybrat-s-uchetom-tseley-biznesa/</url>
+              </urls>
+            </phrase>
+          </phrases>
+          <groups></groups>
+        </group>
+      </groups>
+    </group>
+  </groups>
+</XMLFieldsKC>

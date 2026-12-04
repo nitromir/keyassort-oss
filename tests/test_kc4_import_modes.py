@@ -84,7 +84,7 @@ def test_kc4_fixture_file_is_readable(tmp_path):
         summary = import_kc4(project, FIXTURE_KC4, mode="right")
         assert summary["groups"] == 2
         assert summary["phrases"] == 2
-        assert summary["serp_rows"] == 4
+        assert summary["serp_rows"] == 3
 
 
 def test_kc4_one_list_writes_only_phrases(tmp_path):
@@ -163,7 +163,7 @@ def test_kc4_right_mode_is_default_and_idempotent(tmp_path):
         again = import_kc4(project, source)
         assert again["groups"] == 0
         assert again["phrases"] == 2
-        assert again["serp_rows"] == 0
+        assert again["serp_rows"] == 3
         assert project.connection.execute(
             "SELECT count(*) FROM ResTable WHERE isGroup = 0 AND PhraseID IN "
             "(SELECT Id FROM Phrases WHERE Phrase IN (?, ?))",
@@ -289,7 +289,7 @@ def test_kc4_update_serp_replaces_selected_engine(tmp_path):
                 (phrase_id,),
             )
         ]
-        assert urls == ["https://google.example/one", "https://google.example/two"]
+        assert urls == ["https://google.example/one"]
 
 
 def test_kc4_unknown_mode_raises(tmp_path):

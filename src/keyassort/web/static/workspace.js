@@ -727,6 +727,7 @@
     try {
       var query = "/api/workspace/tree?tab=" + encodeURIComponent(tab) +
         (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "") +
+        "&engine=" + encodeURIComponent(state.engine) +
         (state.hidden ? "&hidden=1" : "");
       var payload = await api(query, { signal: controller.signal });
       data.nodes = payload.nodes || [];
@@ -1144,6 +1145,7 @@
         "/api/workspace/phrases?tab=" + encodeURIComponent(tab) +
         "&group_id=" + encodeURIComponent(groupId) +
         (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "") +
+        "&engine=" + encodeURIComponent(state.engine) +
         (state.hidden ? "&hidden=1" : "") +
         "&limit=500&offset=" + encodeURIComponent(offset || 0)
       );
@@ -1890,6 +1892,10 @@
     }
   }
 
+  function engineLabel(engine) {
+    return engine === "yandex" ? "Yandex" : "Google";
+  }
+
   function syncClusterDialog() {
     var overlay = qs('[data-modal="cluster"]');
     var settings = state.settings;
@@ -1898,7 +1904,8 @@
     qs('select[name="mode"]', overlay).value = settings.clusterMode || "middle";
     qs('select[name="top_n"]', overlay).value = String(settings.clusterTop || 20);
     qs('input[name="migration"]', overlay).checked = settings.clusterMigration !== false;
-    qs('select[name="engine"]', overlay).value = state.engine;
+    var engineNode = qs("[data-cluster-engine]", overlay);
+    if (engineNode) engineNode.textContent = engineLabel(state.engine);
   }
 
   function openClusterDialog() {
@@ -1912,7 +1919,6 @@
     var mode = qs('select[name="mode"]', overlay).value;
     var strength = qs('input[name="strength"]', overlay).value;
     var topN = qs('select[name="top_n"]', overlay).value;
-    var engine = qs('select[name="engine"]', overlay).value;
     var migration = qs('input[name="migration"]', overlay).checked;
     var button = qs('[data-confirm="cluster"]', overlay);
     state.busy = true;
@@ -1926,7 +1932,8 @@
           mode: mode,
           strength: strength,
           top_n: topN,
-          engine: engine,
+          engine: state.engine,
+          tab_id: state.tabs.clusters.tabId || "",
           migration: migration ? "1" : "0"
         })
       });
@@ -1938,7 +1945,9 @@
       if (spinner) spinner.value = String(strength);
       saveSettings();
       overlay.hidden = true;
-      setStatus("Готово: кластеров " + fmt(result.clusters || 0) + ", фраз " + fmt(result.phrases || 0) +
+      setStatus("Готово (" + engineLabel(result.engine || state.engine) + "): кластеров " +
+        fmt(result.clusters || 0) + ", фраз " + fmt(result.phrases || 0) +
+        (result.requested ? ", собрано " + fmt(result.collected || 0) + " из " + fmt(result.requested) : "") +
         (result.expanded ? ", расширено " + fmt(result.expanded) : ""));
       await loadTree("clusters");
       if (result.expanded) await loadTree("results");
@@ -2091,14 +2100,36 @@
     qsa("[data-zoom-value]").forEach(function (item) { item.textContent = state.zoom + "%"; });
   }
 
-  function setEngine(engine) {
-    state.engine = engine;
-    localStorage.setItem("ka.engine", engine);
+  function applyEngine(engine) {
+    state.engine = engine === "yandex" ? "yandex" : "google";
     qsa(".ka-engine").forEach(function (button) {
-      button.classList.toggle("active", button.dataset.engine === engine);
+      button.classList.toggle("active", button.dataset.engine === state.engine);
     });
-    var select = qs('select[name="engine"]', qs('[data-modal="cluster"]'));
-    if (select) select.value = engine;
+    var engineNode = qs("[data-cluster-engine]");
+    if (engineNode) engineNode.textContent = engineLabel(state.engine);
+  }
+
+  async function setEngine(engine) {
+    var next = engine === "yandex" ? "yandex" : "google";
+    var changed = next !== state.engine;
+    applyEngine(next);
+    localStorage.setItem("ka.engine", state.engine);
+    if (!changed) return;
+    // The oracle's ChangeSearchSystemAsync refreshes both panes for the new
+    // engine: counters, tree stats and the per-phrase CntMainPage /
+    // Релевантная страница values must not stay stale.
+    ["clusters", "results"].forEach(function (tab) {
+      state.tabs[tab].phrases.clear();
+    });
+    await reloadBothTabs();
+    ["clusters", "results"].forEach(function (tab) {
+      var data = state.tabs[tab];
+      data.expanded.forEach(function (id) {
+        var node = findNode(data.nodes, id);
+        if (node && Number(node.count || 0) > 0) loadPhrases(tab, id, 0);
+      });
+    });
+    setStatus("Поисковая система: " + engineLabel(state.engine));
   }
 
   function applyTooltips() {
@@ -2414,7 +2445,7 @@
       });
       qsa("[data-confirm]").forEach(function (button) { button.disabled = true; });
     }
-    setEngine(state.engine);
+    applyEngine(state.engine);
     applyZoom();
     applyTooltips();
     bindEvents();

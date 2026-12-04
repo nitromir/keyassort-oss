@@ -532,6 +532,32 @@
     }).filter(Boolean);
   }
 
+  function engineText(engine) {
+    return engine === "yandex" ? "Yandex" : "Google";
+  }
+
+  function collectCountersText() {
+    var left = state.tabs.clusters.stats || {};
+    var right = state.tabs.results.stats || {};
+    return "Поисковая система: " + engineText(collectContext.engine) +
+      ". Собрано данных: слева " + fmt(left.collected || 0) + " из " + fmt(left.phrases || 0) +
+      ", справа " + fmt(right.collected || 0) + " из " + fmt(right.phrases || 0) + ".";
+  }
+
+  function updateCollectHint(ids) {
+    if (collectContext.kind !== "serp") return;
+    var scope = qs("[data-collect-scope]").value;
+    var hint = qs("[data-collect-hint]");
+    if (scope === "selected") {
+      hint.textContent = ids.length
+        ? "Выбрано фраз: " + ids.length + ". Источник: XMLRiver."
+        : "Выберите фразы в панели или введите запрос. Источник: XMLRiver.";
+    } else {
+      hint.textContent = "Сбор по панели «" + qs("[data-collect-scope]").selectedOptions[0].textContent +
+        "». Источник: XMLRiver.";
+    }
+  }
+
   function openCollect(kind, engine) {
     collectContext = { kind: kind, engine: engine || state.engine };
     var titles = {
@@ -545,9 +571,15 @@
     var seedRow = qs("[data-collect-seed-row]");
     seedRow.hidden = ids.length > 0;
     qs("[data-collect-seed]").value = "";
-    qs("[data-collect-hint]").textContent = ids.length
-      ? "Выбрано фраз: " + ids.length + ". Источник: XMLRiver."
-      : "Выберите фразы в панели или введите запрос. Источник: XMLRiver.";
+    var serpBlock = qs("[data-collect-serp]");
+    if (serpBlock) serpBlock.hidden = kind !== "serp";
+    if (kind === "serp") {
+      qs("[data-collect-engine]").textContent = engineText(collectContext.engine);
+      qs("[data-collect-mode]").value = "new";
+      qs("[data-collect-scope]").value = ids.length ? "selected" : "left";
+      qs("[data-collect-collected]").textContent = collectCountersText();
+    }
+    updateCollectHint(ids);
     qs("[data-collect-result]").textContent = "";
     KA.openModal("collect");
   }
@@ -556,6 +588,21 @@
     if (collectController) return;
     var ids = selectedPhraseIds();
     var seed = qs("[data-collect-seed]").value.trim();
+    var scopeNode = qs("[data-collect-scope]");
+    var modeNode = qs("[data-collect-mode]");
+    var isSerp = collectContext.kind === "serp";
+    var scope = isSerp && scopeNode ? scopeNode.value : "selected";
+    var mode = isSerp && modeNode ? modeNode.value : "";
+    var scopeTab = scope === "right" ? "results" : "clusters";
+    var scopeTabId = scope === "right"
+      ? state.tabs.results.tabId
+      : state.tabs.clusters.tabId;
+    var groupId = 0;
+    if (scope === "right" && state.selected && state.selected.tab === "results" &&
+        state.selected.kind === "group") {
+      groupId = state.selected.id;
+    }
+    if (isSerp && scope !== "selected") ids = [];
     var button = qs('[data-confirm="collect"]');
     var cancel = qs('[data-cancel="collect"]');
     collectController = new AbortController();
@@ -572,6 +619,11 @@
           ids: ids.join(","),
           text: seed,
           engine: collectContext.engine,
+          mode: mode,
+          scope: scope,
+          tab: scopeTab,
+          tab_id: scopeTabId || "",
+          group_id: groupId,
           top_n: state.settings.collectTop || 20,
           region: state.settings.collectRegion || "",
           domain: state.settings.collectDomain || "",
@@ -600,9 +652,15 @@
         setStatus("Частотность обновлена: " + (payload.updated || 0));
         await KA.reloadBothTabs();
       } else {
-        result.textContent = "Записано URL: " + (payload.urls || 0);
-        setStatus("Поисковая выдача собрана: " + (payload.urls || 0) + " URL");
+        var summary = "Собрано фраз: " + (payload.collected || 0) +
+          ", пропущено: " + (payload.skipped || 0) +
+          ", записано URL: " + (payload.urls_written || payload.urls || 0) +
+          " (" + engineText(payload.engine || collectContext.engine) + ")";
+        result.textContent = summary;
+        setStatus("Поисковая выдача: " + summary);
         await KA.reloadBothTabs();
+        var counter = qs("[data-collect-collected]");
+        if (counter) counter.textContent = collectCountersText();
       }
     } catch (err) {
       var box = qs("[data-collect-result]");
@@ -1373,6 +1431,12 @@
     qsa('[data-cancel="collect"]').forEach(function (button) {
       button.addEventListener("click", cancelCollect);
     });
+    var collectScope = qs("[data-collect-scope]");
+    if (collectScope) {
+      collectScope.addEventListener("change", function () {
+        updateCollectHint(selectedPhraseIds());
+      });
+    }
     qsa('[data-confirm="duplicates"]').forEach(function (button) {
       button.addEventListener("click", runDuplicates);
     });

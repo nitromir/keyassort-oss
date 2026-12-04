@@ -710,6 +710,63 @@ def _tab_sql(alias: str, tab_id: int | None) -> tuple[str, list[Any]]:
     return f" AND {alias}.idTab = ?", [int(tab_id)]
 
 
+def _collect_scope_ids(
+    conn: sqlite3.Connection,
+    scope: str,
+    tab: str,
+    tab_id: int | None,
+    group_id: int = 0,
+) -> list[int]:
+    """Return the phrase ids of a collection scope.
+
+    ``selected`` is handled by the caller; ``pane`` means the given ``tab``,
+    while ``left``/``right``/``both`` map to the clusters and results panes
+    (or their union), mirroring the oracle's left/right/both collection
+    dialog.  ``group_id`` restricts ``results`` to one right-pane group and
+    ``clusters`` to one cluster.
+    """
+    value = str(scope or "pane").strip().lower()
+    if value in ("selected", ""):
+        return []
+    if value == "pane":
+        panes = [tab if tab in TABS else "clusters"]
+    elif value in ("left", "clusters"):
+        panes = ["clusters"]
+    elif value in ("right", "results"):
+        panes = ["results"]
+    elif value == "both":
+        panes = ["clusters", "results"]
+    else:
+        raise WebError(f"Неизвестная область сбора: {scope}", 400)
+    ids: list[int] = []
+    seen: set[int] = set()
+    for pane in panes:
+        resolved = _resolve_tab_id(conn, pane, tab_id if pane == tab else None)
+        if pane == "clusters":
+            suffix, params = _tab_sql("p", resolved)
+            sql = "SELECT p.Id FROM Phrases p WHERE p.Visible = 1" + suffix
+            if group_id > 0:
+                sql += " AND p.Cluster = ?"
+                params = [*params, int(group_id)]
+            sql += " ORDER BY p.SortOrder, p.Id"
+        else:
+            suffix, params = _tab_sql("r", resolved)
+            sql = (
+                "SELECT r.PhraseID FROM ResTable r WHERE r.isGroup = 0 "
+                "AND r.Disabled = 0" + suffix
+            )
+            if group_id > 0:
+                sql += " AND r.parentID = ?"
+                params = [*params, int(group_id)]
+            sql += " ORDER BY r.SortOrder, r.id"
+        for row in conn.execute(sql, params):
+            phrase_id = int(row[0] or 0)
+            if phrase_id and phrase_id not in seen:
+                seen.add(phrase_id)
+                ids.append(phrase_id)
+    return ids
+
+
 def _workspace_cluster_tree(
     project: KapProject,
     tab_id: int | None = None,
@@ -923,13 +980,31 @@ def _sort_workspace(node: dict[str, Any]) -> None:
         _sort_workspace(child)
 
 
+def _normalize_engine(engine: Any) -> str:
+    """Return ``"google"`` or ``"yandex"``; anything else falls back to Google."""
+    text = str(engine or "").strip().casefold()
+    return "yandex" if text in ("yandex", "яндекс", "ya", "y", "1") else "google"
+
+
+def _engine_code(engine: Any) -> int:
+    """Return the ``SprUrls.SearchSystem`` value for a normalized engine."""
+    return 1 if _normalize_engine(engine) == "yandex" else 2
+
+
 def _workspace_stats(
     project: KapProject,
     tab: str,
     tab_id: int | None = None,
+    engine: str = "google",
 ) -> dict[str, int]:
-    """Return the pane and global counters shown in the status bars."""
+    """Return the pane and global counters shown in the status bars.
+
+    ``collected`` and ``total_collected`` count phrases that have
+    ``SprUrls`` rows for exactly ``engine`` (the oracle's per-engine counter
+    ``GetCountPhrasesWithUrlsInTab``); the two engines are never unioned.
+    """
     conn = project.connection
+    search_system = _engine_code(engine)
     if tab == "clusters":
         scope, params = _tab_sql("p", tab_id)
         phrases = int(
@@ -940,8 +1015,9 @@ def _workspace_stats(
         collected = int(
             conn.execute(
                 "SELECT count(DISTINCT s.id_phrase) FROM SprUrls s "
-                "JOIN Phrases p ON p.Id = s.id_phrase WHERE p.Visible = 1" + scope,
-                params,
+                "JOIN Phrases p ON p.Id = s.id_phrase "
+                "WHERE p.Visible = 1 AND s.SearchSystem = ?" + scope,
+                [search_system, *params],
             ).fetchone()[0]
         )
     else:
@@ -956,15 +1032,16 @@ def _workspace_stats(
             conn.execute(
                 "SELECT count(DISTINCT s.id_phrase) FROM SprUrls s "
                 "JOIN ResTable r ON r.PhraseID = s.id_phrase "
-                "WHERE r.isGroup = 0 AND r.Disabled = 0" + scope,
-                params,
+                "WHERE r.isGroup = 0 AND r.Disabled = 0 AND s.SearchSystem = ?" + scope,
+                [search_system, *params],
             ).fetchone()[0]
         )
     total = int(conn.execute("SELECT count(*) FROM Phrases").fetchone()[0])
     total_collected = int(
         conn.execute(
             "SELECT count(DISTINCT s.id_phrase) FROM SprUrls s "
-            "JOIN Phrases p ON p.Id = s.id_phrase"
+            "JOIN Phrases p ON p.Id = s.id_phrase WHERE s.SearchSystem = ?",
+            (search_system,),
         ).fetchone()[0]
     )
     return {
@@ -996,6 +1073,7 @@ def _workspace_phrase_rows(
     limit: int,
     offset: int,
     include_hidden: bool = False,
+    engine: str = "google",
 ) -> tuple[list[dict[str, Any]], int | None]:
     """Return one page of phrase rows plus the unpaged total.
 
@@ -1004,16 +1082,29 @@ def _workspace_phrase_rows(
     ``search`` is evaluated in Python because phrase texts are encrypted and
     ``KapProject.phrases`` has no ``idTab`` filter.  The scan is capped at
     :data:`WORKSPACE_SCAN_LIMIT` rows per request.
+
+    ``engine`` selects the displayed per-engine values, matching the oracle's
+    single active engine: ``CntMainPage_G``/``CntMainPage_Y`` and the URL
+    behind ``idUrlRelevantPage_G``/``idUrlRelevantPage_Y`` (the column stores
+    ``RelevantURL.id``, not ``UrlsAll.id``).
     """
     conn = project.connection
+    engine_name = _normalize_engine(engine)
+    suffix = "Y" if engine_name == "yandex" else "G"
+    cnt_column = f"p.CntMainPage_{suffix}"
+    relevant_column = f"p.idUrlRelevantPage_{suffix}"
     if tab == "clusters":
         scope, params = _tab_sql("p", tab_id)
         visible_sql = "" if include_hidden else " AND p.Visible = 1"
         sql = (
             "SELECT p.Id, p.Id, p.Phrase, p.Cluster, p.SortOrder, p.BackColor, p.Visible, "
-            "p.GeoMatchesYandex, p.GeoMatchesGoogle, p.CntMainPage_Y, NULL, NULL, "
+            "p.GeoMatchesYandex, p.GeoMatchesGoogle, " + cnt_column + ", "
+            "COALESCE(ru.url, ''), NULL, "
             + ", ".join(f"v.{name}" for name in _PHRASE_FIELDS)
-            + " FROM Phrases p LEFT JOIN ParValueImp v ON v.ID = p.Id "
+            + " FROM Phrases p "
+            f"LEFT JOIN RelevantURL rel ON rel.id = {relevant_column} "
+            "LEFT JOIN UrlsAll ru ON ru.id = rel.URLID "
+            "LEFT JOIN ParValueImp v ON v.ID = p.Id "
             "WHERE 1 = 1" + visible_sql + scope + " AND p.Cluster = ? "
             "ORDER BY p.SortOrder, p.Id"
         )
@@ -1024,9 +1115,11 @@ def _workspace_phrase_rows(
         sql = (
             "SELECT r.id, r.PhraseID, COALESCE(NULLIF(r.Phrase, ''), p.Phrase), r.parentID, "
             "r.SortOrder, r.BackColor, r.Disabled, p.GeoMatchesYandex, p.GeoMatchesGoogle, "
-            "p.CntMainPage_Y, NULL, r.Comment, "
+            + cnt_column + ", COALESCE(ru.url, ''), r.Comment, "
             + ", ".join(f"v.{name}" for name in _PHRASE_FIELDS)
             + " FROM ResTable r LEFT JOIN Phrases p ON p.Id = r.PhraseID "
+            f"LEFT JOIN RelevantURL rel ON rel.id = {relevant_column} "
+            "LEFT JOIN UrlsAll ru ON ru.id = rel.URLID "
             "LEFT JOIN ParValueImp v ON v.ID = r.PhraseID "
             "WHERE r.isGroup = 0" + disabled_sql + scope + " AND r.parentID = ? "
             "ORDER BY r.SortOrder, r.id"
@@ -1057,6 +1150,7 @@ def _workspace_phrase_rows(
                 "geo_g": row[8],
                 "cnt_main_page": row[9],
                 "relevant_page": row[10] or "",
+                "engine": engine_name,
                 "comment": row[11] or "",
                 "volume": params_map.get("P_N1"),
                 "p_n2": params_map.get("P_N2"),
@@ -1826,9 +1920,11 @@ def create_app(
         tab: str = "clusters",
         tab_id: int | None = None,
         hidden: int = 0,
+        engine: str = "google",
     ):
         if tab not in TABS:
             raise WebError(f"Неизвестная вкладка: {tab}", 400)
+        engine_name = _normalize_engine(engine)
         with _open(request.app.state.kap_path, readonly=True) as project:
             resolved = _resolve_tab_id(project.connection, tab, tab_id)
             nodes = (
@@ -1836,10 +1932,17 @@ def create_app(
                 if tab == "clusters"
                 else _workspace_result_tree(project, resolved, bool(hidden))
             )
-            stats = _workspace_stats(project, tab, resolved)
+            stats = _workspace_stats(project, tab, resolved, engine_name)
             tabs = _pane_tabs(project)
         stats["groups"] = sum(1 for _node, _depth in _walk(nodes))
-        return {"tab": tab, "tab_id": resolved, "nodes": nodes, "stats": stats, "tabs": tabs}
+        return {
+            "tab": tab,
+            "tab_id": resolved,
+            "engine": engine_name,
+            "nodes": nodes,
+            "stats": stats,
+            "tabs": tabs,
+        }
 
     @app.get("/api/workspace/phrases")
     def workspace_phrases(
@@ -1851,21 +1954,24 @@ def create_app(
         search: str = "",
         tab_id: int | None = None,
         hidden: int = 0,
+        engine: str = "google",
     ):
         if tab not in TABS:
             raise WebError(f"Неизвестная вкладка: {tab}", 400)
         limit = max(1, min(int(limit or 500), 1000))
         offset = max(0, int(offset or 0))
+        engine_name = _normalize_engine(engine)
         with _open(request.app.state.kap_path, readonly=True) as project:
             resolved = _resolve_tab_id(project.connection, tab, tab_id)
             phrases, total = _workspace_phrase_rows(
                 project, tab, resolved, int(group_id), search.strip(), limit, offset,
-                include_hidden=bool(hidden),
+                include_hidden=bool(hidden), engine=engine_name,
             )
         return {
             "tab": tab,
             "tab_id": resolved,
             "group_id": int(group_id),
+            "engine": engine_name,
             "phrases": phrases,
             "total": total,
             "limit": limit,
@@ -3310,9 +3416,25 @@ def create_app(
         domain: str = Form(""),
         language: str = Form(""),
         device: str = Form(""),
+        mode: str = Form(""),
+        scope: str = Form("selected"),
+        tab: str = Form("clusters"),
+        tab_id: int | None = Form(None),
+        group_id: int = Form(0),
     ):
         """Collect suggestions, Wordstat frequency or SERP through XMLRiver.
 
+        SERP collection follows the oracle's ``TypeOfDataCollection`` modes:
+
+        * ``mode=new`` - skip phrases that already have ``SprUrls`` rows for
+          the engine; nothing is deleted.
+        * ``mode=all`` - re-collect; only the target engine's rows are
+          replaced, the other engine's block is untouched.
+        * when ``mode`` is omitted the legacy replace path is kept (``all``),
+          so the find/reparse caller needs no change.
+
+        ``scope`` selects the phrase set for SERP: ``selected`` (the ``ids``
+        form field), ``pane`` (``tab``), ``left``/``right`` or ``both``.
         Credentials come from ``XMLRIVER_URL`` / ``XMLRIVER_USER`` /
         ``XMLRIVER_KEY``, the ``OSS.XmlRiverUrl`` project property or the
         vendor's global ``SettingsDB``.  Without them the endpoint answers 400
@@ -3320,10 +3442,90 @@ def create_app(
         """
         if kind not in ("suggestions", "questions", "wordstat", "serp"):
             raise WebError(f"Неизвестный тип сбора: {kind}", 400)
+        engine_name = _normalize_engine(engine)
+        phrase_ids = [int(item) for item in ids.replace(" ", "").split(",") if item]
+        phrase_ids = list(dict.fromkeys(phrase_ids))
         with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            text_rows: list[tuple[int, str]] = []
+            for phrase_id in phrase_ids:
+                row = conn.execute(
+                    "SELECT Phrase FROM Phrases WHERE Id = ?", (phrase_id,)
+                ).fetchone()
+                if row is not None:
+                    text_rows.append((phrase_id, _decrypt(row[0])))
+            seed = text.strip()
+            if kind == "serp" and str(scope).strip().lower() != "selected":
+                scoped = _collect_scope_ids(conn, scope, tab, tab_id, int(group_id or 0))
+                scoped_texts: dict[int, str] = {}
+                for start in range(0, len(scoped), 500):
+                    chunk = scoped[start : start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    scoped_texts.update(
+                        {
+                            int(row[0]): _decrypt(row[1])
+                            for row in conn.execute(
+                                f"SELECT Id, Phrase FROM Phrases WHERE Id IN ({marks})",
+                                chunk,
+                            )
+                        }
+                    )
+                text_rows = [
+                    (phrase_id, scoped_texts.get(phrase_id, "")) for phrase_id in scoped
+                ]
+            if not text_rows and seed:
+                text_rows = [(0, seed)]
+            if not text_rows:
+                raise WebError("Не выбраны фразы для сбора", 400)
+
+            collect_mode = (mode or "").strip().lower()
+            if not collect_mode:
+                collect_mode = "all" if kind == "serp" else "new"
+            if collect_mode not in ("new", "all", "add", "checked"):
+                raise WebError(
+                    f"Неизвестный режим сбора: {mode}. Ожидается new или all", 400
+                )
+            if collect_mode in ("add", "checked"):
+                raise WebError(
+                    "Режимы «Добавить» и «Только отмеченные» ещё не подтверждены "
+                    "оракулом; доступны «Собрать все» и «Только новые»",
+                    400,
+                )
+
+            targets = text_rows
+            skipped = 0
+            if kind == "serp" and all(phrase_id for phrase_id, _text in text_rows):
+                target_ids = _call(
+                    SerpRepository(project).collect_targets,
+                    [phrase_id for phrase_id, _text in text_rows],
+                    engine_name,
+                    collect_mode,
+                )
+                target_set = set(target_ids)
+                targets = [
+                    (phrase_id, phrase_text)
+                    for phrase_id, phrase_text in text_rows
+                    if phrase_id in target_set
+                ]
+                skipped = len(text_rows) - len(targets)
+
+            if kind == "serp" and not targets:
+                # Everything already has rows for this engine in ``new`` mode.
+                return {
+                    "kind": kind,
+                    "engine": engine_name,
+                    "mode": collect_mode,
+                    "scope": str(scope or "selected").strip().lower(),
+                    "phrases": 0,
+                    "collected": 0,
+                    "skipped": skipped,
+                    "urls": 0,
+                    "urls_written": 0,
+                }
+
             url = os.environ.get("XMLRIVER_URL", "").strip()
             if not url:
-                row = project.connection.execute(
+                row = conn.execute(
                     "SELECT PropertyValue FROM Properties WHERE PropertyName = 'OSS.XmlRiverUrl'"
                 ).fetchone()
                 url = str(row[0]).strip() if row else ""
@@ -3336,7 +3538,7 @@ def create_app(
                 settings = CollectionSettings.from_settings_db()
                 if kind == "wordstat":
                     url = settings.wordstat_url
-                elif engine == "yandex":
+                elif engine_name == "yandex":
                     url = settings.yandex_url
                 else:
                     url = settings.google_url
@@ -3346,19 +3548,6 @@ def create_app(
                     "свойство OSS.XmlRiverUrl или URL в SettingsDB",
                     400,
                 )
-            phrase_ids = [int(item) for item in ids.replace(" ", "").split(",") if item]
-            texts: list[tuple[int, str]] = []
-            for phrase_id in phrase_ids:
-                row = project.connection.execute(
-                    "SELECT Phrase FROM Phrases WHERE Id = ?", (phrase_id,)
-                ).fetchone()
-                if row is not None:
-                    texts.append((phrase_id, _decrypt(row[0])))
-            seed = text.strip()
-            if not texts and seed:
-                texts = [(0, seed)]
-            if not texts:
-                raise WebError("Не выбраны фразы для сбора", 400)
             collector = XmlRiverCollector(
                 url, user=user or None, key=key or None
             )
@@ -3366,47 +3555,53 @@ def create_app(
                 "region": region.strip() or None,
                 "language": language.strip() or None,
             }
-            payload: dict[str, Any] = {"kind": kind, "phrases": len(texts)}
             if kind in ("suggestions", "questions"):
                 variants = ("",) if kind == "suggestions" else (
                     "", " как", " что", " почему", " где", " когда", " сколько", " какой",
                 )
                 suggestions: list[str] = []
-                for _phrase_id, phrase_text in texts[:20]:
+                for _phrase_id, phrase_text in text_rows[:20]:
                     suggestions.extend(
                         collector.collect_suggestions(
                             phrase_text,
-                            engine if engine in ("google", "yandex") else "google",
+                            engine_name,
                             variants=variants,
                             **options,
                         )
                     )
-                payload["suggestions"] = list(dict.fromkeys(suggestions))[:500]
+                payload: dict[str, Any] = {
+                    "kind": kind,
+                    "engine": engine_name,
+                    "phrases": len(text_rows),
+                    "suggestions": list(dict.fromkeys(suggestions))[:500],
+                }
             elif kind == "wordstat":
                 frequencies, edges = collector.collect_wordstat_with_edges(
-                    texts[0][1] if len(texts) == 1 else [t for _i, t in texts],
+                    text_rows[0][1] if len(text_rows) == 1 else [t for _i, t in text_rows],
                     **options,
                 )
-                conn = project.connection
                 writer = CollectionWriter(project)
                 updated = 0
-                for phrase_id, phrase_text in texts:
+                for phrase_id, phrase_text in text_rows:
                     if phrase_text not in frequencies:
                         continue
                     writer.write_frequencies(
                         phrase_text, {"base": frequencies[phrase_text]}
                     )
                     updated += 1
-                for seed, children in edges.items():
-                    writer.write_wordstat_edges(seed, children)
+                for seed_text, children in edges.items():
+                    writer.write_wordstat_edges(seed_text, children)
                 conn.commit()
-                payload["updated"] = updated
-                payload["frequencies"] = frequencies
-                payload["edges"] = {seed: len(items) for seed, items in edges.items()}
+                payload = {
+                    "kind": kind,
+                    "phrases": len(text_rows),
+                    "updated": updated,
+                    "frequencies": frequencies,
+                    "edges": {seed_text: len(items) for seed_text, items in edges.items()},
+                }
             else:
-                engine_name = engine if engine in ("google", "yandex") else "google"
-                serp = collector.collect_serp(
-                    [t for _i, t in texts],
+                serp_data = collector.collect_serp(
+                    [t for _i, t in targets],
                     engine=engine_name,
                     top_n=max(1, min(int(top_n or 10), 100)),
                     domain=domain.strip() or None,
@@ -3415,12 +3610,24 @@ def create_app(
                 )
                 store = SerpRepository(project)
                 written = 0
-                for phrase_id, phrase_text in texts:
+                collected = 0
+                for phrase_id, phrase_text in targets:
                     if phrase_id:
                         written += store.set_phrase_urls(
-                            phrase_id, engine_name, serp.get(phrase_text, [])
+                            phrase_id, engine_name, serp_data.get(phrase_text, [])
                         )
-                payload["urls"] = written
+                        collected += 1
+                payload = {
+                    "kind": kind,
+                    "engine": engine_name,
+                    "mode": collect_mode,
+                    "scope": str(scope or "selected").strip().lower(),
+                    "phrases": collected,
+                    "collected": collected,
+                    "skipped": skipped,
+                    "urls": written,
+                    "urls_written": written,
+                }
         return payload
 
     @app.get("/api/workspace/balance")
@@ -3459,21 +3666,44 @@ def create_app(
         top_n: int = Form(10),
         engine: str = Form("google"),
         migration: str = Form("1"),
+        tab_id: int | None = Form(None),
     ):
         if mode not in ("soft", "middle", "hard"):
             raise WebError(f"Неизвестный режим кластеризации: {mode}", 400)
+        engine_name = _normalize_engine(engine)
         with _open(request.app.state.kap_path, readonly=False) as project:
-            # The oracle clusters the visible working set only (Phrases.Visible=1).
+            # The oracle clusters the visible working set of the active tab
+            # (Phrases.Visible = 1) and binds the run to one engine; phrases
+            # without rows for that engine stay unassigned, they are not
+            # dropped from the request upfront.
+            resolved = _resolve_tab_id(project.connection, "clusters", tab_id)
+            scope, scope_params = _tab_sql("p", resolved)
             ids = [
                 int(row[0])
                 for row in project.connection.execute(
-                    "SELECT DISTINCT s.id_phrase FROM SprUrls s "
-                    "JOIN Phrases p ON p.Id = s.id_phrase "
-                    "WHERE s.Disabled = 0 AND p.Visible = 1"
+                    "SELECT p.Id FROM Phrases p WHERE p.Visible = 1"
+                    + scope + " ORDER BY p.SortOrder, p.Id",
+                    scope_params,
                 )
             ]
+            requested = len(ids)
+            collected = len(
+                set(ids)
+                & SerpRepository(project).collected_phrase_ids(
+                    engine_name, resolved, visible_only=True
+                )
+            )
             if not ids:
-                return {"clusters": 0, "phrases": 0, "stats": _workspace_stats(project, "clusters")}
+                stats = _workspace_stats(project, "clusters", resolved, engine_name)
+                return {
+                    "clusters": 0,
+                    "phrases": 0,
+                    "requested": 0,
+                    "collected": 0,
+                    "unassigned": 0,
+                    "engine": engine_name,
+                    "stats": stats,
+                }
             settings = _read_settings(project)
             exclusions = _settings_exclusions(settings)
             markers: set[int] = set()
@@ -3484,7 +3714,6 @@ def create_app(
                         "SELECT Id FROM Phrases WHERE Marker = 1 AND Visible = 1"
                     )
                 }
-            engine_name = engine if engine in ("yandex", "google") else None
             strength_value = max(1, int(strength))
             top_value = max(1, int(top_n))
             engine_obj = ClusterEngine(project)
@@ -3527,7 +3756,7 @@ def create_app(
                     exclusions=exclusions,
                     engine_name=engine_name,
                 )
-            stats = _workspace_stats(project, "clusters")
+            stats = _workspace_stats(project, "clusters", resolved, engine_name)
             stats["groups"] = int(
                 project.connection.execute("SELECT count(*) FROM Clusters").fetchone()[0]
             )
@@ -3549,6 +3778,10 @@ def create_app(
             "clusters": written["clusters"],
             "phrases": written["phrases"],
             "expanded": expanded,
+            "requested": requested,
+            "collected": collected,
+            "unassigned": max(0, requested - int(written["phrases"])),
+            "engine": engine_name,
             "stats": stats,
         }
 

@@ -37,6 +37,10 @@
   .ka-import-checks { max-height: 190px; overflow: auto; border: 1px solid #ddd;
     background: #fff; padding: 4px 8px; }
   .ka-import-checks label { display: block; font-size: 12px; }
+  .ka-dialog-wide { max-height: 90vh; display: flex; flex-direction: column; }
+  .ka-dialog-wide > .ka-dialog-head,
+  .ka-dialog-wide > .ka-dialog-foot { flex: 0 0 auto; }
+  .ka-dialog-wide > .ka-dialog-body { overflow-y: auto; }
 </style>
 {% endblock %}
 {% block body_class %}workspace-body{% endblock %}
@@ -376,12 +380,7 @@
           </select>
         </label>
         <label class="ka-check"><input type="checkbox" name="migration" checked> Миграция запросов</label>
-        <label>Поисковая система
-          <select name="engine">
-            <option value="google">Google</option>
-            <option value="yandex">Yandex</option>
-          </select>
-        </label>
+        <p class="ka-hint">Поисковая система: <b data-cluster-engine>Google</b></p>
         <p class="ka-hint">Используется собранная поисковая выдача. Кластеризуется только видимая рабочая выборка (Phrases.Visible = 1).</p>
       </div>
       <div class="ka-dialog-foot">
@@ -773,6 +772,26 @@
         <label data-collect-seed-row hidden>Запрос
           <input type="text" data-collect-seed placeholder="Например: купить окна">
         </label>
+        <div data-collect-serp hidden>
+          <p class="ka-hint">Поисковая система: <b data-collect-engine>Google</b></p>
+          <label>Режим сбора
+            <select data-collect-mode>
+              <option value="new" selected>Только новые</option>
+              <option value="all">Собрать все</option>
+              <option value="add" disabled>Добавить (недоступно)</option>
+              <option value="checked" disabled>Только отмеченные (недоступно)</option>
+            </select>
+          </label>
+          <label>Область сбора
+            <select data-collect-scope>
+              <option value="selected" selected>Выбранные фразы</option>
+              <option value="left">Левая панель</option>
+              <option value="right">Правая панель</option>
+              <option value="both">Обе панели</option>
+            </select>
+          </label>
+          <p class="ka-hint" data-collect-collected>Собрано данных: —</p>
+        </div>
         <div class="ka-collect-result" data-collect-result></div>
       </div>
       <div class="ka-dialog-foot">

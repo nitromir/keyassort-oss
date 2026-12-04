@@ -50,7 +50,14 @@ from urllib.parse import urlsplit, urlunsplit
 from . import crypto, db, exporter
 from .db import KapError, transaction
 
-__all__ = ["ENGINE_IDS", "SerpError", "SerpRepository"]
+__all__ = [
+    "ENGINE_IDS",
+    "SerpError",
+    "SerpRepository",
+    "import_serp_urls",
+    "inspect_serp_file",
+    "read_serp_rows",
+]
 
 #: ``SprUrls.SearchSystem`` values used by KeyAssort.
 ENGINE_IDS: dict[str, int] = {"yandex": 1, "google": 2}
@@ -852,3 +859,345 @@ class SerpRepository:
                     )
                 self._gc_urls(conn)
             return deleted
+
+
+# ---------------------------------------------------------------------------
+# «С данными о поисковой выдаче»: phrase+URL file import
+# ---------------------------------------------------------------------------
+
+
+def _read_serp_table(
+    path: str | Path,
+    *,
+    delimiter: str | None = ";",
+    encoding: str = "utf-8-sig",
+) -> list[list[str]]:
+    """Прочитать CSV (``;``) или XLSX (первый лист) строками строк."""
+    target = Path(path)
+    if not target.exists():
+        raise SerpError(f"file not found: {target}")
+    if target.suffix.lower() in {".xlsx", ".xlsm"}:
+        try:
+            from openpyxl import load_workbook
+        except ImportError as exc:  # pragma: no cover - declared dependency
+            raise SerpError("openpyxl is required to import XLSX SERP files") from exc
+        try:
+            workbook = load_workbook(target, read_only=True, data_only=True)
+        except Exception as exc:
+            raise SerpError(f"cannot read workbook {target}: {exc}") from exc
+        try:
+            worksheet = workbook.worksheets[0]  # оракул читает первый лист
+            return [
+                [_clean_cell(cell) for cell in row]
+                for row in worksheet.iter_rows(values_only=True)
+            ]
+        finally:
+            workbook.close()
+    try:
+        text = target.read_text(encoding=encoding)
+    except UnicodeDecodeError as exc:
+        raise SerpError(f"cannot decode {target} as {encoding}: {exc}") from exc
+    if delimiter is None:
+        try:
+            delimiter = csv.Sniffer().sniff(text[:8192], delimiters=",;\t|").delimiter
+        except csv.Error:
+            delimiter = ";"
+    return [
+        [_clean_cell(cell) for cell in row]
+        for row in csv.reader(io.StringIO(text), delimiter=delimiter)
+        if any(_clean_cell(cell) for cell in row)
+    ]
+
+
+def _serp_column_index(spec: int | str, header: Sequence[str], field: str) -> int:
+    """Индекс колонки по номеру/имени/букве Excel."""
+    if isinstance(spec, bool):
+        raise SerpError(f"{field}: expected an index, letter or header name")
+    if isinstance(spec, int):
+        index = spec
+    else:
+        text = str(spec).strip()
+        if not text:
+            raise SerpError(f"{field}: empty column specification")
+        if text.isdigit():
+            index = int(text)
+        elif re.fullmatch(r"[A-Za-z]{1,3}", text):
+            index = 0
+            for char in text.upper():
+                index = index * 26 + (ord(char) - ord("A") + 1)
+            index -= 1
+        else:
+            names = [value.strip().casefold() for value in header]
+            if text.casefold() not in names:
+                raise SerpError(f"{field}: column {text!r} not found in the file header")
+            index = names.index(text.casefold())
+    if not 0 <= index < len(header):
+        raise SerpError(
+            f"{field}: column index {index} is out of range ({len(header)} columns)"
+        )
+    return index
+
+
+def inspect_serp_file(
+    path: str | Path,
+    *,
+    delimiter: str | None = ";",
+    encoding: str = "utf-8-sig",
+    header: bool = True,
+) -> dict[str, Any]:
+    """Описать файл «С данными о поисковой выдаче» для мастера."""
+    rows = _read_serp_table(path, delimiter=delimiter, encoding=encoding)
+    if not rows:
+        raise SerpError(f"{Path(path).name} is empty")
+    header_row = rows[0] if header else [f"Column{i + 1}" for i in range(len(rows[0]))]
+    data = rows[1:] if header else rows
+    sample = data[0] if data else []
+    columns: list[dict[str, Any]] = []
+    for index, name in enumerate(header_row):
+        columns.append(
+            {
+                "index": index,
+                "letter": _column_letter_simple(index),
+                "header": str(name),
+                "sample": _cell(sample, index),
+            }
+        )
+    phrase = next(
+        (i for i, name in enumerate(header_row) if name.strip().casefold() in _PHRASE_HEADERS),
+        0 if header_row else None,
+    )
+    numbered = sorted(
+        (
+            int(match.group(1)),
+            index,
+        )
+        for index, name in enumerate(header_row)
+        if (match := _URL_HEADER.match(name.strip()))
+    )
+    long_url = next(
+        (i for i, name in enumerate(header_row) if name.strip().casefold() in _LONG_URL_HEADERS),
+        None,
+    )
+    return {
+        "file": Path(path).name,
+        "rows": len(data),
+        "columns": columns,
+        "suggested_phrase_column": phrase,
+        "suggested_url_column": long_url,
+        "url_columns": [index for _, index in numbered],
+        "sheet": None,
+    }
+
+
+def _column_letter_simple(index: int) -> str:
+    letters = ""
+    number = index + 1
+    while number:
+        number, remainder = divmod(number - 1, 26)
+        letters = chr(ord("A") + remainder) + letters
+    return letters
+
+
+def read_serp_rows(
+    path: str | Path,
+    *,
+    phrase_column: int | str = 0,
+    url_column: int | str | None = None,
+    delimiter: str | None = ";",
+    encoding: str = "utf-8-sig",
+    header: bool = True,
+) -> list[dict[str, Any]]:
+    """Прочитать фразы и URL-ы; ``{"phrase": str, "urls": [...]}``."""
+    rows = _read_serp_table(path, delimiter=delimiter, encoding=encoding)
+    if not rows:
+        raise SerpError(f"{Path(path).name} is empty")
+    header_row = rows[0] if header else [f"Column{i + 1}" for i in range(len(rows[0]))]
+    data = rows[1:] if header else rows
+    phrase_index = _serp_column_index(phrase_column, header_row, "phrase_column")
+    if url_column is not None:
+        url_indices = [_serp_column_index(url_column, header_row, "url_column")]
+    else:
+        numbered = sorted(
+            (int(match.group(1)), index)
+            for index, name in enumerate(header_row)
+            if (match := _URL_HEADER.match(name.strip()))
+        )
+        if numbered:
+            url_indices = [index for _, index in numbered]
+        else:
+            long_url = next(
+                (
+                    i
+                    for i, name in enumerate(header_row)
+                    if name.strip().casefold() in _LONG_URL_HEADERS
+                ),
+                None,
+            )
+            if long_url is not None:
+                url_indices = [long_url]
+            else:
+                url_indices = [
+                    index for index in range(len(header_row)) if index != phrase_index
+                ]
+    result: list[dict[str, Any]] = []
+    by_phrase: dict[str, dict[str, Any]] = {}
+    for row in data:
+        phrase = _cell(row, phrase_index)
+        if not phrase:
+            continue
+        urls = [_cell(row, index) for index in url_indices]
+        urls = [url for url in urls if url]
+        if not urls:
+            continue
+        entry = by_phrase.get(phrase)
+        if entry is None:
+            entry = {"phrase": phrase, "urls": []}
+            by_phrase[phrase] = entry
+            result.append(entry)
+        entry["urls"].extend(urls)
+    return result
+
+
+def import_serp_urls(
+    project: Any,
+    path: str | Path,
+    *,
+    phrase_column: int | str = 0,
+    url_column: int | str | None = None,
+    engine: str = "google",
+    replace: bool = False,
+    delimiter: str | None = ";",
+    encoding: str = "utf-8-sig",
+    header: bool = True,
+    top_n: int | None = None,
+) -> dict[str, Any]:
+    """Импортировать фразы+URL в ``SprUrls``/``UrlsAll``.
+
+    Новые фразы пишутся в левую вкладку (``Cluster=0``, ``Visible=1``,
+    ``idTab=1``) вместе с ``ParValueImp``.  ``replace=True`` удаляет блок
+    только выбранного движка; без него уже собранные фразы пропускаются.
+    Повторные хосты не схлопываются, ``npp`` идёт 1..N в порядке файла.
+
+    Raises:
+        SerpError: Плохой движок/файл или нет таблиц SERP.
+        KapError: Проект read-only.
+    """
+    search_system = _engine_id(engine)
+    limit = None if top_n is None else max(1, int(top_n))
+    rows = read_serp_rows(
+        path,
+        phrase_column=phrase_column,
+        url_column=url_column,
+        delimiter=delimiter,
+        encoding=encoding,
+        header=header,
+    )
+    if not rows:
+        raise SerpError(f"{Path(path).name}: нет строк с фразой и URL")
+    conn = project._require_write()
+    if not (db.table_exists(conn, "SprUrls") and db.table_exists(conn, "UrlsAll")):
+        raise SerpError("project has no SprUrls/UrlsAll tables")
+    repo = SerpRepository(project)
+    summary: dict[str, Any] = {
+        "engine": _engine_name(search_system),
+        "phrases_added": 0,
+        "phrases_existing": 0,
+        "serp_rows": 0,
+        "urls_added": 0,
+        "invalid_urls": 0,
+        "skipped_rows": 0,
+        "replaced_rows": 0,
+    }
+    with transaction(conn):
+        cipher = {entry["phrase"]: crypto.encrypt(entry["phrase"]) for entry in rows}
+        existing: dict[str, int] = {}
+        for chunk in _chunks(list(cipher.values()), 400):
+            marks = ",".join("?" * len(chunk))
+            for row in conn.execute(
+                f"SELECT Id, Phrase FROM Phrases WHERE Phrase IN ({marks})", chunk
+            ):
+                existing[str(row["Phrase"])] = int(row["Id"])
+        missing = [
+            entry["phrase"] for entry in rows if cipher[entry["phrase"]] not in existing
+        ]
+        if missing:
+            next_id = int(
+                conn.execute("SELECT COALESCE(MAX(Id), 0) FROM Phrases").fetchone()[0]
+            ) + 1
+            next_sort = int(
+                conn.execute(
+                    "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases WHERE Cluster = 0"
+                ).fetchone()[0]
+            ) + 1
+            for offset, text in enumerate(missing):
+                conn.execute(
+                    "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, BackColor, "
+                    "Disabled, idTab, SortOrder) VALUES (?, ?, 0, 1, 0, -1, 0, 1, ?)",
+                    (next_id + offset, cipher[text], next_sort + offset),
+                )
+                existing[cipher[text]] = next_id + offset
+            conn.executemany(
+                "INSERT OR IGNORE INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
+                [(existing[cipher[text]], cipher[text]) for text in missing],
+            )
+            summary["phrases_added"] = len(missing)
+        summary["phrases_existing"] = len(rows) - len(missing)
+        for entry in rows:
+            phrase_id = existing[cipher[entry["phrase"]]]
+            normalized: list[tuple[str, str, str, str]] = []
+            seen: set[str] = set()
+            for raw in entry["urls"]:
+                item = _normalize_url(raw)
+                if item is None:
+                    summary["invalid_urls"] += 1
+                    continue
+                if item[0] in seen:
+                    continue
+                seen.add(item[0])
+                normalized.append(item)
+                if limit is not None and len(normalized) >= limit:
+                    break
+            previous = int(
+                conn.execute(
+                    "SELECT count(*) FROM SprUrls WHERE id_phrase = ? AND SearchSystem = ?",
+                    (phrase_id, search_system),
+                ).fetchone()[0]
+            )
+            if previous and not replace:
+                summary["skipped_rows"] += previous
+                continue
+            if previous:
+                deleted = int(
+                    conn.execute(
+                        "DELETE FROM SprUrls WHERE id_phrase = ? AND SearchSystem = ?",
+                        (phrase_id, search_system),
+                    ).rowcount
+                    or 0
+                )
+                summary["replaced_rows"] += deleted
+            if not normalized:
+                continue
+            known_urls: set[str] = set()
+            for chunk in _chunks([item[0] for item in normalized], 400):
+                marks = ",".join("?" * len(chunk))
+                known_urls.update(
+                    str(row[0])
+                    for row in conn.execute(
+                        f"SELECT url FROM UrlsAll WHERE url IN ({marks})", chunk
+                    )
+                )
+            summary["urls_added"] += sum(
+                1 for item in normalized if item[0] not in known_urls
+            )
+            url_ids = repo._url_ids(conn, normalized)
+            conn.executemany(
+                "INSERT INTO SprUrls (id_phrase, npp, id_url, nps, prSpectr, prNewRes, "
+                "Disabled, SearchSystem) VALUES (?, ?, ?, 0, 0, 0, 0, ?)",
+                [
+                    (phrase_id, position, url_ids[item[0]], search_system)
+                    for position, item in enumerate(normalized, start=1)
+                ],
+            )
+            summary["serp_rows"] += len(normalized)
+    return summary
+  

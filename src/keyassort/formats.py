@@ -101,7 +101,9 @@ __all__ = [
     "export_top_urls",
     "import_kc4",
     "import_positions",
+    "import_structure_groups",
     "import_structure_txt",
+    "import_structure_txt_report",
     "inspect_positions",
     "merge_projects",
     "read_kc4",
@@ -152,12 +154,14 @@ class ImportedPhrase:
         group_id: Source group id, ``0`` when the phrase has no group.
         params: Extra keyword parameters keyed by the source column name.
         serp: SERP URLs per search engine, ordered by position.
+        source_id: Source keyword id (``Phrases.idKK`` for Key Collector).
     """
 
     text: str
     group_id: int = 0
     params: dict[str, Any] = field(default_factory=dict)
     serp: dict[str, list[str]] = field(default_factory=dict)
+    source_id: int = 0
 
 
 @dataclass(slots=True)
@@ -758,6 +762,7 @@ def _read_kc4_sqlite(path: Path, container: str) -> ImportedProject:
                     group_id=group_id,
                     params=params,
                     serp=serp,
+                    source_id=source_id if keyword_id else 0,
                 )
             )
         if not imported.phrases:
@@ -891,6 +896,12 @@ def _read_kc4_xml(data: bytes, path: Path, container: str) -> ImportedProject:
                         group_id=group_ids.get(phrase_chain, 0),
                         params=params,
                         serp=serp,
+                        source_id=_as_int(
+                            element.attrib.get("Id")
+                            or element.attrib.get("id")
+                            or element.attrib.get("keywordId")
+                            or 0
+                        ),
                     )
                 )
                 return
@@ -1502,37 +1513,241 @@ def export_top_urls(
 # ---------------------------------------------------------------------------
 
 
-def _decode_text_file(path: Path) -> str:
+def _decode_text_file(path: Path, encoding: str | None = None) -> str:
     raw = path.read_bytes()
+    if encoding:
+        try:
+            return raw.decode(encoding)
+        except (LookupError, UnicodeDecodeError) as exc:
+            raise FormatError(f"cannot decode {path.name} as {encoding}: {exc}") from exc
     if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
         return raw.decode("utf-16")
     if raw[:3] == b"\xef\xbb\xbf":
         return raw.decode("utf-8-sig")
-    for encoding in ("utf-8", "cp1251"):
+    for candidate in ("utf-8", "cp1251"):
         try:
-            return raw.decode(encoding)
+            return raw.decode(candidate)
         except UnicodeDecodeError:
             continue
     return raw.decode("utf-8", errors="replace")
 
 
-def import_structure_txt(project: Any, path: str | Path, parent_id: int = 0) -> int:
+_GROUP_PATH_SPLIT = re.compile(r"[\\/]+")
+
+
+def _split_group_path(path: Any) -> list[str]:
+    """``Cat/Sub``, ``Cat\\Sub`` -> ``["Cat", "Sub"]`` без пустых сегментов."""
+    return [part.strip() for part in _GROUP_PATH_SPLIT.split(str(path or "")) if part.strip()]
+
+
+def _find_child_group(project: Any, tab: str, parent_id: int, name: str) -> int | None:
+    """Найти группу с точным именем среди детей ``parent_id``."""
+    conn = project._connection()
+    if tab == RESULT_TAB:
+        rows = conn.execute(
+            "SELECT id, NameGroup FROM ResTable WHERE isGroup = 1 AND parentID = ?",
+            (int(parent_id),),
+        )
+    else:
+        rows = conn.execute(
+            "SELECT Id AS id, Name AS NameGroup FROM Clusters WHERE ParentID = ?",
+            (int(parent_id),),
+        )
+    for row in rows:
+        if crypto.decrypt_cached(str(row[1])) == name:
+            return int(row[0])
+    return None
+
+
+def _ensure_group_path(
+    project: Any, path: Any, tab: str, parent_id: int = 0
+) -> tuple[int, int, int]:
+    """Создать/найти путь групп; вернуть ``(leaf_id, created, reused)``."""
+    tab = db.normalize_tab(tab)
+    parent = int(parent_id)
+    created = reused = 0
+    for name in _split_group_path(path):
+        found = _find_child_group(project, tab, parent, name)
+        if found is None:
+            found = project._insert_group(name, parent, tab)
+            created += 1
+        else:
+            reused += 1
+        parent = found
+    return parent, created, reused
+
+
+def import_structure_groups(
+    project: Any,
+    paths: Any,
+    *,
+    target: str = "right",
+    parent_id: int = 0,
+    update_on_duplicate: bool = False,
+) -> dict[str, Any]:
+    """Импортировать пути групп из колонки «Структура».
+
+    ``paths`` — строки ``Cat/Sub`` (или ``Cat\\Sub``), либо пары
+    ``(path, phrase)`` / словари ``{"path": ..., "phrase": ...}``.
+
+    Args:
+        project: Открытый :class:`keyassort.kap.KapProject`.
+        paths: Пути групп; элемент-кортеж дополнительно несёт фразу.
+        target: ``left`` -> ``Clusters``, ``right`` -> ``ResTable``.
+        parent_id: Родительская группа (``0`` — корень).
+        update_on_duplicate: Перенести уже существующую фразу в новую группу.
+
+    Returns:
+        Счётчики: ``groups_created``, ``groups_reused``, ``phrases_added``,
+        ``phrases_moved``, ``phrases_skipped``, ``empty_paths``.
+
+    Raises:
+        FormatError: Неизвестная цель или родитель не существует.
+    """
+    goal = str(target or "right").strip().casefold()
+    if goal in ("left", "clusters", "cluster"):
+        tab, left = CLUSTER_TAB, True
+    elif goal in ("right", "results", "restable"):
+        tab, left = RESULT_TAB, False
+    else:
+        raise FormatError(f"unknown structure target {target!r}; expected left or right")
+    if int(parent_id):
+        try:
+            project._fetch_group_row(int(parent_id), tab)
+        except Exception as exc:
+            raise FormatError(f"parent group {parent_id} not found: {exc}") from exc
+
+    conn = project._require_write()
+    summary: dict[str, Any] = {
+        "groups_created": 0,
+        "groups_reused": 0,
+        "phrases_added": 0,
+        "phrases_moved": 0,
+        "phrases_skipped": 0,
+        "empty_paths": 0,
+    }
+    with transaction(conn):
+        for item in paths:
+            phrase = None
+            raw_path = item
+            if isinstance(item, Mapping):
+                raw_path = item.get("path") or item.get("structure") or ""
+                phrase = item.get("phrase")
+            elif isinstance(item, (tuple, list)):
+                raw_path = item[0] if item else ""
+                phrase = item[1] if len(item) > 1 else None
+            if not _split_group_path(raw_path):
+                summary["empty_paths"] += 1
+                continue
+            group_id, created, reused = _ensure_group_path(
+                project, raw_path, tab, int(parent_id)
+            )
+            summary["groups_created"] += created
+            summary["groups_reused"] += reused
+            text = str(phrase or "").strip()
+            if not text:
+                continue
+            encrypted = crypto.encrypt(text)
+            row = conn.execute(
+                "SELECT Id FROM Phrases WHERE Phrase = ? LIMIT 1", (encrypted,)
+            ).fetchone()
+            if row is None:
+                phrase_id = (
+                    int(conn.execute("SELECT COALESCE(MAX(Id), 0) FROM Phrases").fetchone()[0])
+                    + 1
+                )
+                if left:
+                    sort_order = (
+                        int(
+                            conn.execute(
+                                "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases "
+                                "WHERE Cluster = ?",
+                                (group_id,),
+                            ).fetchone()[0]
+                        )
+                        + 1
+                    )
+                    conn.execute(
+                        "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, BackColor, "
+                        "Disabled, idTab, SortOrder) VALUES (?, ?, ?, 1, 0, -1, 0, 1, ?)",
+                        (phrase_id, encrypted, group_id, sort_order),
+                    )
+                else:
+                    sort_order = (
+                        int(
+                            conn.execute(
+                                "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases WHERE Cluster = -1"
+                            ).fetchone()[0]
+                        )
+                        + 1
+                    )
+                    conn.execute(
+                        "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, BackColor, "
+                        "Disabled, idTab, SortOrder) VALUES (?, ?, -1, 0, 0, -1, 0, 1, ?)",
+                        (phrase_id, encrypted, sort_order),
+                    )
+                conn.execute(
+                    "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
+                    (phrase_id, encrypted),
+                )
+                if not left:
+                    project._insert_phrase(group_id, text)
+                summary["phrases_added"] += 1
+            elif update_on_duplicate:
+                phrase_id = int(row[0])
+                if left:
+                    sort_order = (
+                        int(
+                            conn.execute(
+                                "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases "
+                                "WHERE Cluster = ?",
+                                (group_id,),
+                            ).fetchone()[0]
+                        )
+                        + 1
+                    )
+                    conn.execute(
+                        "UPDATE Phrases SET Cluster = ?, Visible = 1, idTab = 1, "
+                        "SortOrder = ? WHERE Id = ?",
+                        (group_id, sort_order, phrase_id),
+                    )
+                else:
+                    project._move_import_leaf(conn, phrase_id, group_id)
+                summary["phrases_moved"] += 1
+            else:
+                summary["phrases_skipped"] += 1
+    return summary
+
+
+def import_structure_txt(
+    project: Any,
+    path: str | Path,
+    parent_id: int = 0,
+    *,
+    encoding: str | None = None,
+    details: bool = False,
+) -> int | dict[str, Any]:
     """Import a tab-indented category tree into the results tab.
 
     Each line is ``"\\t" * depth + name``.  A depth jump of more than one level
     is clamped to the previous level + 1 so malformed files still import.
+    Existing groups with the same name under the same parent are reused, so a
+    repeated import does not duplicate the tree.
 
     Args:
         project: Open :class:`keyassort.kap.KapProject`.
         path: UTF-8/UTF-16/CP1251 text file.
         parent_id: Existing group that becomes the root of the imported tree;
             ``0`` means the results root.
+        encoding: Явная кодировка (``utf-8``/``cp1251``); ``None`` — авто.
+        details: Вернуть словарь счётчиков вместо числа созданных групп.
 
     Returns:
-        Number of groups created.
+        Number of groups created (or the counter dict when ``details=True``).
 
     Raises:
-        FormatError: If the file is missing or the parent group does not exist.
+        FormatError: If the file is missing/empty, the parent group does not
+            exist, or the explicit encoding cannot decode the file.
     """
     target = Path(path)
     if not target.exists():
@@ -1543,17 +1758,18 @@ def import_structure_txt(project: Any, path: str | Path, parent_id: int = 0) -> 
         except Exception as exc:
             raise FormatError(f"parent group {parent_id} not found: {exc}") from exc
 
-    text = _decode_text_file(target)
+    text = _decode_text_file(target, encoding)
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        raise FormatError(f"{target.name}: файл структуры пуст (нет групп)")
     conn = project._require_write()
-    created = 0
+    created = reused = 0
     # ``chain[d]`` is the group id at depth ``d``; ``chain[0]`` is the root.
     chain: list[int] = [int(parent_id)]
     previous_depth = -1
     with transaction(conn):
-        for raw_line in text.splitlines():
+        for raw_line in lines:
             line = raw_line.rstrip("\r\n")
-            if not line.strip():
-                continue
             depth = len(line) - len(line.lstrip("\t"))
             name = line.strip()
             if not name:
@@ -1563,11 +1779,35 @@ def import_structure_txt(project: Any, path: str | Path, parent_id: int = 0) -> 
             if depth >= len(chain):
                 depth = len(chain) - 1
             parent = chain[depth]
-            new_id = project._insert_group(name, parent, RESULT_TAB)
-            chain = chain[: depth + 1] + [new_id]
+            found = _find_child_group(project, RESULT_TAB, parent, name)
+            if found is None:
+                found = project._insert_group(name, parent, RESULT_TAB)
+                created += 1
+            else:
+                reused += 1
+            chain = chain[: depth + 1] + [found]
             previous_depth = depth
-            created += 1
+    if details:
+        return {
+            "groups_created": created,
+            "groups_reused": reused,
+            "parent_id": int(parent_id),
+        }
     return created
+
+
+def import_structure_txt_report(
+    project: Any,
+    path: str | Path,
+    parent_id: int = 0,
+    *,
+    encoding: str | None = None,
+) -> dict[str, Any]:
+    """Как :func:`import_structure_txt`, но всегда возвращает счётчики."""
+    result = import_structure_txt(
+        project, path, parent_id, encoding=encoding, details=True
+    )
+    return dict(result)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -1934,6 +2174,10 @@ def import_positions(
     phrase_column: int | str | None = None,
     position_columns: int | str | Sequence[int | str] | None = None,
     default_date: date | datetime | str | None = None,
+    create_column: bool = False,
+    new_column_name: str = "Импорт позиций",
+    new_top: int = 10,
+    new_url: str = "",
 ) -> int:
     """Import a position-history table (XLSX or CSV) into one column.
 
@@ -1972,6 +2216,11 @@ def import_positions(
         default_date: Date for mapped position columns whose header is not a
             date (``dd.mm.yyyy``, ``YYYY-MM-DD`` or a ``date``); required when
             at least one mapped header is not a date.
+        create_column: Создать ``PositionColumnsSettings``, если колонки нет
+            (``ColumnsSettings`` при этом не меняется — как в оракуле).
+        new_column_name: Имя создаваемой колонки (``Импорт позиций``).
+        new_top: ``PositionColumnsSettings.TOP`` новой колонки.
+        new_url: ``PositionColumnsSettings.URL`` новой колонки.
 
     Returns:
         Number of ``Positions`` rows inserted or updated.
@@ -1986,14 +2235,15 @@ def import_positions(
         Re-importing the same file updates matching
         ``(PhraseId, NameIn, Date, SearchSystems)`` rows instead of duplicating
         them; only ``Value`` is refreshed, so an imported ``URLID`` stays
-        ``NULL`` and a pre-existing check row keeps its ``-1``.  ``Теги``,
-        ``Частотность``, ``Целевой URL`` and ``Релевантный URL`` are ignored,
-        matching the reference wizard.  Phrases that do not exist in the
-        project are created as visible left-pane rows (``Cluster=0``,
+        ``NULL`` and a pre-existing check row keeps its ``-1``.  ``Date`` is
+        stored as ``YYYY-MM-DD`` without the midnight time (oracle B-import).
+        ``Теги``, ``Частотность``, ``Целевой URL`` и ``Релевантный URL`` are
+        ignored, matching the reference wizard.  Phrases that do not exist in
+        the project are created as visible ungrouped rows (``Cluster=-1``,
         ``Visible=1``, ``idTab=1``, ``SortOrder`` after the current
-        ``Cluster=0`` tail, ``idUrlRelevantPage_G=-1``, ``TargetURLId=-1``)
-        with a default ``ParValueImp`` row and no ``ResTable`` leaf; existing
-        phrases are not modified.
+        ``Cluster=-1`` tail, ``TargetURLId=-1``) with a default
+        ``ParValueImp`` row and no ``ResTable`` leaf; existing phrases are not
+        modified.
     """
     target = Path(path)
     if not target.exists():
@@ -2049,7 +2299,21 @@ def import_positions(
                 "SELECT NameIn FROM PositionColumnsSettings ORDER BY NameIn"
             )
         ]
-        if column_name is None:
+        if create_column:
+            target_name = (column_name or new_column_name or "").strip()
+            if not target_name:
+                raise FormatError("имя новой колонки позиций не задано")
+            if target_name not in names:
+                conn.execute(
+                    "INSERT INTO PositionColumnsSettings (NameIn, ParsingType, URL, "
+                    "Subdomain, TOP, GoogleDomain, RegionId, Language, Device, "
+                    "AdvancedColumnMode, UrlMatchMode) "
+                    "VALUES (?, 0, ?, 0, ?, '', 0, '', 0, 0, 0)",
+                    (target_name, str(new_url or ""), int(new_top)),
+                )
+                names.append(target_name)
+            column_name = target_name
+        elif column_name is None:
             if not names:
                 raise FormatError(
                     "project has no position columns; create one before importing"
@@ -2069,24 +2333,23 @@ def import_positions(
             text = row[phrase_index].strip() if phrase_index < len(row) else ""
             if not text:
                 continue
-            phrase_id = _ensure_phrase(conn, text, left_pane=True)
+            phrase_id = _ensure_phrase(conn, text, left_pane=False)
             for index, date in date_columns:
                 if index >= len(row) or not row[index].strip():
                     continue
                 value = _as_int(row[index], default=-1)
                 if value < 0:
                     continue
-                stored_date = f"{date} 00:00:00"
                 existing = conn.execute(
                     "SELECT id FROM Positions WHERE PhraseId = ? AND NameIn = ? "
-                    "AND Date = ? AND SearchSystems = ? LIMIT 1",
-                    (phrase_id, column_name, stored_date, system),
+                    "AND SearchSystems = ? AND substr(Date, 1, 10) = ? LIMIT 1",
+                    (phrase_id, column_name, system, date),
                 ).fetchone()
                 if existing is None:
                     conn.execute(
                         "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
                         "VALUES (?, ?, ?, ?, ?, NULL)",
-                        (phrase_id, column_name, stored_date, value, system),
+                        (phrase_id, column_name, date, value, system),
                     )
                 else:
                     conn.execute(
@@ -2251,6 +2514,8 @@ def _apply_params(
     phrase_id: int,
     params: Mapping[str, Any],
     mapping: Mapping[str, str],
+    *,
+    overwrite: bool = False,
 ) -> int:
     row = conn.execute("SELECT * FROM ParValueImp WHERE ID = ?", (phrase_id,)).fetchone()
     if row is None:
@@ -2265,10 +2530,14 @@ def _apply_params(
         if not destination or destination not in available or destination in updates:
             continue
         current = row[destination]
-        if current in (None, "", 0, 0.0) or (
-            isinstance(current, str) and current.startswith("1900-01-01")
+        if not overwrite and (
+            current not in (None, "", 0, 0.0)
+            and not (isinstance(current, str) and current.startswith("1900-01-01"))
         ):
-            updates[destination] = value
+            continue
+        if value is None or value == "":
+            continue
+        updates[destination] = value
     if not updates:
         return 0
     assignments = ", ".join(f'"{name}" = ?' for name in updates)
@@ -2351,10 +2620,357 @@ def _copy_serp(
             summary["serp_rows_added"] += 1
 
 
+def _copy_phrase_params(
+    source_conn: sqlite3.Connection,
+    target_conn: sqlite3.Connection,
+    source_phrase_id: int,
+    target_phrase_id: int,
+    mapping: Mapping[str, str],
+    overwrite: bool,
+) -> int:
+    row = source_conn.execute(
+        "SELECT * FROM ParValueImp WHERE ID = ?", (int(source_phrase_id),)
+    ).fetchone()
+    if row is None:
+        return 0
+    params: dict[str, Any] = {}
+    for key in row.keys():
+        if key in ("ID", "Phrase"):
+            continue
+        value = row[key]
+        if value in (None, "", 0, 0.0) or value == "1900-01-01 00:00:00":
+            continue
+        params[key] = value
+    return _apply_params(target_conn, target_phrase_id, params, mapping, overwrite=overwrite)
+
+
+def _merge_selected_tabs(
+    target: Any,
+    source: Any,
+    tabs: Sequence[int],
+    mapping: Mapping[str, str],
+    update_params: bool,
+) -> dict[str, Any]:
+    """Перенести выбранные ``Tabs`` с ремапом idTab/Clusters/ResTable/Phrases."""
+    source_conn = source.connection
+    conn = target._require_write()
+    available = {int(tab["id"]): tab for tab in source.tabs()}
+    chosen = [int(value) for value in tabs]
+    missing = [value for value in chosen if value not in available]
+    if missing:
+        raise FormatError(
+            "source tab(s) not found: " + ", ".join(str(value) for value in missing)
+        )
+    summary: dict[str, Any] = {
+        "tabs_added": 0,
+        "groups_added": 0,
+        "clusters_added": 0,
+        "phrases_added": 0,
+        "phrases_reused": 0,
+        "cluster_phrases_added": 0,
+        "params_updated": 0,
+        "serp_rows_added": 0,
+        "mapping": dict(mapping),
+        "tabs": {},
+    }
+    phrase_map: dict[int, int] = {}
+    with transaction(conn):
+        for source_tab_id in chosen:
+            info = available[source_tab_id]
+            name = str(info["name"] or "Вкладка")
+            new_tab = target.create_tab(name=name, type_tab=int(info["type"]))
+            conn.execute(
+                "UPDATE Tabs SET URLforClustering = ?, Disabled = ?, Position = ? WHERE id = ?",
+                ("", int(bool(info.get("disabled"))), int(info.get("position", 0)), new_tab),
+            )
+            summary["tabs_added"] += 1
+            summary["tabs"][source_tab_id] = new_tab
+            if int(info["type"]) == 0:  # Tabs.TypeTab = 0 -> Clusters
+                cluster_map: dict[int, int] = {-1: -1}
+                rows = source_conn.execute(
+                    "SELECT * FROM Clusters WHERE idTab = ? ORDER BY ParentID, SortOrder, Id",
+                    (source_tab_id,),
+                ).fetchall()
+                for row in rows:
+                    old_id = int(row["Id"])
+                    if old_id == -1:
+                        continue
+                    parent = cluster_map.get(int(row["ParentID"]), 0)
+                    new_id = target._insert_group(
+                        crypto.decrypt_cached(str(row["Name"])), parent, CLUSTER_TAB
+                    )
+                    conn.execute(
+                        "UPDATE Clusters SET Visible = ?, StrongClustering = ?, SortOrder = ?, "
+                        "idTab = ?, BackColor = ?, Disabled = ? WHERE Id = ?",
+                        (
+                            int(row["Visible"] or 0),
+                            int(row["StrongClustering"] or 0),
+                            int(row["SortOrder"] or 0),
+                            new_tab,
+                            int(row["BackColor"] or -1),
+                            int(row["Disabled"] or 0),
+                            new_id,
+                        ),
+                    )
+                    cluster_map[old_id] = new_id
+                    summary["clusters_added"] += 1
+                cluster_ids = [value for value in cluster_map if value > 0]
+                if cluster_ids:
+                    marks = ",".join("?" * len(cluster_ids))
+                    phrase_rows = source_conn.execute(
+                        f"SELECT * FROM Phrases WHERE Cluster IN ({marks}) "
+                        "ORDER BY Cluster, SortOrder, Id",
+                        cluster_ids,
+                    ).fetchall()
+                else:
+                    phrase_rows = []
+                for row in phrase_rows:
+                    old_cluster = int(row["Cluster"])
+                    new_cluster = cluster_map.get(old_cluster, 0)
+                    encrypted = str(row["Phrase"] or "")
+                    existing = conn.execute(
+                        "SELECT Id, Cluster FROM Phrases WHERE Phrase = ? LIMIT 1",
+                        (encrypted,),
+                    ).fetchone()
+                    if existing is not None and int(existing["Cluster"]) in (
+                        -1,
+                        0,
+                        new_cluster,
+                    ):
+                        phrase_id = int(existing["Id"])
+                        conn.execute(
+                            "UPDATE Phrases SET Cluster = ?, Visible = ?, idTab = ?, SortOrder = ? "
+                            "WHERE Id = ?",
+                            (
+                                new_cluster,
+                                int(row["Visible"] or 0),
+                                new_tab,
+                                int(row["SortOrder"] or 0),
+                                phrase_id,
+                            ),
+                        )
+                        summary["phrases_reused"] += 1
+                    else:
+                        phrase_id = (
+                            int(
+                                conn.execute(
+                                    "SELECT COALESCE(MAX(Id), 0) FROM Phrases"
+                                ).fetchone()[0]
+                            )
+                            + 1
+                        )
+                        conn.execute(
+                            "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, "
+                            "BackColor, Disabled, idTab, SortOrder, TargetURLId) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                phrase_id,
+                                encrypted,
+                                new_cluster,
+                                int(row["Visible"] or 0),
+                                int(row["Marker"] or 0),
+                                int(row["BackColor"] or -1),
+                                int(row["Disabled"] or 0),
+                                new_tab,
+                                int(row["SortOrder"] or 0),
+                                int(row["TargetURLId"] if row["TargetURLId"] is not None else -1),
+                            ),
+                        )
+                        conn.execute(
+                            "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
+                            (phrase_id, encrypted),
+                        )
+                        summary["cluster_phrases_added"] += 1
+                    phrase_map[int(row["Id"])] = phrase_id
+                    summary["params_updated"] += _copy_phrase_params(
+                        source_conn,
+                        conn,
+                        int(row["Id"]),
+                        phrase_id,
+                        mapping,
+                        update_params,
+                    )
+                # Несгруппированные фразы выбранной левой вкладки (Cluster=0).
+                for row in source_conn.execute(
+                    "SELECT * FROM Phrases WHERE idTab = ? AND Cluster = 0 "
+                    "ORDER BY SortOrder, Id",
+                    (source_tab_id,),
+                ).fetchall():
+                    encrypted = str(row["Phrase"] or "")
+                    if not encrypted:
+                        continue
+                    existing = conn.execute(
+                        "SELECT Id, Cluster FROM Phrases WHERE Phrase = ? LIMIT 1",
+                        (encrypted,),
+                    ).fetchone()
+                    if existing is not None and int(existing["Cluster"]) in (-1, 0):
+                        phrase_id = int(existing["Id"])
+                        conn.execute(
+                            "UPDATE Phrases SET Cluster = 0, Visible = ?, idTab = ?, "
+                            "SortOrder = ? WHERE Id = ?",
+                            (
+                                int(row["Visible"] or 0),
+                                new_tab,
+                                int(row["SortOrder"] or 0),
+                                phrase_id,
+                            ),
+                        )
+                        summary["phrases_reused"] += 1
+                    else:
+                        phrase_id = (
+                            int(
+                                conn.execute(
+                                    "SELECT COALESCE(MAX(Id), 0) FROM Phrases"
+                                ).fetchone()[0]
+                            )
+                            + 1
+                        )
+                        conn.execute(
+                            "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, "
+                            "BackColor, Disabled, idTab, SortOrder, TargetURLId) "
+                            "VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                phrase_id,
+                                encrypted,
+                                int(row["Visible"] or 0),
+                                int(row["Marker"] or 0),
+                                int(row["BackColor"] or -1),
+                                int(row["Disabled"] or 0),
+                                new_tab,
+                                int(row["SortOrder"] or 0),
+                                int(row["TargetURLId"] if row["TargetURLId"] is not None else -1),
+                            ),
+                        )
+                        conn.execute(
+                            "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
+                            (phrase_id, encrypted),
+                        )
+                        summary["cluster_phrases_added"] += 1
+                    phrase_map[int(row["Id"])] = phrase_id
+                    summary["params_updated"] += _copy_phrase_params(
+                        source_conn,
+                        conn,
+                        int(row["Id"]),
+                        phrase_id,
+                        mapping,
+                        update_params,
+                    )
+            else:
+                group_map: dict[int, int] = {0: 0}
+                groups = source_conn.execute(
+                    "SELECT * FROM ResTable WHERE isGroup = 1 AND idTab = ? "
+                    "ORDER BY ParentID, SortOrder, id",
+                    (source_tab_id,),
+                ).fetchall()
+                for row in groups:
+                    old_id = int(row["id"])
+                    parent = group_map.get(int(row["parentID"]), 0)
+                    new_id = target._insert_group(
+                        crypto.decrypt_cached(str(row["NameGroup"])), parent, RESULT_TAB
+                    )
+                    conn.execute(
+                        "UPDATE ResTable SET SortOrder = ?, idTab = ?, BackColor = ?, "
+                        "Disabled = ?, Comment = ? WHERE id = ?",
+                        (
+                            int(row["SortOrder"] or 0),
+                            new_tab,
+                            int(row["BackColor"] or -1),
+                            int(row["Disabled"] or 0),
+                            str(row["Comment"] or ""),
+                            new_id,
+                        ),
+                    )
+                    group_map[old_id] = new_id
+                    summary["groups_added"] += 1
+                leaves = source_conn.execute(
+                    "SELECT * FROM ResTable WHERE isGroup = 0 AND idTab = ? "
+                    "ORDER BY ParentID, SortOrder, id",
+                    (source_tab_id,),
+                ).fetchall()
+                for row in leaves:
+                    encrypted = str(row["Phrase"] or "")
+                    if not encrypted:
+                        master = source_conn.execute(
+                            "SELECT Phrase FROM Phrases WHERE Id = ?",
+                            (int(row["PhraseID"] or 0),),
+                        ).fetchone()
+                        encrypted = str(master[0]) if master is not None else ""
+                    if not encrypted:
+                        continue
+                    existing = conn.execute(
+                        "SELECT Id, Cluster FROM Phrases WHERE Phrase = ? LIMIT 1",
+                        (encrypted,),
+                    ).fetchone()
+                    if existing is not None and int(existing["Cluster"]) in (-1, 0):
+                        phrase_id = int(existing["Id"])
+                        conn.execute(
+                            "UPDATE Phrases SET Visible = 0 WHERE Id = ?", (phrase_id,)
+                        )
+                        summary["phrases_reused"] += 1
+                    else:
+                        phrase_id = (
+                            int(
+                                conn.execute(
+                                    "SELECT COALESCE(MAX(Id), 0) FROM Phrases"
+                                ).fetchone()[0]
+                            )
+                            + 1
+                        )
+                        sort_order = (
+                            int(
+                                conn.execute(
+                                    "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases "
+                                    "WHERE Cluster = -1"
+                                ).fetchone()[0]
+                            )
+                            + 1
+                        )
+                        conn.execute(
+                            "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, "
+                            "BackColor, Disabled, idTab, SortOrder) "
+                            "VALUES (?, ?, -1, 0, 0, -1, 0, 1, ?)",
+                            (phrase_id, encrypted, sort_order),
+                        )
+                        conn.execute(
+                            "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
+                            (phrase_id, encrypted),
+                        )
+                        summary["phrases_added"] += 1
+                    parent = group_map.get(int(row["parentID"]), 0)
+                    conn.execute(
+                        "INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, "
+                        "BackColor, Disabled, SortOrder, idUrlSite, idTab, Comment) "
+                        "VALUES (?, 0, '', ?, ?, -1, 0, ?, -1, ?, '')",
+                        (
+                            parent,
+                            encrypted,
+                            phrase_id,
+                            int(row["SortOrder"] or 0),
+                            new_tab,
+                        ),
+                    )
+                    phrase_map[int(row["PhraseID"] or 0)] = phrase_id
+                    if int(row["PhraseID"] or 0):
+                        summary["params_updated"] += _copy_phrase_params(
+                            source_conn,
+                            conn,
+                            int(row["PhraseID"]),
+                            phrase_id,
+                            mapping,
+                            update_params,
+                        )
+        _copy_serp(source, target, phrase_map, summary)
+    return summary
+
+
 def merge_projects(
     target: Any,
     source: Any,
     mapping: dict[str, str] | None = None,
+    *,
+    tabs: Sequence[int] | None = None,
+    update_params: bool = False,
+    flatten: bool = False,
 ) -> dict[str, Any]:
     """Merge one KeyAssort project into another.
 
@@ -2367,29 +2983,36 @@ def merge_projects(
         source: Open :class:`keyassort.kap.KapProject`.
         mapping: Optional parameter mapping ``{source_column: target_column}``
             (for example ``{"P_N1": "P_N2"}``).  A destination of ``None`` or
-            ``""`` skips the column.  Existing non-empty target values are
-            never overwritten.
+            ``""`` skips the column.
+        tabs: Source ``Tabs.id`` values to copy as separate tabs.  Without it
+            the legacy behaviour flattens both trees into the target (the CLI
+            contract).
+        update_params: Перезаписывать непустые целевые ``ParValueImp``.
+        flatten: Явно схлопнуть деревья в существующие вкладки цели; при
+            ``True`` выбор ``tabs`` игнорируется (legacy-поведение).
 
     Returns:
         Summary with ``groups_added``, ``clusters_added``, ``phrases_added``,
         ``phrases_reused``, ``cluster_phrases_added``, ``params_updated``,
-        ``serp_rows_added`` and ``mapping``.
+        ``serp_rows_added``, ``tabs_added`` and ``mapping``.
 
     Note:
-        The OSS data model has one results tree and one cluster tree, so
-        source tabs are flattened into those two trees (``TypeTab`` 1 → results,
-        ``TypeTab`` 0 → clusters).  Cluster ``StrongClustering`` is preserved;
-        other per-cluster flags are reset by the normal group insert.
-
-        ponytail: tabs are flattened. Ceiling: the reference moves every tab
-        separately. Upgrade: map ``Tabs.id``/``idTab`` once the OSS model
-        supports more than two logical tabs.
+        With ``tabs=[...]`` the selected tabs are copied as new ``Tabs`` rows
+        and ``Clusters``/``ResTable``/``Phrases.idTab`` are remapped, so tabs
+        are not collapsed.  ``tabs=None`` keeps the legacy flattening for CLI
+        compatibility; pass ``flatten=True`` with ``tabs`` to collapse chosen
+        tabs on purpose.  Cluster ``StrongClustering`` is preserved; other
+        per-cluster flags are reset by the normal group insert.
     """
     conn = target._require_write()
     param_mapping = {
         str(key): str(value) if value else ""
         for key, value in (mapping or {}).items()
     }
+    if tabs is not None and not flatten:
+        return _merge_selected_tabs(
+            target, source, tabs=tabs, mapping=param_mapping, update_params=update_params
+        )
     summary: dict[str, Any] = {
         "groups_added": 0,
         "clusters_added": 0,
@@ -2398,6 +3021,7 @@ def merge_projects(
         "cluster_phrases_added": 0,
         "params_updated": 0,
         "serp_rows_added": 0,
+        "tabs_added": 0,
         "mapping": dict(param_mapping),
     }
     group_map: dict[int, int] = {0: 0}
@@ -2454,7 +3078,7 @@ def merge_projects(
             summary["phrases_added"] += 1
             phrase_map[int(phrase.phrase_id)] = phrase_id
             summary["params_updated"] += _apply_params(
-                conn, phrase_id, phrase.params, param_mapping
+                conn, phrase_id, phrase.params, param_mapping, overwrite=update_params
             )
 
         for phrase in source.cluster_phrases(limit=0):
@@ -2502,7 +3126,7 @@ def merge_projects(
                 summary["cluster_phrases_added"] += 1
             phrase_map[int(phrase.phrase_id)] = phrase_id
             summary["params_updated"] += _apply_params(
-                conn, phrase_id, phrase.params, param_mapping
+                conn, phrase_id, phrase.params, param_mapping, overwrite=update_params
             )
 
         _copy_serp(source, target, phrase_map, summary)
@@ -2599,111 +3223,348 @@ def export_serp_csv(
     return written
 
 
+_KC4_ENGINE_IDS = {
+    "yandex": 1,
+    "яндекс": 1,
+    "ya": 1,
+    "y": 1,
+    "1": 1,
+    "google": 2,
+    "гугл": 2,
+    "g": 2,
+    "2": 2,
+}
+
+
+def _param_value_empty(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip() or value == "1900-01-01 00:00:00"
+    return value == 0
+
+
 def import_kc4(
     project: Any,
     path: str | Path,
     parent_id: int = 0,
+    *,
+    mode: str = "right",
+    group_ids: Sequence[int] | None = None,
+    engine_map: Mapping[str, str] | None = None,
+    update_params: bool = False,
+    update_serp: bool = False,
 ) -> dict[str, Any]:
     """Import a Key Collector 4 project into a ``.kap`` project.
 
     The parser is :func:`read_kc4`; this function writes the parsed groups,
-    phrases, parameters and SERP rows.  Existing phrases are reused by text
-    (the normal ``KapProject`` insert path), so importing twice does not
-    duplicate phrase rows.  SERP rows are only written when the phrase has no
-    rows for that engine yet.
+    phrases, parameters and SERP rows.  Three import shapes are supported:
+
+    * ``one_list`` - только ``Phrases`` + ``ParValueImp`` в левую вкладку;
+    * ``left`` - ``Clusters`` + ``Phrases.Cluster`` (``Visible=1``);
+    * ``right`` (default) - ``ResTable`` группы/листья, ``Cluster=-1``.
+
+    Existing phrases are reused by text, groups are reused by name under the
+    same parent, so importing twice is idempotent.  SERP rows are only written
+    when the phrase has no rows for that engine, unless ``update_serp=True``
+    replaces that engine's block.
 
     Args:
         project: Open read/write :class:`keyassort.kap.KapProject`.
         path: ``.kc4`` file (SQLite, ZIP or XML container).
-        parent_id: Results-tree group that receives top-level imported groups.
+        parent_id: Group that receives top-level imported groups (``Clusters``
+            for ``left``, ``ResTable`` otherwise).
+        mode: ``right``, ``left`` or ``one_list``.
+        group_ids: Import only these groups and their descendants; ``None``
+            imports every group.
+        engine_map: Key Collector engine name -> ``yandex``/``google``.
+        update_params: Перезаписывать непустые ``ParValueImp``.
+        update_serp: Заменять существующие ``SprUrls`` выбранного движка.
 
     Returns:
-        Summary with ``groups``, ``phrases``, ``serp_rows``, ``params`` and
+        Summary with ``mode``, ``groups``, ``phrases``, ``phrases_added``,
+        ``phrases_reused``, ``phrases_moved``, ``serp_rows``, ``params`` and
         ``warnings``.
+
+    Raises:
+        FormatError: Неизвестный режим или родительская группа не найдена.
     """
+    goal = str(mode or "right").strip().casefold().replace("-", "_")
+    if goal in ("right", "right_groups", "results"):
+        goal = "right"
+    elif goal in ("left", "left_groups", "clusters"):
+        goal = "left"
+    elif goal in ("one_list", "onelist", "list", "only_phrases"):
+        goal = "one_list"
+    else:
+        raise FormatError(
+            f"unknown KC4 import mode {mode!r}; expected right, left or one_list"
+        )
+
     imported = read_kc4(path)
     conn = project._require_write()
     summary: dict[str, Any] = {
+        "mode": goal,
         "groups": 0,
         "phrases": 0,
+        "phrases_added": 0,
+        "phrases_reused": 0,
+        "phrases_moved": 0,
         "serp_rows": 0,
         "params": 0,
         "warnings": list(imported.warnings),
     }
-    group_map: dict[int, int] = {0: int(parent_id)}
-    columns = {
+    tab = CLUSTER_TAB if goal == "left" else RESULT_TAB
+    if goal != "one_list" and int(parent_id):
+        try:
+            project._fetch_group_row(int(parent_id), tab)
+        except Exception as exc:
+            raise FormatError(f"parent group {parent_id} not found: {exc}") from exc
+
+    by_id = {int(group.id): group for group in imported.groups}
+    selected: set[int] | None = None
+    if group_ids is not None:
+        wanted = {int(value) for value in group_ids}
+        for missing in sorted(wanted - set(by_id)):
+            summary["warnings"].append(f"KC4 group {missing} not found")
+        children: dict[int, list[int]] = defaultdict(list)
+        for group in imported.groups:
+            children[int(group.parent_id)].append(int(group.id))
+        selected = set()
+        stack = [value for value in wanted if value in by_id]
+        while stack:
+            gid = stack.pop()
+            if gid in selected:
+                continue
+            selected.add(gid)
+            stack.extend(children.get(gid, []))
+
+    column_names = {
         str(row[1]) for row in conn.execute("PRAGMA table_info(ParValueImp)")
     }
-    engine_codes = {"yandex": 1, "google": 2}
+    phrase_has_idkk = "idKK" in {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(Phrases)")
+    }
+    engines = {
+        str(key).strip().casefold(): str(value).strip().casefold()
+        for key, value in (engine_map or {}).items()
+    }
+
+    def engine_code(name: str) -> int | None:
+        raw = str(name or "").strip().casefold()
+        mapped = engines.get(raw, raw)
+        code = _KC4_ENGINE_IDS.get(mapped)
+        if code is None:
+            summary["warnings"].append(
+                f"unknown search engine {name!r}; use engine_map to map it"
+            )
+        return code
+
+    def write_params(phrase_id: int, params: Mapping[str, Any], overwrite: bool) -> int:
+        row = conn.execute(
+            "SELECT * FROM ParValueImp WHERE ID = ?", (int(phrase_id),)
+        ).fetchone()
+        if row is None:
+            return 0
+        updates: dict[str, Any] = {}
+        for key, value in params.items():
+            column = str(key).strip()
+            if column not in column_names or column in ("ID", "Phrase"):
+                continue
+            if value is None or (isinstance(value, str) and not value.strip()):
+                continue
+            if not overwrite and not _param_value_empty(row[column]):
+                continue
+            updates[column] = value
+        if not updates:
+            return 0
+        assignments = ", ".join(f'"{name}" = ?' for name in updates)
+        conn.execute(
+            f"UPDATE ParValueImp SET {assignments} WHERE ID = ?",
+            (*updates.values(), int(phrase_id)),
+        )
+        return len(updates)
+
+    def write_serp(phrase_id: int, item: ImportedPhrase) -> None:
+        for engine, urls in item.serp.items():
+            code = engine_code(engine)
+            if code is None:
+                continue
+            exists = conn.execute(
+                "SELECT 1 FROM SprUrls WHERE id_phrase = ? AND SearchSystem = ? LIMIT 1",
+                (phrase_id, code),
+            ).fetchone()
+            if exists is not None:
+                if not update_serp:
+                    continue
+                conn.execute(
+                    "DELETE FROM SprUrls WHERE id_phrase = ? AND SearchSystem = ?",
+                    (phrase_id, code),
+                )
+            position = 0
+            for url in urls:
+                clean_url = (url or "").strip()
+                if not clean_url:
+                    continue
+                url_id = _ensure_url(conn, clean_url)
+                if url_id is None:
+                    continue
+                position += 1
+                conn.execute(
+                    "INSERT INTO SprUrls (id_phrase, npp, id_url, SearchSystem) "
+                    "VALUES (?, ?, ?, ?)",
+                    (phrase_id, position, url_id, code),
+                )
+                summary["serp_rows"] += 1
+
     with transaction(conn):
-        for group in imported.groups:
-            parent = group_map.get(int(group.parent_id), int(parent_id))
-            new_id = project._insert_group(group.name, parent, RESULT_TAB)
-            group_map[int(group.id)] = new_id
-            summary["groups"] += 1
+        group_map: dict[int, int] = {0: int(parent_id)}
+        if goal != "one_list":
+            placing: set[int] = set()
+
+            def place_group(gid: int, parent_new: int | None = None) -> None:
+                if gid in group_map or gid not in by_id:
+                    return
+                if gid in placing:
+                    return
+                placing.add(gid)
+                group = by_id[gid]
+                source_parent = int(group.parent_id)
+                if source_parent in by_id and source_parent != 0:
+                    if selected is None or source_parent in selected:
+                        place_group(source_parent)
+                if source_parent in group_map:
+                    new_parent = group_map[source_parent]
+                elif parent_new is not None:
+                    new_parent = parent_new
+                else:
+                    new_parent = int(parent_id)
+                found = _find_child_group(project, tab, new_parent, group.name)
+                if found is None:
+                    found = project._insert_group(group.name, new_parent, tab)
+                    summary["groups"] += 1
+                group_map[gid] = found
+                placing.discard(gid)
+
+            order = sorted(
+                (
+                    group
+                    for group in imported.groups
+                    if selected is None or int(group.id) in selected
+                ),
+                key=lambda group: (int(group.parent_id), int(group.sort_order), int(group.id)),
+            )
+            for group in order:
+                place_group(int(group.id))
 
         for item in imported.phrases:
             text = (item.text or "").strip()
             if not text:
                 continue
-            group_id = group_map.get(int(item.group_id), int(parent_id))
-            row_id = project._insert_phrase(group_id, text)
-            phrase_id_row = conn.execute(
-                "SELECT PhraseID FROM ResTable WHERE id = ?", (row_id,)
-            ).fetchone()
-            if phrase_id_row is None:
+            if selected is not None and int(item.group_id) not in selected:
                 continue
-            phrase_id = int(phrase_id_row[0])
+            encrypted = crypto.encrypt(text)
+            row = conn.execute(
+                "SELECT Id, Cluster FROM Phrases WHERE Phrase = ? LIMIT 1", (encrypted,)
+            ).fetchone()
             summary["phrases"] += 1
-
-            for key, value in item.params.items():
-                column = str(key)
-                if column in columns and column not in ("ID", "Phrase"):
-                    conn.execute(
-                        f"UPDATE ParValueImp SET {column} = ? WHERE ID = ?",
-                        (value, phrase_id),
-                    )
-                    summary["params"] += 1
-
-            for engine, urls in item.serp.items():
-                code = engine_codes.get(str(engine).strip().lower())
-                if code is None:
-                    summary["warnings"].append(
-                        f"phrase {text!r}: unknown search engine {engine!r}"
-                    )
-                    continue
-                exists = conn.execute(
-                    "SELECT 1 FROM SprUrls WHERE id_phrase = ? AND SearchSystem = ? LIMIT 1",
-                    (phrase_id, code),
-                ).fetchone()
-                if exists is not None:
-                    continue
-                for npp, url in enumerate(urls, start=1):
-                    clean_url = (url or "").strip()
-                    if not clean_url:
-                        continue
-                    row = conn.execute(
-                        "SELECT id FROM UrlsAll WHERE url = ?", (clean_url,)
-                    ).fetchone()
-                    if row is None:
-                        parts = urlsplit(clean_url)
-                        cursor = conn.execute(
-                            "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) "
-                            "VALUES (?, ?, ?, ?)",
-                            (
-                                clean_url,
-                                parts.hostname or "",
-                                parts.path,
-                                parts.scheme,
-                            ),
+            if goal == "one_list":
+                if row is None:
+                    phrase_id = (
+                        int(
+                            conn.execute(
+                                "SELECT COALESCE(MAX(Id), 0) FROM Phrases"
+                            ).fetchone()[0]
                         )
-                        url_id = int(cursor.lastrowid or 0)
-                    else:
-                        url_id = int(row[0])
-                    conn.execute(
-                        "INSERT INTO SprUrls (id_phrase, npp, id_url, SearchSystem) "
-                        "VALUES (?, ?, ?, ?)",
-                        (phrase_id, npp, url_id, code),
+                        + 1
                     )
-                    summary["serp_rows"] += 1
+                    sort_order = (
+                        int(
+                            conn.execute(
+                                "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases "
+                                "WHERE Cluster = 0"
+                            ).fetchone()[0]
+                        )
+                        + 1
+                    )
+                    conn.execute(
+                        "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, BackColor, "
+                        "Disabled, idTab, SortOrder) VALUES (?, ?, 0, 1, 0, -1, 0, 1, ?)",
+                        (phrase_id, encrypted, sort_order),
+                    )
+                    conn.execute(
+                        "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
+                        (phrase_id, encrypted),
+                    )
+                    summary["phrases_added"] += 1
+                else:
+                    phrase_id = int(row[0])
+                    summary["phrases_reused"] += 1
+            elif goal == "left":
+                cluster_id = group_map.get(int(item.group_id), 0)
+                if row is None:
+                    phrase_id = (
+                        int(
+                            conn.execute(
+                                "SELECT COALESCE(MAX(Id), 0) FROM Phrases"
+                            ).fetchone()[0]
+                        )
+                        + 1
+                    )
+                    sort_order = (
+                        int(
+                            conn.execute(
+                                "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases "
+                                "WHERE Cluster = ?",
+                                (cluster_id,),
+                            ).fetchone()[0]
+                        )
+                        + 1
+                    )
+                    conn.execute(
+                        "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, BackColor, "
+                        "Disabled, idTab, SortOrder) VALUES (?, ?, ?, 1, 0, -1, 0, 1, ?)",
+                        (phrase_id, encrypted, cluster_id, sort_order),
+                    )
+                    conn.execute(
+                        "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
+                        (phrase_id, encrypted),
+                    )
+                    summary["phrases_added"] += 1
+                else:
+                    phrase_id = int(row[0])
+                    if int(row["Cluster"]) != cluster_id:
+                        conn.execute(
+                            "UPDATE Phrases SET Cluster = ?, Visible = 1, idTab = 1 WHERE Id = ?",
+                            (cluster_id, phrase_id),
+                        )
+                        summary["phrases_moved"] += 1
+                    summary["phrases_reused"] += 1
+            else:
+                group_target = group_map.get(int(item.group_id), int(parent_id))
+                if row is None:
+                    project._insert_phrase(group_target, text)
+                    phrase_id = int(
+                        conn.execute(
+                            "SELECT Id FROM Phrases WHERE Phrase = ? LIMIT 1", (encrypted,)
+                        ).fetchone()[0]
+                    )
+                    summary["phrases_added"] += 1
+                else:
+                    phrase_id = int(row[0])
+                    summary["phrases_reused"] += 1
+                    leaf = conn.execute(
+                        "SELECT 1 FROM ResTable WHERE isGroup = 0 AND PhraseID = ? "
+                        "AND parentID = ? LIMIT 1",
+                        (phrase_id, group_target),
+                    ).fetchone()
+                    if leaf is None:
+                        project._insert_phrase(group_target, text)
+            if phrase_has_idkk and int(item.source_id or 0) > 0:
+                conn.execute(
+                    "UPDATE Phrases SET idKK = ? WHERE Id = ? AND (idKK IS NULL OR idKK = 0)",
+                    (int(item.source_id), phrase_id),
+                )
+            summary["params"] += write_params(phrase_id, item.params, update_params)
+            write_serp(phrase_id, item)
     return summary

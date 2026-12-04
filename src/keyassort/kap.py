@@ -30,13 +30,14 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import sqlite3
 import threading
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from . import crypto, db, exporter, importer, languages, project_seed
 from .db import (
@@ -85,6 +86,10 @@ _CACHE_MISS = object()
 _FTS_INLINE_LIMIT = 5000
 #: Suffix of the plaintext search sidecar next to the ``.kap`` file.
 _FTS_SUFFIX = ".fts"
+#: Разрешённые имена параметров импорта: ``P_S1..P_S10`` / ``P_N1..P_N10``.
+_IMPORT_PARAM_RE = re.compile(r"^P_([SN])(\d{1,2})$")
+#: Значение «пусто» в ParValueImp: дата, которую оракул пишет по умолчанию.
+_PARAM_EMPTY_DATE = "1900-01-01 00:00:00"
 
 
 @dataclass(slots=True)
@@ -2269,6 +2274,396 @@ class KapProject:
                 "skipped": len(skipped),
                 "skipped_texts": skipped[:50],
             }
+
+    @staticmethod
+    def _param_is_empty(value: Any) -> bool:
+        """Пустое/дефолтное значение ParValueImp, которое можно перезаписать."""
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return not value.strip() or value == _PARAM_EMPTY_DATE
+        return value == 0
+
+    def _write_import_params(
+        self,
+        conn: sqlite3.Connection,
+        phrase_id: int,
+        params: Mapping[str, Any],
+        *,
+        only_empty: bool,
+    ) -> int:
+        """Записать P_* в ParValueImp; ``only_empty`` не трогает непустые."""
+        row = conn.execute("SELECT * FROM ParValueImp WHERE ID = ?", (int(phrase_id),)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
+                (int(phrase_id), crypto.encrypt(str(params.get("__phrase__", "")))),
+            )
+            row = conn.execute(
+                "SELECT * FROM ParValueImp WHERE ID = ?", (int(phrase_id),)
+            ).fetchone()
+        available = set(row.keys())
+        updates: dict[str, Any] = {}
+        for name, value in params.items():
+            name = str(name).strip().upper()
+            if name not in available or name in ("ID", "PHRASE"):
+                continue
+            if value is None or (isinstance(value, str) and not value.strip()):
+                continue
+            if only_empty and not self._param_is_empty(row[name]):
+                continue
+            updates[name] = float(value) if name.startswith("P_N") and not name.endswith("Date") else value
+        if not updates:
+            return 0
+        assignments = ", ".join(f'"{name}" = ?' for name in updates)
+        conn.execute(
+            f"UPDATE ParValueImp SET {assignments} WHERE ID = ?",
+            (*updates.values(), int(phrase_id)),
+        )
+        return len(updates)
+
+    def import_param_rows(
+        self,
+        rows: Iterable[Mapping[str, Any]],
+        *,
+        target: str = "left",
+        group_id: int | None = None,
+        pr_update_params: bool = False,
+        structure: Sequence[str | None] | None = None,
+        update_structure_on_duplicate: bool = False,
+        param_names: Mapping[str, str] | None = None,
+        param_types: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Записать «Файл с параметрами» в проект одной транзакцией.
+
+        ``rows`` — результат :func:`keyassort.importer.read_param_rows`:
+        ``{"phrase": str, "params": {"P_N1": 5, "P_S3": "en"}}``.  Для
+        ``ColumnsSettings`` можно передать ``param_names`` (``NameIn -> имя
+        колонки файла``) и ``param_types`` (``нормальное/числовое``).
+
+        Args:
+            rows: Строки файла: ``phrase``, ``params``, необязательный
+                ``structure``/``path``.
+            target: ``left`` — левая вкладка (``Clusters``), ``right`` —
+                правая (``ResTable``).
+            group_id: Кластер (левая) или группа (правая); ``None`` — корень.
+            pr_update_params: Обновлять только пустые/дефолтные P_* при
+                дубликате фразы.
+            structure: Пути групп по строкам файла (``Cat/Sub``); если ``None``,
+                берётся ключ ``structure``/``path`` самой строки.
+            update_structure_on_duplicate: Перенести существующую фразу в
+                группу/кластер из ``structure``.
+            param_names: Имя колонки файла для каждого ``P_*``.
+            param_types: Тип колонки (``строковое``/``числовое``/``STR``/``NUM``).
+
+        Returns:
+            Счётчики: ``added``, ``skipped``, ``duplicates``, ``empty``,
+            ``defective``, ``updated_params``, ``columns_added``,
+            ``groups_created``, ``moved``.
+
+        Raises:
+            KapError: Неизвестная цель, группа не найдена или проект read-only.
+        """
+        goal = str(target or "left").strip().casefold()
+        if goal in ("left", "clusters", "cluster", "левая"):
+            goal = "left"
+        elif goal in ("right", "results", "restable", "правая"):
+            goal = "right"
+        else:
+            raise KapError(f"unknown import target {target!r}; expected 'left' or 'right'")
+
+        raw_rows = list(rows)
+        prepared: list[dict[str, Any]] = []
+        seen: dict[str, dict[str, Any]] = {}
+        used_columns: set[str] = set()
+        names: dict[str, str] = {str(k): str(v) for k, v in (param_names or {}).items()}
+        kinds: dict[str, str] = {str(k): str(v) for k, v in (param_types or {}).items()}
+        counters: dict[str, Any] = {
+            "added": 0,
+            "skipped": 0,
+            "duplicates": 0,
+            "empty": 0,
+            "defective": 0,
+            "updated_params": 0,
+            "columns_added": 0,
+            "groups_created": 0,
+            "moved": 0,
+        }
+        for index, item in enumerate(raw_rows):
+            if isinstance(item, str):
+                item = {"phrase": item, "params": {}}
+            if not isinstance(item, Mapping):
+                counters["defective"] += 1
+                continue
+            # Метаданные колонок могут ехать в самой строке (web/CLI).
+            for key in ("param_names", "column_names"):
+                extra = item.get(key)
+                if isinstance(extra, Mapping):
+                    names.update({str(k): str(v) for k, v in extra.items()})
+            text = str(item.get("phrase") or "").strip()
+            if not text:
+                counters["empty"] += 1
+                continue
+            clean: dict[str, Any] = {}
+            defective = False
+            for key, value in dict(item.get("params") or {}).items():
+                name = str(key).strip().upper()
+                match = _IMPORT_PARAM_RE.match(name)
+                if match is None or not 1 <= int(match.group(2)) <= 10:
+                    if name not in ("ID", "PHRASE"):
+                        defective = True
+                    continue
+                if name not in self._param_columns:
+                    counters["defective"] += 1
+                    continue
+                used_columns.add(name)
+                if value is None or (isinstance(value, str) and not value.strip()):
+                    continue
+                clean[name] = value
+            if defective:
+                counters["defective"] += 1
+            path = None
+            if structure is not None and index < len(structure):
+                path = structure[index]
+            if path is None:
+                path = item.get("structure") or item.get("path")
+            path = str(path).strip() if path is not None else ""
+            if text in seen:
+                counters["duplicates"] += 1
+                if pr_update_params:
+                    for key, value in clean.items():
+                        seen[text]["params"].setdefault(key, value)
+                continue
+            entry = {"phrase": text, "params": clean, "structure": path}
+            seen[text] = entry
+            prepared.append(entry)
+
+        conn = self._require_write()
+        with transaction(conn):
+            self._register_import_columns(conn, used_columns, names, kinds, counters)
+            if goal == "left":
+                base_id = int(group_id) if group_id is not None else 0
+                if base_id:
+                    self._fetch_group_row(base_id, CLUSTER_TAB)
+            else:
+                if group_id is None:
+                    row = conn.execute(
+                        "SELECT id FROM ResTable WHERE isGroup = 1 AND parentID = 0 "
+                        "ORDER BY SortOrder, id LIMIT 1"
+                    ).fetchone()
+                    base_id = int(row[0]) if row is not None else self._insert_group(
+                        "Новая категория", 0, RESULT_TAB
+                    )
+                else:
+                    base_id = int(group_id)
+                    self._fetch_group_row(base_id, RESULT_TAB)
+            for entry in prepared:
+                phrase_id = conn.execute(
+                    "SELECT Id FROM Phrases WHERE Phrase = ? LIMIT 1",
+                    (crypto.encrypt(entry["phrase"]),),
+                ).fetchone()
+                existing = int(phrase_id[0]) if phrase_id is not None else None
+                target_group = base_id
+                if entry["structure"]:
+                    from .formats import _ensure_group_path
+
+                    tab = CLUSTER_TAB if goal == "left" else RESULT_TAB
+                    target_group, created, _ = _ensure_group_path(
+                        self, entry["structure"], tab, base_id
+                    )
+                    counters["groups_created"] += created
+                if existing is not None:
+                    counters["skipped"] += 1
+                    if pr_update_params:
+                        params = dict(entry["params"])
+                        params["__phrase__"] = entry["phrase"]
+                        counters["updated_params"] += self._write_import_params(
+                            conn, existing, params, only_empty=True
+                        )
+                    if update_structure_on_duplicate and entry["structure"]:
+                        if goal == "left":
+                            next_sort = (
+                                int(
+                                    conn.execute(
+                                        "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases "
+                                        "WHERE Cluster = ?",
+                                        (target_group,),
+                                    ).fetchone()[0]
+                                )
+                                + 1
+                            )
+                            moved = conn.execute(
+                                "UPDATE Phrases SET Cluster = ?, Visible = 1, idTab = 1, "
+                                "SortOrder = ? WHERE Id = ? AND (Cluster <> ? OR Visible <> 1)",
+                                (target_group, next_sort, existing, target_group),
+                            ).rowcount
+                            counters["moved"] += max(0, int(moved or 0))
+                        else:
+                            counters["moved"] += self._move_import_leaf(
+                                conn, existing, target_group
+                            )
+                    continue
+
+                phrase_id = (
+                    int(conn.execute("SELECT COALESCE(MAX(Id), 0) FROM Phrases").fetchone()[0])
+                    + 1
+                )
+                encrypted = crypto.encrypt(entry["phrase"])
+                if goal == "left":
+                    sort_order = (
+                        int(
+                            conn.execute(
+                                "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases WHERE Cluster = ?",
+                                (target_group,),
+                            ).fetchone()[0]
+                        )
+                        + 1
+                    )
+                    conn.execute(
+                        "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, BackColor, "
+                        "Disabled, idTab, SortOrder) VALUES (?, ?, ?, 1, 0, -1, 0, 1, ?)",
+                        (phrase_id, encrypted, target_group, sort_order),
+                    )
+                else:
+                    sort_order = self._next_phrase_store_sort()
+                    conn.execute(
+                        "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, BackColor, "
+                        "Disabled, idTab, SortOrder) VALUES (?, ?, -1, 0, 0, -1, 0, 1, ?)",
+                        (phrase_id, encrypted, sort_order),
+                    )
+                conn.execute(
+                    "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)",
+                    (phrase_id, encrypted),
+                )
+                params = dict(entry["params"])
+                params["__phrase__"] = entry["phrase"]
+                counters["updated_params"] += self._write_import_params(
+                    conn, phrase_id, params, only_empty=False
+                )
+                if goal == "right":
+                    leaf_sort = self._next_phrase_sort(target_group)
+                    conn.execute(
+                        "INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, "
+                        "BackColor, Disabled, SortOrder, idUrlSite, idTab, Comment) "
+                        "VALUES (?, 0, '', ?, ?, -1, 0, ?, -1, ?, '')",
+                        (target_group, encrypted, phrase_id, leaf_sort, RESULT_TAB_ID),
+                    )
+                counters["added"] += 1
+        counters["structure_groups"] = counters["groups_created"]
+        return counters
+
+    def _move_import_leaf(
+        self, conn: sqlite3.Connection, phrase_id: int, group_id: int
+    ) -> int:
+        """Перенести правый лист фразы в группу, пересчитав SortOrder."""
+        row = conn.execute(
+            "SELECT id, parentID FROM ResTable WHERE isGroup = 0 AND PhraseID = ? "
+            "AND idTab = ? ORDER BY id LIMIT 1",
+            (int(phrase_id), RESULT_TAB_ID),
+        ).fetchone()
+        if row is None:
+            sort_order = self._next_phrase_sort(group_id)
+            conn.execute(
+                "UPDATE Phrases SET Visible = 0 WHERE Id = ?", (int(phrase_id),)
+            )
+            conn.execute(
+                "INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, "
+                "BackColor, Disabled, SortOrder, idUrlSite, idTab, Comment) "
+                "VALUES (?, 0, '', ?, ?, -1, 0, ?, -1, ?, '')",
+                (
+                    int(group_id),
+                    crypto.encrypt(
+                        crypto.decrypt_cached(
+                            str(
+                                conn.execute(
+                                    "SELECT Phrase FROM Phrases WHERE Id = ?", (int(phrase_id),)
+                                ).fetchone()[0]
+                            )
+                        )
+                    ),
+                    int(phrase_id),
+                    sort_order,
+                    RESULT_TAB_ID,
+                ),
+            )
+            return 1
+        old_group = int(row["parentID"])
+        conn.execute(
+            "UPDATE Phrases SET Visible = 0 WHERE Id = ?", (int(phrase_id),)
+        )
+        if old_group == int(group_id):
+            return 0
+        sort_order = self._next_phrase_sort(group_id)
+        conn.execute(
+            "UPDATE ResTable SET parentID = ?, SortOrder = ? WHERE id = ?",
+            (int(group_id), sort_order, int(row["id"])),
+        )
+        self._renumber_phrases(old_group)
+        self._renumber_phrases(int(group_id))
+        return 1
+
+    def _register_import_columns(
+        self,
+        conn: sqlite3.Connection,
+        columns: Iterable[str],
+        names: Mapping[str, str],
+        kinds: Mapping[str, str],
+        counters: dict[str, Any],
+    ) -> None:
+        """Добавить новые P_* в ColumnsSettings и ColumnsSettingsByTabs."""
+        if not columns:
+            return
+        if not db.table_exists(conn, "ColumnsSettings"):
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS ColumnsSettings ("
+                "ParamName TEXT NOT NULL, ParamType TEXT NOT NULL, NameIn TEXT NOT NULL, "
+                "ParamNameNew TEXT DEFAULT '' NOT NULL, GrOper TEXT DEFAULT '' NOT NULL, "
+                "prImp BOOLEAN DEFAULT 1 NOT NULL, WSType TEXT DEFAULT '' NOT NULL, "
+                "Position INTEGER NOT NULL DEFAULT 0, Visible INTEGER NOT NULL DEFAULT 1, "
+                "ColumnType INTEGER NOT NULL DEFAULT 0)"
+            )
+        if not db.table_exists(conn, "ColumnsSettingsByTabs"):
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS ColumnsSettingsByTabs ("
+                "IdTab INTEGER, NameIn TEXT NOT NULL, Visible INTEGER NOT NULL DEFAULT 1, "
+                "Position INTEGER NOT NULL DEFAULT 0, "
+                "AdvancedColumnMode INTEGER DEFAULT 0 NOT NULL)"
+            )
+        existing = {
+            str(row[0]) for row in conn.execute("SELECT NameIn FROM ColumnsSettings")
+        }
+        position = int(
+            conn.execute("SELECT COALESCE(MAX(Position), 0) FROM ColumnsSettings").fetchone()[0]
+        )
+        tab_ids = [
+            int(row[0]) for row in conn.execute("SELECT id FROM Tabs ORDER BY id")
+        ] if db.table_exists(conn, "Tabs") else []
+        for name in sorted(columns):
+            if name in existing:
+                continue
+            position += 1
+            raw_type = str(kinds.get(name, "")).strip().casefold()
+            if raw_type in ("числовое", "num", "numeric", "number"):
+                param_type = "числовое"
+            elif raw_type in ("строковое", "str", "string", "text"):
+                param_type = "строковое"
+            else:
+                param_type = "числовое" if name.startswith("P_N") else "строковое"
+            display = str(names.get(name) or name)
+            conn.execute(
+                "INSERT INTO ColumnsSettings (ParamName, ParamType, NameIn, ParamNameNew, "
+                "GrOper, prImp, WSType, Position, Visible, ColumnType) "
+                "VALUES (?, ?, ?, ?, '', 1, '', ?, 1, 0)",
+                (display, param_type, name, display, position),
+            )
+            for tab_id in tab_ids:
+                conn.execute(
+                    "INSERT INTO ColumnsSettingsByTabs (IdTab, NameIn, Visible, Position, "
+                    "AdvancedColumnMode) VALUES (?, ?, 1, ?, 0)",
+                    (tab_id, name, position),
+                )
+            existing.add(name)
+            counters["columns_added"] += 1
 
     def import_phrases(
         self,

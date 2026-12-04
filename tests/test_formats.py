@@ -297,10 +297,10 @@ def test_positions_import_vendor_csv(project, kap_path):
         for row in conn.execute("SELECT DISTINCT Date FROM Positions ORDER BY Date")
     }
     assert dates == {
-        "2023-04-28 00:00:00",
-        "2023-05-03 00:00:00",
-        "2023-05-04 00:00:00",
-        "2023-05-05 00:00:00",
+        "2023-04-28",
+        "2023-05-03",
+        "2023-05-04",
+        "2023-05-05",
     }
 
     from keyassort.crypto import encrypt
@@ -309,7 +309,7 @@ def test_positions_import_vendor_csv(project, kap_path):
         "SELECT Id FROM Phrases WHERE Phrase = ?", (encrypt("ботинки купить детские"),)
     ).fetchone()[0]
     value = conn.execute(
-        "SELECT Value FROM Positions WHERE PhraseId = ? AND Date = '2023-05-05 00:00:00'",
+        "SELECT Value FROM Positions WHERE PhraseId = ? AND Date = '2023-05-05'",
         (phrase_id,),
     ).fetchone()[0]
     assert value == 13
@@ -372,8 +372,8 @@ def test_positions_import_manual_mapping_non_date_headers(tmp_path):
             )
         }
         assert rows == {
-            ("купить слона", "2026-12-04 00:00:00", 5),
-            ("слон цена", "2026-12-04 00:00:00", 3),
+            ("купить слона", "2026-12-04", 5),
+            ("слон цена", "2026-12-04", 3),
         }
         # Re-import updates instead of duplicating.
         assert import_positions(
@@ -408,7 +408,7 @@ def test_positions_import_manual_mapping_header_and_letter(tmp_path):
                 "SELECT Date FROM Positions ORDER BY Date"
             )
         }
-        assert dates == {"2023-05-04 00:00:00", "2023-05-05 00:00:00"}
+        assert dates == {"2023-05-04", "2023-05-05"}
 
 
 def test_positions_import_requires_position_columns(tmp_path):

@@ -14,6 +14,7 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 __all__ = [
     "ImportFileError",
+    "ParamRows",
     "detect_format",
     "inspect_param_file",
     "iter_phrases_csv",
@@ -27,6 +28,22 @@ __all__ = [
 
 class ImportFileError(ValueError):
     """Raised when an import file cannot be parsed."""
+
+
+class ParamRows(list):
+    """Row list from :func:`read_param_rows` plus column metadata.
+
+    ``param_names`` maps ``P_N1`` -> header of the file column, and
+    ``param_types`` maps it to ``числовое``/``строковое``.  List equality and
+    iteration are unchanged, so callers that need only rows keep working;
+    :meth:`keyassort.kap.KapProject.import_param_rows` uses the metadata to
+    fill ``ColumnsSettings`` with the original file header.
+    """
+
+    def __init__(self, rows: Iterable[dict[str, Any]] = ()) -> None:
+        super().__init__(rows)
+        self.param_names: dict[str, str] = {}
+        self.param_types: dict[str, str] = {}
 
 
 #: Сколько непустых ячеек смотреть при определении типа колонки.
@@ -290,8 +307,13 @@ def read_phrases(
         Phrase strings in file order.
     """
     if fmt is None and Path(path).suffix.lower() in (".txt", ".text"):
+        source = Path(path)
+        try:
+            text = source.read_bytes().decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            text = _decode_text_file(source)
         values: list[str] = []
-        for line in _decode_text_file(Path(path)).splitlines():
+        for line in text.splitlines():
             value = _clean(line)
             if value is not None:
                 values.append(value)
@@ -620,7 +642,12 @@ def read_param_rows(
             )
 
     types = _detect_types(data_rows, width)
-    result: list[dict[str, Any]] = []
+    result = ParamRows()
+    result.param_names = {target: headers[source] for source, target in param_columns.items()}
+    result.param_types = {
+        target: "числовое" if types[source] == "NUM" else "строковое"
+        for source, target in param_columns.items()
+    }
     for row in data_rows:
         if phrase_index >= len(row):
             continue

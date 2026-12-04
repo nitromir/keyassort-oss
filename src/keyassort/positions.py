@@ -992,6 +992,10 @@ class PositionStore:
         phrase_column: int | str | None = None,
         position_columns: int | str | Sequence[int | str] | None = None,
         default_date: date | datetime | str | None = None,
+        create_column: bool = False,
+        new_column_name: str = "Импорт позиций",
+        new_top: int = 10,
+        new_url: str = "",
     ) -> int:
         """Import a position-history file into one configured column.
 
@@ -1015,6 +1019,11 @@ class PositionStore:
                 auto-detected when ``None``.
             default_date: Date for mapped columns whose header is not a date;
                 required when such a column is selected.
+            create_column: Создать ``PositionColumnsSettings``, если колонки
+                нет (``ColumnsSettings`` не регистрируется — как в оракуле).
+            new_column_name: Имя создаваемой колонки.
+            new_top: ``TOP`` создаваемой колонки.
+            new_url: ``URL`` создаваемой колонки.
 
         Raises:
             KapError: If the file has no usable position columns or the
@@ -1024,7 +1033,7 @@ class PositionStore:
 
         conn = self._require_write()
         self._ensure_schema(conn)
-        if column_name is None:
+        if column_name is None and not create_column:
             row = conn.execute(
                 "SELECT NameIn FROM PositionColumnsSettings ORDER BY NameIn LIMIT 1"
             ).fetchone()
@@ -1044,6 +1053,10 @@ class PositionStore:
             phrase_column=phrase_column,
             position_columns=position_columns,
             default_date=default_date,
+            create_column=create_column,
+            new_column_name=new_column_name,
+            new_top=new_top,
+            new_url=new_url,
         )
 
     def count_history(self, before: str | date) -> int:

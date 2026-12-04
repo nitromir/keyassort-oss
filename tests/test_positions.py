@@ -155,7 +155,7 @@ def test_import_history_xlsx_vendor_shape(project: KapProject, tmp_path: Path) -
         "SELECT Date FROM Positions WHERE PhraseId = ? ORDER BY Date LIMIT 1",
         (phrase_id,),
     ).fetchone()[0]
-    assert stored == "2023-05-04 00:00:00"
+    assert stored == "2023-05-04"
     assert project.connection.execute("SELECT count(*) FROM RelevantURL").fetchone()[0] == 0
 
     # Re-import refreshes the same points instead of duplicating them.
@@ -213,7 +213,7 @@ def test_import_history_manual_mapping_non_date_headers(
 def test_import_history_creates_left_pane_phrases(
     project: KapProject, tmp_path: Path
 ) -> None:
-    """New import phrases are visible left-pane rows, not hidden ungrouped ones."""
+    """New import phrases are visible ungrouped rows (Cluster=-1)."""
     from keyassort.crypto import encrypt
 
     conn = project.connection
@@ -223,7 +223,7 @@ def test_import_history_creates_left_pane_phrases(
     )
     baseline = int(
         conn.execute(
-            "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases WHERE Cluster = 0"
+            "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases WHERE Cluster = -1"
         ).fetchone()[0]
     )
     source = _vendor_xlsx(
@@ -254,7 +254,7 @@ def test_import_history_creates_left_pane_phrases(
         ).fetchone()
         assert row is not None
         assert tuple(row[1:16]) == (
-            0,
+            -1,
             1,
             0,
             -1,
@@ -264,7 +264,7 @@ def test_import_history_creates_left_pane_phrases(
             1,
             0,
             0,
-            -1,
+            0,
             baseline + offset,
             255,
             255,

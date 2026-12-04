@@ -751,8 +751,8 @@
     }
   }
 
-  async function reloadBothTabs() {
-    await Promise.all([loadTree("clusters"), loadTree("results")]);
+  async function reloadBothTabs(options) {
+    await Promise.all([loadTree("clusters", options), loadTree("results", options)]);
   }
 
   /* --- filtering ------------------------------------------------------- */
@@ -2121,7 +2121,7 @@
     ["clusters", "results"].forEach(function (tab) {
       state.tabs[tab].phrases.clear();
     });
-    await reloadBothTabs();
+    await reloadBothTabs({ keepSelection: true });
     ["clusters", "results"].forEach(function (tab) {
       var data = state.tabs[tab];
       data.expanded.forEach(function (id) {

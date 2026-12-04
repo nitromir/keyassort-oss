@@ -371,6 +371,23 @@ def test_results_counters_are_engine_scoped(client: TestClient) -> None:
 
 
 # ---------------------------------------------------------------------------
+# UI markup
+# ---------------------------------------------------------------------------
+
+
+def test_cluster_dialog_shows_readonly_engine(client: TestClient) -> None:
+    """The clustering modal has no engine control, only the active-engine line."""
+    body = client.get("/").text
+    start = body.index('data-modal="cluster"')
+    end = body.index('data-modal="collect"')
+    modal = body[start:end]
+    assert 'name="engine"' not in modal
+    assert "data-cluster-engine" in modal
+    assert "data-collect-mode" in body
+    assert "data-collect-scope" in body
+
+
+# ---------------------------------------------------------------------------
 # collection modes
 # ---------------------------------------------------------------------------
 
@@ -454,6 +471,32 @@ def test_collect_all_replaces_only_target_engine(
     assert all(
         row[2] not in () for row in after_google
     ), "replaced rows must point at URLs"
+
+
+def test_collect_legacy_reparse_call_still_replaces(
+    client: TestClient,
+    dual_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """find/reparse posts no ``mode``; the legacy replace path must be kept."""
+    _patch_collector(monkeypatch)
+    before = _serp_dump(dual_path, 2)
+    response = client.post(
+        "/api/workspace/collect",
+        data={
+            "kind": "serp",
+            "ids": "18",
+            "engine": "google",
+            "top_n": "10",
+        },
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["engine"] == "google"
+    assert payload["mode"] == "all"
+    assert payload["collected"] == 1
+    assert payload["urls_written"] == 2
+    assert _serp_dump(dual_path, 2) != before
 
 
 def test_collect_pane_scope_skips_collected(

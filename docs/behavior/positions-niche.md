@@ -123,8 +123,9 @@ Schema (matches `docs/schema.sql` §PositionColumnsSettings/Positions/RelevantUR
   GoogleDomain, RegionId, Language, Device, AdvancedColumnMode,
   UrlMatchMode)`;
 - `Positions(id, PhraseId, NameIn, Date, Value, SearchSystems, URLID)` with
-  `Date` stored as a midnight timestamp `YYYY-MM-DD 00:00:00` (oracle check
-  rows; import uses the same DAL format);
+  `Date` stored as a midnight timestamp `YYYY-MM-DD 00:00:00` for check rows;
+  the import path writes a plain `YYYY-MM-DD` (`B-import.json`, `pos-ui.kap`
+  artifacts), so both forms are read and exported by date prefix;
 - `RelevantURL(id, PhraseId, NameIn, SearchSystems, URLID, Nps)`.
 
 Verified against the vendor import samples and the RE/differential run:
@@ -140,8 +141,11 @@ Verified against the vendor import samples and the RE/differential run:
   `ColumnForImport`, `Settings`) picks a configured column and
   `PositionsDAL.AddNewPositions` writes only `Positions`; `ImportedPosition`
   has no URL fields, so `RelevantURL`, `Phrases.TargetURLId`,
-  `idUrlRelevantPage_*` and `UrlsAll` are not written. `PositionStore
-  .import_history` now delegates to the same function. The web modal
+  `idUrlRelevantPage_*` and `UrlsAll` are not written. This contradicts the
+  `B-import.json` artifact, which shows `URLID`, `TargetURLId` and
+  `RelevantURL` rows on a new-column import; the current code follows the
+  decompiled `ImportedPosition` shape until a UI replay resolves OPEN-URL.
+  `PositionStore.import_history` now delegates to the same function. The web modal
   reproduces the mapping step: `POST /api/workspace/positions/inspect`
   returns the file columns (letter, header, first-row sample, suggested
   phrase/date columns), then `phrase_column`/`position_columns` are sent on

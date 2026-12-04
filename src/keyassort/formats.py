@@ -1860,25 +1860,53 @@ def _column_search_system(conn: sqlite3.Connection, column_name: str) -> int | N
     return None
 
 
-def _ensure_phrase(conn: sqlite3.Connection, text: str) -> int:
+def _ensure_phrase(
+    conn: sqlite3.Connection, text: str, *, left_pane: bool = False
+) -> int:
+    """Return the phrase id, creating a row when the text is new.
+
+    ``left_pane=True`` reproduces the reference position import: a new
+    phrase is a visible, ungrouped row (``Cluster=0``) on the first tab,
+    appended after the current ``Cluster=0`` tail of ``SortOrder``.  The
+    legacy branch keeps ``Cluster=-1`` for callers that want a hidden row.
+    Existing rows are returned untouched.
+    """
     encrypted = crypto.encrypt(text)
     row = conn.execute("SELECT Id FROM Phrases WHERE Phrase = ? LIMIT 1", (encrypted,)).fetchone()
     if row is not None:
         return int(row[0])
     next_id = int(conn.execute("SELECT COALESCE(MAX(Id), 0) FROM Phrases").fetchone()[0]) + 1
-    next_sort = (
-        int(
-            conn.execute(
-                "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases WHERE Cluster = -1"
-            ).fetchone()[0]
+    if left_pane:
+        next_sort = (
+            int(
+                conn.execute(
+                    "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases WHERE Cluster = 0"
+                ).fetchone()[0]
+            )
+            + 1
         )
-        + 1
-    )
-    conn.execute(
-        "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, BackColor, Disabled, "
-        "idTab, SortOrder) VALUES (?, ?, -1, 1, 0, -1, 0, 1, ?)",
-        (next_id, encrypted, next_sort),
-    )
+        conn.execute(
+            "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, BackColor, "
+            "Disabled, CntMainPage_Y, CntMainPage_G, idTab, idKK, "
+            "idUrlRelevantPage_Y, idUrlRelevantPage_G, SortOrder, GeoMatchesYandex, "
+            "GeoMatchesGoogle, TargetURLId) "
+            "VALUES (?, ?, 0, 1, 0, -1, 0, 0, 0, 1, 0, 0, -1, ?, 255, 255, -1)",
+            (next_id, encrypted, next_sort),
+        )
+    else:
+        next_sort = (
+            int(
+                conn.execute(
+                    "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases WHERE Cluster = -1"
+                ).fetchone()[0]
+            )
+            + 1
+        )
+        conn.execute(
+            "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, BackColor, Disabled, "
+            "idTab, SortOrder) VALUES (?, ?, -1, 1, 0, -1, 0, 1, ?)",
+            (next_id, encrypted, next_sort),
+        )
     conn.execute("INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)", (next_id, encrypted))
     return next_id
 
@@ -1957,11 +1985,15 @@ def import_positions(
     Note:
         Re-importing the same file updates matching
         ``(PhraseId, NameIn, Date, SearchSystems)`` rows instead of duplicating
-        them.  ``Теги``, ``Частотность``, ``Целевой URL`` and
-        ``Релевантный URL`` are ignored, matching the reference wizard.
-        Phrases that do not exist in the project are created as ungrouped
-        ``Phrases`` rows so the history survives until they are moved to the
-        right pane (the reference behaviour is unconfirmed).
+        them; only ``Value`` is refreshed, so an imported ``URLID`` stays
+        ``NULL`` and a pre-existing check row keeps its ``-1``.  ``Теги``,
+        ``Частотность``, ``Целевой URL`` and ``Релевантный URL`` are ignored,
+        matching the reference wizard.  Phrases that do not exist in the
+        project are created as visible left-pane rows (``Cluster=0``,
+        ``Visible=1``, ``idTab=1``, ``SortOrder`` after the current
+        ``Cluster=0`` tail, ``idUrlRelevantPage_G=-1``, ``TargetURLId=-1``)
+        with a default ``ParValueImp`` row and no ``ResTable`` leaf; existing
+        phrases are not modified.
     """
     target = Path(path)
     if not target.exists():
@@ -2037,7 +2069,7 @@ def import_positions(
             text = row[phrase_index].strip() if phrase_index < len(row) else ""
             if not text:
                 continue
-            phrase_id = _ensure_phrase(conn, text)
+            phrase_id = _ensure_phrase(conn, text, left_pane=True)
             for index, date in date_columns:
                 if index >= len(row) or not row[index].strip():
                     continue
@@ -2053,7 +2085,7 @@ def import_positions(
                 if existing is None:
                     conn.execute(
                         "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
-                        "VALUES (?, ?, ?, ?, ?, -1)",
+                        "VALUES (?, ?, ?, ?, ?, NULL)",
                         (phrase_id, column_name, stored_date, value, system),
                     )
                 else:

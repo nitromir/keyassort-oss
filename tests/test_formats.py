@@ -277,6 +277,13 @@ def test_positions_import_vendor_csv(project, kap_path):
 
     conn = project.connection
     assert conn.execute("SELECT count(*) FROM Positions").fetchone()[0] == 1556
+    # The oracle imports URLID as NULL, unlike the check path's -1.
+    assert conn.execute(
+        "SELECT count(*) FROM Positions WHERE URLID IS NULL"
+    ).fetchone()[0] == 1556
+    assert conn.execute(
+        "SELECT count(*) FROM Positions WHERE URLID = -1"
+    ).fetchone()[0] == 0
     # The wizard writes Positions only: file URL columns are not imported.
     assert conn.execute("SELECT count(*) FROM RelevantURL").fetchone()[0] == 0
     assert conn.execute("SELECT count(*) FROM Phrases").fetchone()[0] == 19 + 389
@@ -307,9 +314,18 @@ def test_positions_import_vendor_csv(project, kap_path):
     ).fetchone()[0]
     assert value == 13
 
-    # Re-import updates the same rows instead of duplicating them.
+    # Re-import updates the same rows instead of duplicating them.  A row
+    # written by the check path (URLID=-1) keeps its URLID; only Value moves.
+    checked_id = int(conn.execute("SELECT id FROM Positions LIMIT 1").fetchone()[0])
+    conn.execute("UPDATE Positions SET URLID = -1 WHERE id = ?", (checked_id,))
     assert import_positions(project, SAMPLES / "1.csv") == 1556
     assert conn.execute("SELECT count(*) FROM Positions").fetchone()[0] == 1556
+    assert conn.execute(
+        "SELECT URLID FROM Positions WHERE id = ?", (checked_id,)
+    ).fetchone()[0] == -1
+    assert conn.execute(
+        "SELECT count(*) FROM Positions WHERE URLID IS NULL"
+    ).fetchone()[0] == 1555
 
 
 def test_positions_import_vendor_xlsx(tmp_path):

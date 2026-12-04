@@ -25,8 +25,12 @@ Fidelity notes (oracle RE + differential runs, 2026-12-04):
 
 * ``import_history()`` maps the dated headers of the vendor sample
   (``2.xlsx`` / ``1.csv``) onto one **existing** ``CPS_*`` column and writes
-  only ``Positions``.  The reference wizard maps the phrase column and the
-  dated columns; ``Целевой URL``/``Релевантный URL`` are not imported.
+  ``Positions`` (``URLID`` NULL, unlike the check path's ``-1``).  Unknown
+  phrase text becomes a visible left-pane ``Phrases`` row (``Cluster=0``,
+  ``Visible=1``, ``idTab=1``, ``idUrlRelevantPage_G=-1``, ``TargetURLId=-1``)
+  plus a default ``ParValueImp`` row; existing phrases are untouched.  The
+  reference wizard maps the phrase column and the dated columns;
+  ``Целевой URL``/``Релевантный URL`` are not imported.
 * Position columns are registered in ``ColumnsSettings`` with
   ``ColumnType = 3`` and ``ParamName = 'G()'``/``'Y()'`` (the engine), plus a
   ``ColumnsSettingsByTabs`` row per tab; the vendor GUI does not show a

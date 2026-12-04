@@ -209,6 +209,81 @@ def test_import_history_manual_mapping_non_date_headers(
     assert [(point.date, point.value) for point in points] == [("2026-12-04", 9)]
 
 
+def test_import_history_creates_left_pane_phrases(
+    project: KapProject, tmp_path: Path
+) -> None:
+    """New import phrases are visible left-pane rows, not hidden ungrouped ones."""
+    from keyassort.crypto import encrypt
+
+    conn = project.connection
+    existing_id = _phrase_id(project, "crm for agency")
+    existing_before = tuple(
+        conn.execute("SELECT * FROM Phrases WHERE Id = ?", (existing_id,)).fetchone()
+    )
+    baseline = int(
+        conn.execute(
+            "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases WHERE Cluster = 0"
+        ).fetchone()[0]
+    )
+    source = _vendor_xlsx(
+        tmp_path / "left-pane.xlsx",
+        ["Ключевое слово", "01.01.2024", "02.01.2024"],
+        [
+            ["crm for agency", 7, 4],
+            ["new left one", 3, 2],
+            ["new left two", 1, 5],
+        ],
+    )
+    assert PositionStore(project).import_history(source) == 6
+
+    # Existing phrases keep their state; only Positions rows are added.
+    assert tuple(
+        conn.execute("SELECT * FROM Phrases WHERE Id = ?", (existing_id,)).fetchone()
+    ) == existing_before
+
+    new_ids: list[int] = []
+    for offset, text in enumerate(["new left one", "new left two"], start=1):
+        cipher = encrypt(text)
+        row = conn.execute(
+            "SELECT Id, Cluster, Visible, Marker, BackColor, Disabled, CntMainPage_Y, "
+            "CntMainPage_G, idTab, idKK, idUrlRelevantPage_Y, idUrlRelevantPage_G, "
+            "SortOrder, GeoMatchesYandex, GeoMatchesGoogle, TargetURLId, Phrase "
+            "FROM Phrases WHERE Phrase = ?",
+            (cipher,),
+        ).fetchone()
+        assert row is not None
+        assert tuple(row[1:16]) == (
+            0,
+            1,
+            0,
+            -1,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            -1,
+            baseline + offset,
+            255,
+            255,
+            -1,
+        )
+        assert row[16] == cipher
+        new_ids.append(int(row[0]))
+        # ParValueImp is 1:1 with the new phrase and carries schema defaults.
+        assert tuple(
+            conn.execute(
+                "SELECT ID, Phrase, P_S1, P_N1, P_N1Date FROM ParValueImp WHERE ID = ?",
+                (row[0],),
+            ).fetchone()
+        ) == (row[0], cipher, "", 0.0, "1900-01-01 00:00:00")
+
+    assert conn.execute(
+        "SELECT count(*) FROM ResTable WHERE PhraseID IN (?, ?)", new_ids
+    ).fetchone()[0] == 0
+
+
 def test_import_history_requires_mapped_position_columns(
     project: KapProject, tmp_path: Path
 ) -> None:

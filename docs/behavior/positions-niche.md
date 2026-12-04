@@ -263,19 +263,28 @@ check.
   (CPS_1, midnight, SearchSystems=2, URLID=-1 for a miss).
 - [x] Position report matches the live vendor export cell-for-cell (§6).
 
-## 6. Live position report (2026-12-03)
+## 6. Live position report (2026-12-03 / 2026-12-04)
 
-Oracle: `pos-oracle.kap` already had 16 `CPS_1` rows from §4. Export path:
-`Файл -> Экспорт (из правой части) -> Позиций (*.xlsx)`, saved as
-`D:/Temp/oracle-report.xlsx`. The workbook has one sheet, `История позиций`,
-17 rows (header plus the 16 phrases) and 7 columns:
-`Ключевое слово, Теги, Частотность, CPS_1, Целевой URL, Релевантный URL,
-Динамика`. Every data row has `CPS_1=0`, `Целевой URL=https://www.hubspot.com`
-and empty tags/relevant/dynamics.
+Oracle: `pos-oracle.kap` already had 16 `CPS_1` rows from §4. The first
+captured artifact, `tests/fixtures/positions/oracle-cps1-report.xlsx`, has
+one sheet `История позиций`, 17 rows (header plus the 16 phrases) and 7
+columns: `Ключевое слово, Теги, Частотность, CPS_1, Целевой URL,
+Релевантный URL, Динамика`. Every data row has `CPS_1=0`,
+`Целевой URL=https://www.hubspot.com` and empty tags/relevant/dynamics. Our
+`positions-report --column CPS_1` reproduces that sheet cell-for-cell
+(`test_report_matches_oracle_export`), so it matches the toolbar/export-control
+variant.
 
-Our `positions-report --column CPS_1` on the same project writes the same
-sheet, columns and 17 rows; a cell-for-cell diff reports 0 differing rows.
-The oracle file is committed as
-`tests/fixtures/positions/oracle-cps1-report.xlsx` together with
-`tests/fixtures/positions/pos-oracle.kap`, and
-`test_report_matches_oracle_export` asserts the equality.
+The 2026-12-04 GUI run exercised the **File menu** command
+(`Файл → Экспорт (из правой части) → Позиций (*.xlsx)`,
+`sitePositionsToolStripMenuItem_Click`) and produced a different workbook:
+sheet named after `ColumnsSettings.ParamName` (`G()` for `CPS_1`), 8 summary
+rows (`Процент запросов в ТОП5/10/20/30/50`, `Выпал из ТОП`,
+`Средняя Позиция`, `Видимость сайта`), then a header
+`Фраза / Категория / Min search volume / Max search volume / Competition /
+Competition index / CPC / Market / Language / Vertical / <right-pane date> /`
+plus one trailing blank column. Position cells use the visibility
+coefficient, `-` when there is no positive position. That File-menu variant
+is **not implemented yet**; the web File → Экспорт → Позиций item currently
+serves the `История позиций` workbook. This is a known gap, tracked in
+MATRIX POS-09.

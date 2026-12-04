@@ -845,7 +845,7 @@
   function renderTopics(host, rows) {
     host.textContent = "";
     if (!rows.length) {
-      host.appendChild(el("p", "ka-hint", "Нет сайтов с таким порогом."));
+      host.appendChild(el("p", "ka-hint", "Нет сайтов."));
       return;
     }
     var table = el("table", "");

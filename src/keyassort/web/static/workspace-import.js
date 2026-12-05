@@ -36,7 +36,7 @@
     serp: {
       title: "Импорт данных о поисковой выдаче",
       file: true,
-      accept: ".csv,.txt",
+      accept: ".csv,.txt,.tsv,.xlsx,.xlsm",
       inspect: true,
       encoding: true,
       delimiter: true,
@@ -62,8 +62,8 @@
     },
     structure: {
       title: "Импорт структуры сайта",
-      file: false,
-      accept: "",
+      file: true,
+      accept: ".txt,.text,.csv,.tsv",
       inspect: false,
       encoding: true,
       delimiter: false,

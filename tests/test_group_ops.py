@@ -299,14 +299,6 @@ def test_menus_and_google_search_labels() -> None:
     assert "encodeURIComponent" in script
 
 
-def test_manual_add_phrase_dialog_has_group_select() -> None:
-    html = (TEMPLATES / "workspace.html").read_text(encoding="utf-8")
-    assert "data-add-phrase-group" in html
-    script = (STATIC / "workspace.js").read_text(encoding="utf-8")
-    assert "fillAddPhraseGroups" in script
-    assert "openAddPhrase(0)" in script
-
-
 def test_manual_add_phrase_endpoint(client: TestClient, kap_path: Path) -> None:
     crm = _group_id(kap_path, "crm")
     response = client.post(

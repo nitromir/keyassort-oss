@@ -103,7 +103,6 @@
     hidden: localStorage.getItem("ka.hidden") === "1",
     importKind: "text",
     importClear: false,
-    addPhraseGroup: 0,
     exportList: [],
     palette: loadPalette(),
     settings: loadSettings(),
@@ -984,7 +983,9 @@
     toggle.textContent = "+";
     toggle.setAttribute("aria-label", "Развернуть");
     name.appendChild(toggle);
-    name.appendChild(el("span", "ka-ico"));
+    var icon = el("span", "ka-ico");
+    attachRowTopsIcon(icon, tab, "group", node);
+    name.appendChild(icon);
     var label = el("span", "ka-label", node.name || "(без названия)");
     label.title = node.name || "";
     name.appendChild(label);
@@ -1059,7 +1060,9 @@
     spacer.type = "button";
     spacer.tabIndex = -1;
     name.appendChild(spacer);
-    name.appendChild(el("span", "ka-ico"));
+    var icon = el("span", "ka-ico");
+    attachRowTopsIcon(icon, tab, "phrase", phrase);
+    name.appendChild(icon);
     if (tab === "clusters" && state.settings.clusterMarkers && phrase.phrase_id) {
       var marker = document.createElement("input");
       marker.type = "checkbox";
@@ -1750,8 +1753,8 @@
       { label: "Искать фразу в Google", run: function () { searchGoogle(phraseText); } },
       { label: "Сбросить целевой URL", disabled: readonly, run: resetTargetUrls },
       { sep: true },
-      { label: "Добавить фразу…", disabled: readonly || !isGroup,
-        run: function () { openAddPhrase(Number(node.id)); } },
+      { label: "Добавить фразу (в левую панель)…", disabled: readonly,
+        run: function () { openAddPhrase(); } },
       { label: "Переместить в…", disabled: readonly, run: function () { openMove(); } },
       { label: "Показ/скрыть", disabled: readonly, run: function () { toggleVisibility(); } }
     ];
@@ -1797,6 +1800,210 @@
   function closeAllModals() {
     qsa(".ka-overlay").forEach(function (overlay) { overlay.hidden = true; });
     state.prompt = null;
+  }
+
+  /* --- row tops popup -------------------------------------------------- */
+
+  var rowTops = { context: null, engine: "google", rows: [] };
+
+  function rowTopsContext(tab, kind, payload) {
+    if (kind === "group") {
+      return {
+        kind: tab === "clusters" ? "cluster" : "group",
+        id: Number(payload.id || 0),
+        name: payload.name || ""
+      };
+    }
+    var phraseId = Number(payload.phrase_id || payload.id || 0);
+    if (!phraseId) return null;
+    return { kind: "phrase", id: phraseId, name: payload.text || "" };
+  }
+
+  function rowTopsFromSelection() {
+    var entry = state.selected;
+    if (!entry && state.multi.length) entry = state.multi[state.multi.length - 1];
+    if (!entry) return null;
+    if (entry.kind === "group") {
+      return {
+        kind: entry.tab === "clusters" ? "cluster" : "group",
+        id: Number(entry.id),
+        name: entry.text || ""
+      };
+    }
+    if (entry.kind === "phrase" && entry.phraseId) {
+      return { kind: "phrase", id: Number(entry.phraseId), name: entry.text || "" };
+    }
+    return null;
+  }
+
+  function attachRowTopsIcon(icon, tab, kind, payload) {
+    icon.setAttribute("role", "button");
+    icon.tabIndex = 0;
+    icon.title = "Топы по строке";
+    icon.style.cursor = "pointer";
+    function open(event) {
+      if (event) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      openRowTops(rowTopsContext(tab, kind, payload));
+    }
+    icon.addEventListener("click", open);
+    icon.addEventListener("dblclick", function (event) { event.stopPropagation(); });
+    icon.addEventListener("keydown", function (event) {
+      if (event.key === "Enter" || event.key === " ") open(event);
+    });
+  }
+
+  function updateRowTopsEngines() {
+    qsa("[data-row-tops-engine]").forEach(function (button) {
+      button.classList.toggle("active", button.dataset.rowTopsEngine === rowTops.engine);
+    });
+  }
+
+  function openRowTops(context) {
+    if (!context) return;
+    var title = qs("[data-row-tops-title]");
+    var name = context.name ? " «" + context.name + "»" : "";
+    if (context.kind === "phrase") title.textContent = "Таблица URL от этой фразы" + name;
+    else if (context.kind === "cluster") title.textContent = "Таблица со всеми URL по этому кластеру" + name;
+    else title.textContent = "Таблица со всеми URL по этой группе" + name;
+    rowTops.context = context;
+    rowTops.engine = state.engine === "yandex" ? "yandex" : "google";
+    rowTops.rows = [];
+    updateRowTopsEngines();
+    openModal("row-tops");
+    loadRowTops();
+  }
+
+  async function loadRowTops() {
+    var context = rowTops.context;
+    var host = qs("[data-row-tops-result]");
+    var summary = qs("[data-row-tops-summary]");
+    if (!context || !host) return;
+    host.textContent = "Загрузка…";
+    summary.textContent = "";
+    var params = new URLSearchParams();
+    params.set("kind", context.kind);
+    params.set("id", String(context.id));
+    params.set("engine", rowTops.engine);
+    try {
+      var payload = await api("/api/workspace/row-tops?" + params.toString());
+      rowTops.rows = payload.rows || [];
+      var scopeLabel = context.kind === "phrase" ? "фраза" : (context.kind === "cluster" ? "кластер" : "группа");
+      summary.textContent = (payload.engine === "yandex" ? "Yandex" : "Google") +
+        " · " + scopeLabel + " · URL: " + fmt(rowTops.rows.length);
+      renderRowTops();
+    } catch (err) {
+      rowTops.rows = [];
+      host.textContent = "Ошибка: " + err.message;
+    }
+  }
+
+  function renderRowTops() {
+    var host = qs("[data-row-tops-result]");
+    if (!host) return;
+    var rows = rowTops.rows;
+    var grouped = rowTops.context && rowTops.context.kind !== "phrase";
+    host.textContent = "";
+    if (!rows.length) {
+      host.appendChild(el("p", "ka-hint", "Нет URL."));
+      return;
+    }
+    var table = el("table", "");
+    var head = el("thead", "");
+    var headRow = el("tr", "");
+    var checkHead = el("th", "");
+    var all = document.createElement("input");
+    all.type = "checkbox";
+    all.title = "Отметить все";
+    all.addEventListener("change", function () {
+      qsa("[data-row-tops-check]", host).forEach(function (box) { box.checked = all.checked; });
+    });
+    checkHead.appendChild(all);
+    headRow.appendChild(checkHead);
+    (grouped ? ["№", "URL", "Кол-во фраз", "Сред. позиция"] : ["№", "URL"]).forEach(function (label) {
+      var th = el("th", "", label);
+      if (label !== "URL") th.style.textAlign = "right";
+      headRow.appendChild(th);
+    });
+    head.appendChild(headRow);
+    table.appendChild(head);
+    var body = el("tbody", "");
+    rows.forEach(function (row, index) {
+      var tr = el("tr", "");
+      var checkCell = el("td", "");
+      var box = document.createElement("input");
+      box.type = "checkbox";
+      box.dataset.rowTopsCheck = "1";
+      box.value = row.url || "";
+      checkCell.appendChild(box);
+      tr.appendChild(checkCell);
+      tr.appendChild(el("td", "ka-topics-num", String(index + 1)));
+      var urlCell = el("td", "");
+      var link = el("a", "", row.url || "");
+      link.href = row.url || "#";
+      link.target = "_blank";
+      link.rel = "noopener";
+      urlCell.appendChild(link);
+      tr.appendChild(urlCell);
+      if (grouped) {
+        tr.appendChild(el("td", "ka-topics-num", String(row.phrases || 0)));
+        tr.appendChild(el("td", "ka-topics-num", fmtNumber(row.avg_position)));
+      }
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+    host.appendChild(table);
+  }
+
+  function copyRowTops() {
+    var host = qs("[data-row-tops-result]");
+    var boxes = host ? qsa("[data-row-tops-check]:checked", host) : [];
+    var urls = boxes.length
+      ? boxes.map(function (box) { return box.value; })
+      : rowTops.rows.map(function (row) { return row.url; });
+    urls = urls.filter(function (url) { return !!url; });
+    if (!urls.length) return;
+    var text = urls.join("\n");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        setStatus("Скопировано URL: " + urls.length);
+      });
+    } else {
+      var area = document.createElement("textarea");
+      area.value = text;
+      document.body.appendChild(area);
+      area.select();
+      try { document.execCommand("copy"); } catch (err) { /* нет доступа к буферу */ }
+      document.body.removeChild(area);
+      setStatus("Скопировано URL: " + urls.length);
+    }
+  }
+
+  function bindRowTops() {
+    qsa("[data-row-tops-engine]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        rowTops.engine = button.dataset.rowTopsEngine;
+        updateRowTopsEngines();
+        loadRowTops();
+      });
+    });
+    qsa("[data-row-tops-copy]").forEach(function (button) {
+      button.addEventListener("click", copyRowTops);
+    });
+    // «Топ тематики» ленты: при выделении открывает тот же попап; без
+    // выделения уступает штатному проектому списку.
+    document.addEventListener("click", function (event) {
+      if (!event.target || !event.target.closest) return;
+      var button = event.target.closest('[data-action="topics"]');
+      if (!button) return;
+      var context = rowTopsFromSelection();
+      if (!context) return;
+      event.preventDefault();
+      event.stopPropagation();
+      openRowTops(context);
+    }, true);
   }
 
   function openPrompt(options) {
@@ -1974,29 +2181,12 @@
     }
   }
 
-  function fillAddPhraseGroups(selected) {
-    var select = qs("[data-add-phrase-group]");
-    if (!select) return;
-    select.textContent = "";
-    groupOptions("results").forEach(function (group) {
-      var option = el("option", "", "  ".repeat(Math.min(group.depth, 6)) + group.name);
-      option.value = String(group.id);
-      if (Number(group.id) === Number(selected)) option.selected = true;
-      select.appendChild(option);
-    });
-    if (!select.value && select.options.length) select.options[0].selected = true;
-  }
-
-  function openAddPhrase(groupId) {
-    state.addPhraseGroup = Number(groupId || 0);
+  function openAddPhrase() {
     var overlay = qs('[data-modal="add-phrase"]');
     var input = qs("[data-add-phrase-text]", overlay);
     var hint = qs("[data-add-phrase-hint]", overlay);
     input.value = "";
-    fillAddPhraseGroups(state.addPhraseGroup);
-    var select = qs("[data-add-phrase-group]", overlay);
-    state.addPhraseGroup = Number(select && select.value || state.addPhraseGroup || 0);
-    hint.textContent = state.addPhraseGroup ? "" : "Выберите группу правой панели.";
+    hint.textContent = "";
     hint.style.color = "";
     openModal("add-phrase");
     setTimeout(function () { input.focus(); }, 0);
@@ -2006,16 +2196,8 @@
     var overlay = qs('[data-modal="add-phrase"]');
     var input = qs("[data-add-phrase-text]", overlay);
     var hint = qs("[data-add-phrase-hint]", overlay);
-    var select = qs("[data-add-phrase-group]", overlay);
-    var groupId = Number(select && select.value || state.addPhraseGroup || 0);
-    state.addPhraseGroup = groupId;
     var lines = input.value.split(/\r?\n/).map(function (line) { return line.trim(); })
       .filter(function (line) { return line; });
-    if (!groupId) {
-      hint.textContent = "Выберите группу.";
-      hint.style.color = "#a5342a";
-      return;
-    }
     if (!lines.length) {
       hint.textContent = "Введите фразы.";
       hint.style.color = "#a5342a";
@@ -2025,23 +2207,18 @@
     var button = qs('[data-confirm="add-phrase"]', overlay);
     button.disabled = true;
     try {
-      var added = 0;
-      for (var i = 0; i < lines.length; i += 1) {
-        await api("/api/workspace/phrases", {
-          method: "POST",
-          body: formData({
-            group_id: groupId, text: lines[i],
-            tab_id: state.tabs.results.tabId || ""
-          })
-        });
-        added += 1;
-      }
+      // Ручное добавление — только левая панель («НЕ СГРУППИРОВАНО»).
+      var payload = await api("/api/workspace/import/text", {
+        method: "POST",
+        body: formData({ text: lines.join("\n"), clear: "0" })
+      });
       overlay.hidden = true;
-      setStatus("Добавлено фраз: " + added);
-      await loadTree("results");
-      expandPath("results", groupId);
-      renderTab("results");
-      loadPhrases("results", groupId, 0);
+      setStatus("Добавлено фраз: " + payload.added +
+        (payload.skipped ? ", пропущено: " + payload.skipped : ""));
+      await loadTree("clusters");
+      expandPath("clusters", -1);
+      renderTab("clusters");
+      loadPhrases("clusters", -1, 0);
     } catch (err) {
       hint.textContent = err.message;
       hint.style.color = "#a5342a";
@@ -2754,6 +2931,8 @@
       });
     });
 
+    bindRowTops();
+
     // Core actions shared with the tools module.
     registerAction("refresh", function (source) {
       var pane = (source && source.dataset.pane) || currentTab();
@@ -2777,7 +2956,7 @@
     registerAction("visibility", function () { toggleVisibility(); });
     registerAction("add-export", function () { addToExport(); });
     registerAction("export-list", function () { downloadExportList(); });
-    registerAction("add-phrase", function () { openAddPhrase(0); });
+    registerAction("add-phrase", function () { openAddPhrase(); });
     registerAction("import-phrases", function () { startImport("phrases"); });
     registerAction("expand-all", function (source) { expandAll((source && source.dataset.pane) || currentTab()); });
     registerAction("collapse-all", function (source) { collapseAll((source && source.dataset.pane) || currentTab()); });

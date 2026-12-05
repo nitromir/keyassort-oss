@@ -804,10 +804,11 @@ def _workspace_cluster_tree(
         "SELECT c.Id, c.ParentID, c.Name, c.Visible, c.StrongClustering, c.SortOrder, "
         "c.BackColor, COALESCE(p.cnt, 0), COALESCE(p.vol, 0), COALESCE(p.mn, 0) "
         "FROM Clusters c LEFT JOIN ("
-        "SELECT ph.Cluster AS cid, count(*) AS cnt, COALESCE(SUM(v.P_N1), 0) AS vol, "
+        "SELECT CASE WHEN ph.Cluster = 0 THEN -1 ELSE ph.Cluster END AS cid, "
+        "count(*) AS cnt, COALESCE(SUM(v.P_N1), 0) AS vol, "
         "COALESCE(MIN(v.P_N1), 0) AS mn FROM Phrases ph "
         "LEFT JOIN ParValueImp v ON v.ID = ph.Id "
-        "WHERE ph.Visible = 1" + phrase_scope + " GROUP BY ph.Cluster"
+        "WHERE ph.Visible = 1" + phrase_scope + " GROUP BY cid"
         ") p ON p.cid = c.Id WHERE 1 = 1" + cluster_scope + visible_sql
     )
     rows = conn.execute(sql, list(phrase_params) + list(cluster_params)).fetchall()
@@ -1232,10 +1233,15 @@ def _workspace_phrase_rows(
             f"LEFT JOIN RelevantURL rel ON rel.id = {relevant_column} "
             "LEFT JOIN UrlsAll ru ON ru.id = rel.URLID "
             "LEFT JOIN ParValueImp v ON v.ID = p.Id "
-            "WHERE 1 = 1" + visible_sql + scope + " AND p.Cluster = ? "
-            "ORDER BY p.SortOrder, p.Id"
+            "WHERE 1 = 1" + visible_sql + scope + (
+                # бакет -1 читает и Cluster=0 (импорт пишет ноль)
+                " AND p.Cluster IN (-1, 0) "
+                if int(group_id) == -1
+                else " AND p.Cluster = ? "
+            )
+            + "ORDER BY p.SortOrder, p.Id"
         )
-        args = list(params) + [int(group_id)]
+        args = list(params) + ([] if int(group_id) == -1 else [int(group_id)])
     else:
         scope, params = _tab_sql("r", tab_id)
         disabled_sql = "" if include_hidden else " AND r.Disabled = 0"
@@ -4853,6 +4859,108 @@ def create_app(
             filename=f"{stem}-topics-{selected}.xlsx",
             background=BackgroundTask(_cleanup, tmp_path),
         )
+
+    @app.get("/api/workspace/row-tops")
+    def workspace_row_tops(
+        request: Request,
+        kind: str = "phrase",
+        id: int = 0,
+        engine: str = "google",
+    ):
+        """URL tops for one phrase or for a group/cluster subtree.
+
+        ``kind="phrase"`` returns the collected SERP of ``Phrases.Id`` ordered
+        by ``SprUrls.npp``.  ``kind="group"`` (right-pane ``ResTable``) and
+        ``kind="cluster"`` (left-pane ``Clusters``) aggregate every URL of the
+        subtree: «Кол-во фраз» is the number of distinct phrases the URL ranks
+        for and «Сред. позиция» is the mean ``npp``.  Rows are ordered by the
+        phrase count descending.
+        """
+        normalized = _normalize_engine(engine)
+        engine_id = _engine_code(normalized)
+        scope = str(kind or "").strip().lower()
+        if scope not in ("phrase", "group", "cluster"):
+            raise WebError(f"Неизвестный тип топов: {kind}", 400)
+        scope_id = int(id)
+        if scope == "phrase" and scope_id <= 0:
+            raise WebError("Не указана фраза", 400)
+        if scope == "group" and scope_id <= 0:
+            raise WebError("Не указана группа", 400)
+        rows: list[dict[str, Any]] = []
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            conn = project.connection
+            if db.table_exists(conn, "SprUrls") and db.table_exists(conn, "UrlsAll"):
+                if scope == "phrase":
+                    sql = (
+                        "SELECT u.url AS url, s.npp AS npp FROM SprUrls s "
+                        "JOIN UrlsAll u ON u.id = s.id_url "
+                        "WHERE s.id_phrase = ? AND s.SearchSystem = ? "
+                        "AND s.Disabled = 0 AND u.url <> '' "
+                        "ORDER BY s.npp, s.rowid"
+                    )
+                    rows = [
+                        {"url": str(row["url"]), "position": int(row["npp"])}
+                        for row in conn.execute(sql, (scope_id, engine_id))
+                    ]
+                elif scope == "group" and db.table_exists(conn, "ResTable"):
+                    sql = (
+                        "WITH RECURSIVE subtree(id) AS ("
+                        "  SELECT id FROM ResTable WHERE id = ? AND isGroup = 1"
+                        "  UNION ALL"
+                        "  SELECT r.id FROM ResTable r JOIN subtree s ON r.parentID = s.id"
+                        "  WHERE r.isGroup = 1"
+                        ") "
+                        "SELECT url, COUNT(*) AS phrases, AVG(npp) AS avg_position FROM ("
+                        "  SELECT u.url AS url, s.id_phrase AS phrase_id, MIN(s.npp) AS npp "
+                        "  FROM SprUrls s "
+                        "  JOIN UrlsAll u ON u.id = s.id_url "
+                        "  JOIN ResTable leaf ON leaf.PhraseID = s.id_phrase AND leaf.isGroup = 0 "
+                        "  JOIN subtree ON subtree.id = leaf.parentID "
+                        "  WHERE s.SearchSystem = ? AND s.Disabled = 0 AND u.url <> '' "
+                        "  GROUP BY u.url, s.id_phrase"
+                        ") GROUP BY url "
+                        "ORDER BY phrases DESC, url"
+                    )
+                    rows = [
+                        {
+                            "url": str(row["url"]),
+                            "phrases": int(row["phrases"]),
+                            "avg_position": round(float(row["avg_position"]), 2),
+                        }
+                        for row in conn.execute(sql, (scope_id, engine_id))
+                    ]
+                elif scope == "cluster" and db.table_exists(conn, "Phrases"):
+                    sql = (
+                        "WITH RECURSIVE tree(id) AS ("
+                        "  SELECT Id FROM Clusters WHERE Id = ?"
+                        "  UNION ALL"
+                        "  SELECT c.Id FROM Clusters c JOIN tree t ON c.ParentID = t.id"
+                        ") "
+                        "SELECT url, COUNT(*) AS phrases, AVG(npp) AS avg_position FROM ("
+                        "  SELECT u.url AS url, s.id_phrase AS phrase_id, MIN(s.npp) AS npp "
+                        "  FROM SprUrls s "
+                        "  JOIN UrlsAll u ON u.id = s.id_url "
+                        "  JOIN Phrases p ON p.Id = s.id_phrase "
+                        "  WHERE p.Cluster IN (SELECT id FROM tree) "
+                        "  AND s.SearchSystem = ? AND s.Disabled = 0 AND u.url <> '' "
+                        "  GROUP BY u.url, s.id_phrase"
+                        ") GROUP BY url "
+                        "ORDER BY phrases DESC, url"
+                    )
+                    rows = [
+                        {
+                            "url": str(row["url"]),
+                            "phrases": int(row["phrases"]),
+                            "avg_position": round(float(row["avg_position"]), 2),
+                        }
+                        for row in conn.execute(sql, (scope_id, engine_id))
+                    ]
+        return {
+            "kind": scope,
+            "id": scope_id,
+            "engine": normalized,
+            "rows": rows,
+        }
 
     # -- settings ------------------------------------------------------------
 

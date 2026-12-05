@@ -340,7 +340,7 @@
         <button type="button" class="ka-icon-btn ka-danger" data-action="delete" data-pane="results" data-tip="Удалить выбранное">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13"/></svg>
         </button>
-        <button type="button" class="ka-icon-btn" data-action="add-phrase" data-pane="results" data-tip="Добавить фразу">≡＋</button>
+        <button type="button" class="ka-icon-btn" data-action="add-phrase" data-pane="results" data-tip="Добавить фразу (в левую панель)">≡＋</button>
         <span class="ka-spacer"></span>
         <div class="ka-dropdown">
           <button type="button" class="ka-icon-btn" data-dropdown="export-results" data-tip="Экспорт">⇩▾</button>
@@ -606,11 +606,9 @@
 
   <div class="ka-overlay" data-modal="add-phrase" hidden>
     <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-add-phrase-title">
-      <div class="ka-dialog-head"><span id="ka-add-phrase-title">Добавление фраз в правую панель</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-head"><span id="ka-add-phrase-title">Добавление фраз в левую панель</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
-        <label>Целевая группа
-          <select data-add-phrase-group></select>
-        </label>
+        <p class="ka-hint">Фразы попадут в «НЕ СГРУППИРОВАНО» левой панели. Каждая фраза — с новой строки.</p>
         <label>Фразы, по одной на строку
           <textarea data-add-phrase-text rows="12" spellcheck="false"></textarea>
         </label>
@@ -1053,6 +1051,26 @@
       </div>
       <div class="ka-dialog-foot">
         <button type="button" class="ka-btn" data-topics-export>Экспорт</button>
+        <button type="button" class="ka-btn" data-close>Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="row-tops" hidden>
+    <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-row-tops-title">
+      <div class="ka-dialog-head"><span id="ka-row-tops-title" data-row-tops-title>Топы строки</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <div class="ka-row-inline">
+          <div class="ka-topics-engines" role="group" aria-label="Поисковая система">
+            <button type="button" class="ka-topics-engine" data-row-tops-engine="yandex">Yandex</button>
+            <button type="button" class="ka-topics-engine active" data-row-tops-engine="google">Google</button>
+          </div>
+          <p class="ka-hint" data-row-tops-summary></p>
+        </div>
+        <div class="ka-topics-table" data-row-tops-result></div>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-row-tops-copy>Копировать в буфер</button>
         <button type="button" class="ka-btn" data-close>Закрыть</button>
       </div>
     </div>

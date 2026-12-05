@@ -220,17 +220,25 @@
         method: "POST",
         body: formData(requestData(controls))
       });
-      var keep = options.keepCurrent;
+      var keep = options.next ? findState.current + 1 : options.keepCurrent;
       findState.lastPanel = panel || findState.panel;
       findState.rows = payload.rows || [];
       findState.searched = true;
-      findState.current = findState.rows.length
-        ? Math.min(typeof keep === "number" ? keep : 0, findState.rows.length - 1)
-        : -1;
+      if (findState.rows.length && typeof keep === "number") {
+        findState.current = options.next
+          ? keep % findState.rows.length
+          : Math.min(keep, findState.rows.length - 1);
+      } else {
+        findState.current = findState.rows.length ? 0 : -1;
+      }
       // Пустое выделение = вся найденная выборка; текущая строка лишь курсор.
-      findState.selection = [];
+      findState.selection = options.next && findState.current >= 0
+        ? [findState.current] : [];
       renderRows();
       updateCount(findState.rows.length);
+      if (options.next && findState.current >= 0) {
+        navigateRow(findState.rows[findState.current]);
+      }
       if (!options.silent) {
         setStatus(payload.count_text || ("Найдено фраз: " + findState.rows.length));
       }
@@ -240,6 +248,17 @@
       setStatus("Ошибка: " + err.message, true);
       return false;
     }
+  }
+
+  async function findNext(panel) {
+    panel = panel || findState.panel;
+    var controls = controlsFor(panel);
+    if (!controls.query.value.trim()) {
+      setMessage(controls, "Введите фразу для поиска.", true);
+      return;
+    }
+    // «Найти» — одиночный поиск: курсор на следующее совпадение.
+    await runFind(panel, { next: true });
   }
 
   function addChanged(ids) {
@@ -440,9 +459,19 @@
       setTimeout(openReparse, 0);
       return;
     }
-    if (event.key === "F1" && findState.panel === "replace") {
+    if (event.key === "F2" && findState.panel === "replace") {
       event.preventDefault();
       replaceCurrent();
+      return;
+    }
+    if (event.key === "F3") {
+      event.preventDefault();
+      findNext(findState.panel);
+      return;
+    }
+    if (event.key === "F4") {
+      event.preventDefault();
+      runFind(findState.panel);
       return;
     }
     if (event.key === "Enter" && event.target && event.target.matches(
@@ -464,6 +493,12 @@
     });
     qsa("[data-find-run-replace]").forEach(function (button) {
       button.addEventListener("click", function () { runFind("replace"); });
+    });
+    qsa("[data-find-next]").forEach(function (button) {
+      button.addEventListener("click", function () { findNext("find"); });
+    });
+    qsa("[data-find-next-replace]").forEach(function (button) {
+      button.addEventListener("click", function () { findNext("replace"); });
     });
     qsa("[data-find-replace-one]").forEach(function (button) {
       button.addEventListener("click", replaceCurrent);

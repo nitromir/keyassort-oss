@@ -417,15 +417,22 @@
       <div class="ka-dialog-head"><span id="ka-cluster-title">Настройки кластеризации</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
         <label>Сила группировки по SERP по умолчанию
-          <input type="number" name="strength" min="1" max="20" value="2">
+          <input type="number" name="strength" min="1" max="500" value="2">
         </label>
-        <label>Вид кластеризации
-          <select name="mode">
-            <option value="soft">Soft</option>
-            <option value="middle">Middle</option>
-            <option value="hard" selected>Hard</option>
-          </select>
+        <label>Сила группировки по SERP в мультирежиме
+          <input type="number" name="multi_strength" data-cluster-multi-strength min="1" max="500" value="29">
         </label>
+        <select name="mode" hidden aria-hidden="true">
+          <option value="soft">Soft</option>
+          <option value="middle">Middle</option>
+          <option value="hard" selected>Hard</option>
+        </select>
+        <div class="ka-setting-row">Вид кластеризации</div>
+        <div class="ka-row-inline" role="radiogroup" aria-label="Вид кластеризации" data-cluster-mode-group>
+          <label class="ka-check"><input type="radio" name="cluster-mode-view" value="hard" data-cluster-mode checked> Hard</label>
+          <label class="ka-check"><input type="radio" name="cluster-mode-view" value="middle" data-cluster-mode> Middle</label>
+          <label class="ka-check"><input type="radio" name="cluster-mode-view" value="soft" data-cluster-mode> Soft</label>
+        </div>
         <label>Кластеризовать по
           <select name="top_n">
             <option value="10">TOP 10</option>
@@ -750,7 +757,10 @@
           </section>
           <section data-settings-panel="cluster" hidden>
             <label>Сила группировки по SERP по умолчанию
-              <input type="number" min="1" max="20" data-setting="clusterStrength" value="2">
+              <input type="number" min="1" max="500" data-setting="clusterStrength" value="2">
+            </label>
+            <label>Сила группировки по SERP в мультирежиме
+              <input type="number" min="1" max="500" data-setting="clusterMultiStrength" value="29">
             </label>
             <label>Вид кластеризации
               <select data-setting="clusterMode">
@@ -1151,7 +1161,8 @@
           <div class="ka-find-foot">
             <span class="ka-find-count" data-find-count></span>
             <span class="ka-find-message" data-find-message></span>
-            <button type="button" class="ka-btn ka-btn-primary" data-find-run>Найти всё (Ent)</button>
+            <button type="button" class="ka-btn" data-find-next>Найти (F3)</button>
+            <button type="button" class="ka-btn ka-btn-primary" data-find-run>Найти всё (F4)</button>
           </div>
         </section>
 
@@ -1192,9 +1203,10 @@
           <div class="ka-find-foot">
             <span class="ka-find-count" data-find-count-replace></span>
             <span class="ka-find-message" data-find-message-replace></span>
-            <button type="button" class="ka-btn" data-find-replace-one>Заменить (F1)</button>
-            <button type="button" class="ka-btn" data-find-replace-all>Заменить всё</button>
-            <button type="button" class="ka-btn ka-btn-primary" data-find-run-replace>Найти всё (Ent)</button>
+            <button type="button" class="ka-btn" data-find-replace-one>Заменить (F2)</button>
+            <button type="button" class="ka-btn" data-find-replace-all>Заменить все</button>
+            <button type="button" class="ka-btn" data-find-next-replace>Найти (F3)</button>
+            <button type="button" class="ka-btn ka-btn-primary" data-find-run-replace>Найти всё (F4)</button>
           </div>
         </section>
 
@@ -1246,10 +1258,28 @@
             <option value="results">Справа</option>
           </select>
         </label>
-        <label class="ka-check"><input type="checkbox" data-duplicates-exact> Словоформа: точная</label>
-        <label>Слова исключения
-          <input type="text" data-duplicates-exclude placeholder="Добавить списком">
+        <label>Вкладки
+          <select data-duplicates-tabs>
+            <option value="current">Текущая вкладка</option>
+            <option value="all" selected>Все вкладки</option>
+          </select>
         </label>
+        <label>Словоформа
+          <select data-duplicates-wordform>
+            <option value="general" selected>Все словоформы</option>
+            <option value="exact">Точная</option>
+          </select>
+        </label>
+        <label>Слова исключения
+          <input type="text" data-duplicates-exclude placeholder="Слова через запятую">
+        </label>
+        <div class="ka-row-inline">
+          <button type="button" class="ka-btn" data-duplicates-exclude-list>Добавить списком</button>
+        </div>
+        <div data-duplicates-batch hidden>
+          <textarea rows="3" data-duplicates-batch-text placeholder="Слова через новую строку"></textarea>
+          <button type="button" class="ka-btn" data-duplicates-batch-add>Добавить слова</button>
+        </div>
         <div class="ka-collect-result" data-duplicates-result></div>
       </div>
       <div class="ka-dialog-foot">

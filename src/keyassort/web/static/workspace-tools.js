@@ -414,6 +414,8 @@
       var clustering = payload.clustering || {};
       state.settings.clusterMode = clustering.mode || state.settings.clusterMode;
       state.settings.clusterStrength = clustering.strength || state.settings.clusterStrength;
+      state.settings.clusterMultiStrength =
+        clustering.multi_strength || state.settings.clusterMultiStrength || 29;
       state.settings.clusterTop = clustering.top_n || state.settings.clusterTop;
       state.settings.clusterMigration = clustering.migration !== false;
       state.settings.clusterSite = !!clustering.site_clustering;
@@ -430,6 +432,10 @@
       // the stored project value so the clustering dialog opens with it.
       var spinner = qs("[data-strength-spinner]");
       if (spinner) spinner.value = String(state.settings.clusterStrength);
+      var multiInput = qs("[data-cluster-multi-strength]");
+      if (multiInput) {
+        multiInput.value = String(state.settings.clusterMultiStrength);
+      }
       var props = payload.properties || {};
       state.settings.relevantPage = props.URLRelevantPage || state.settings.relevantPage;
       state.settings.xmlriverUrl = props["OSS.XmlRiverUrl"] || state.settings.xmlriverUrl;
@@ -515,6 +521,7 @@
         body: formData({
           mode: state.settings.clusterMode,
           strength: state.settings.clusterStrength,
+          multi_strength: state.settings.clusterMultiStrength,
           top_n: state.settings.clusterTop,
           migration: state.settings.clusterMigration ? "1" : "0",
           site_clustering: state.settings.clusterSite ? "1" : "0",
@@ -1578,12 +1585,15 @@
   async function runDuplicates() {
     var host = qs("[data-duplicates-result]");
     host.textContent = "Поиск…";
+    var wordform = qs("[data-duplicates-wordform]");
+    var tabs = qs("[data-duplicates-tabs]");
     try {
       var payload = await api("/api/workspace/duplicates", {
         method: "POST",
         body: formData({
           scope: qs("[data-duplicates-scope]").value,
-          exact: qs("[data-duplicates-exact]").checked ? 1 : 0,
+          tabs: tabs ? tabs.value : "all",
+          exact: wordform && wordform.value === "exact" ? 1 : 0,
           exclude: qs("[data-duplicates-exclude]").value
         })
       });
@@ -2078,6 +2088,105 @@
 
   /* --- init ------------------------------------------------------------ */
 
+  function bindDuplicatesBatch() {
+    var toggle = qs("[data-duplicates-exclude-list]");
+    var batch = qs("[data-duplicates-batch]");
+    if (toggle && batch) {
+      toggle.addEventListener("click", function () { batch.hidden = !batch.hidden; });
+    }
+    var add = qs("[data-duplicates-batch-add]");
+    var area = qs("[data-duplicates-batch-text]");
+    if (!add || !area) return;
+    add.addEventListener("click", function () {
+      var input = qs("[data-duplicates-exclude]");
+      var words = (input.value + "\n" + area.value).split(/[\n,;]+/)
+        .map(function (word) { return word.trim(); })
+        .filter(Boolean)
+        .filter(function (word, index, all) { return all.indexOf(word) === index; });
+      input.value = words.join(", ");
+      area.value = "";
+      if (batch) batch.hidden = true;
+    });
+  }
+
+  function clusterModeSelect() {
+    return qs('[data-modal="cluster"] select[name="mode"]');
+  }
+
+  function syncClusterModeRadios() {
+    var select = clusterModeSelect();
+    if (!select) return;
+    qsa("[data-cluster-mode]").forEach(function (input) {
+      input.checked = input.value === select.value;
+    });
+  }
+
+  function persistClusterSettings() {
+    var s = state.settings;
+    var select = clusterModeSelect();
+    var strength = qs('input[name="strength"]');
+    var top = qs('select[name="top_n"]');
+    api("/api/workspace/settings", {
+      method: "POST",
+      body: formData({
+        mode: select ? select.value : (s.clusterMode || "hard"),
+        strength: strength ? strength.value : s.clusterStrength,
+        multi_strength: s.clusterMultiStrength,
+        top_n: top ? top.value : s.clusterTop,
+        migration: s.clusterMigration ? "1" : "0",
+        site_clustering: s.clusterSite ? "1" : "0",
+        extend_semantic: s.clusterExtendSemantic ? "1" : "0",
+        use_markers: s.clusterMarkers ? "1" : "0",
+        exclude_yandex_services: s.excludeYandexServices ? "1" : "0",
+        exclude_main_pages: s.excludeMainPages ? "1" : "0",
+        exclude_nps: s.excludeNps ? "1" : "0",
+        exclude_spectr: s.excludeSpectr ? "1" : "0",
+        exclude_new_results: s.excludeNewResults ? "1" : "0",
+        exclude_list_urls: s.excludeListUrls ? "1" : "0",
+        custom_urls: s.customUrls || ""
+      })
+    }).catch(function () { /* порог останется в localStorage */ });
+  }
+
+  function bindClusterParity() {
+    qsa("[data-cluster-mode]").forEach(function (input) {
+      input.addEventListener("change", function () {
+        var select = clusterModeSelect();
+        if (input.checked && select) select.value = input.value;
+      });
+    });
+    var multi = qs("[data-cluster-multi-strength]");
+    if (multi) {
+      multi.addEventListener("change", function () {
+        state.settings.clusterMultiStrength = Number(multi.value) || 29;
+        KA.saveSettings();
+        persistClusterSettings();
+      });
+    }
+    var overlay = qs('[data-modal="cluster"]');
+    var confirm = overlay ? qs('[data-confirm="cluster"]', overlay) : null;
+    if (confirm) {
+      // Capture: скрытый select обновить до обработчика workspace.js.
+      confirm.addEventListener("click", function () {
+        var checked = qs("[data-cluster-mode-group] input:checked");
+        var select = clusterModeSelect();
+        if (checked && select) select.value = checked.value;
+        var field = qs("[data-cluster-multi-strength]");
+        if (field) state.settings.clusterMultiStrength = Number(field.value) || 29;
+        KA.saveSettings();
+      }, true);
+    }
+    qsa('[data-action="cluster"]').forEach(function (button) {
+      button.addEventListener("click", function () {
+        setTimeout(syncClusterModeRadios, 0);
+        var field = qs("[data-cluster-multi-strength]");
+        if (field) {
+          field.value = String(state.settings.clusterMultiStrength || 29);
+        }
+      });
+    });
+  }
+
   function bindDialogs() {
     qsa(".ka-engine").forEach(function (button) {
       button.addEventListener("click", function () {
@@ -2277,6 +2386,8 @@
     qsa("[data-positions-check-run]").forEach(function (button) {
       button.addEventListener("click", function () { runPositionsCheck(button); });
     });
+    bindDuplicatesBatch();
+    bindClusterParity();
   }
 
   function init() {

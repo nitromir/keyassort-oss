@@ -43,7 +43,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from keyassort import KapError, crypto, db, formats
 from keyassort import autocheck, importer, notices, serp, settingsdb
 from keyassort.cleaning import CleaningTools
-from keyassort.clustering import ClusterEngine, apply_clusters
+from keyassort.clustering import DEFAULT_MULTI_STRENGTH, ClusterEngine, apply_clusters
 from keyassort.collect import (
     CollectError,
     CollectionSettings,
@@ -78,6 +78,7 @@ CLUSTER_MODES = ("soft", "middle", "hard")
 SETTINGS_KEYS = {
     "mode": "OSS.ClusteringMode",
     "strength": "OSS.ClusteringStrength",
+    "multi_strength": "OSS.ClusteringMultiStrength",
     "top_n": "OSS.TopN",
     "migration": "OSS.Migration",
     "site_clustering": "OSS.ClusteringSite",
@@ -94,6 +95,7 @@ SETTINGS_KEYS = {
 SETTINGS_DEFAULTS: dict[str, Any] = {
     "mode": "hard",
     "strength": 2,
+    "multi_strength": DEFAULT_MULTI_STRENGTH,
     "top_n": 20,
     "migration": True,
     "site_clustering": False,
@@ -110,7 +112,7 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
 SETTINGS_BOOL_KEYS = tuple(
     key
     for key in SETTINGS_KEYS
-    if key not in ("mode", "strength", "top_n", "custom_urls")
+    if key not in ("mode", "strength", "multi_strength", "top_n", "custom_urls")
 )
 
 #: 3.1 verdict: the oracle keeps the active engine only in the static
@@ -2147,7 +2149,7 @@ def _read_settings(project: KapProject) -> dict[str, Any]:
     mode = stored.get(SETTINGS_KEYS["mode"], "")
     if mode in CLUSTER_MODES:
         values["mode"] = mode
-    for field in ("strength", "top_n"):
+    for field in ("strength", "multi_strength", "top_n"):
         number = _as_int(stored.get(SETTINGS_KEYS[field]), 0)
         if number >= 1:
             values[field] = number
@@ -4999,6 +5001,7 @@ def create_app(
         top_n: int = Form(10),
         engine: str = Form(""),
         migration: str = Form("1"),
+        multi: str = Form("0"),
         tab_id: int | None = Form(None),
     ):
         if mode not in ("soft", "middle", "hard"):
@@ -5044,6 +5047,7 @@ def create_app(
                     "collected": 0,
                     "unassigned": 0,
                     "engine": engine_name,
+                    "strength": max(1, int(strength)),
                     "stats": stats,
                 }
             settings = _read_settings(project)
@@ -5056,7 +5060,17 @@ def create_app(
                         "SELECT Id FROM Phrases WHERE Marker = 1 AND Visible = 1"
                     )
                 }
-            strength_value = max(1, int(strength))
+            default_strength = max(1, int(strength))
+            multi_strength_value = max(
+                1, int(settings.get("multi_strength") or DEFAULT_MULTI_STRENGTH)
+            )
+            # Мультирежим: один запуск на несколько вкладок/наборов — берёт
+            # отдельный порог из настроек, а не силу по умолчанию.
+            strength_value = (
+                multi_strength_value
+                if str(multi).strip().lower() in ("1", "true", "yes", "on")
+                else default_strength
+            )
             top_value = max(1, int(top_n))
             engine_obj = ClusterEngine(project)
             site = ""
@@ -5109,7 +5123,7 @@ def create_app(
             settings.update(
                 {
                     "mode": mode,
-                    "strength": strength_value,
+                    "strength": default_strength,
                     "top_n": top_value,
                     "migration": str(migration).strip().lower()
                     not in ("0", "false", "no", "off"),
@@ -5126,6 +5140,8 @@ def create_app(
             "collected": collected,
             "unassigned": max(0, requested - int(written["phrases"])),
             "engine": engine_name,
+            "strength": strength_value,
+            "multi_strength": multi_strength_value,
             "stats": stats,
         }
 
@@ -6039,6 +6055,7 @@ def create_app(
         request: Request,
         mode: str = Form(""),
         strength: str = Form(""),
+        multi_strength: str = Form(""),
         top_n: str = Form(""),
         migration: str = Form(""),
         site_clustering: str = Form(""),
@@ -6080,9 +6097,16 @@ def create_app(
                 if mode not in CLUSTER_MODES:
                     raise WebError("Неизвестный тип кластеризации", 400)
                 strength_value = _as_int(strength, 0)
+                multi_value = _as_int(
+                    multi_strength, SETTINGS_DEFAULTS["multi_strength"]
+                )
                 top_value = _as_int(top_n, 0)
                 if strength_value < 1 or top_value < 1:
                     raise WebError("Сила и TOP N должны быть целыми числами не меньше 1", 400)
+                if multi_value < 1:
+                    raise WebError(
+                        "Сила в мультирежиме должна быть целым числом не меньше 1", 400
+                    )
 
                 def flag(value: str) -> bool:
                     return value.strip().lower() in ("1", "on", "true", "yes")
@@ -6093,6 +6117,7 @@ def create_app(
                     {
                         "mode": mode,
                         "strength": strength_value,
+                        "multi_strength": multi_value,
                         "top_n": top_value,
                         "migration": flag(migration),
                         "site_clustering": flag(site_clustering),

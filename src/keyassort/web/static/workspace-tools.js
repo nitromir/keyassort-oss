@@ -1458,14 +1458,70 @@
     }
   }
 
+  /* «Где собирать?» перед проверкой позиций (5.1):
+     текущая вкладка → scope pane, текущий набор → ids, все вкладки → both. */
+  var positionsContext = { scope: "tab", ids: [], tab: "clusters", tabId: 0 };
+
+  function openPositionsPlace() {
+    var ids = selectedPhraseIds();
+    var hint = qs("[data-positions-place-hint]");
+    if (hint) {
+      hint.textContent = ids.length
+        ? "Отмечено фраз: " + ids.length + " — можно проверить «Текущий набор»."
+        : "Фразы не отмечены — «Текущий набор» недоступен.";
+    }
+    var setRadio = qs('input[name="positions-place-scope"][value="set"]');
+    var tabRadio = qs('input[name="positions-place-scope"][value="tab"]');
+    if (setRadio && tabRadio) setRadio.checked = ids.length > 0;
+    if (!ids.length && tabRadio) tabRadio.checked = true;
+    KA.openModal("positions-place");
+  }
+
+  function runPositionsPlace() {
+    var node = qs('input[name="positions-place-scope"]:checked');
+    var scope = node ? node.value : "tab";
+    var tab = KA.currentTab();
+    var ids = selectedPhraseIds();
+    if (scope === "set" && !ids.length) {
+      var hint = qs("[data-positions-place-hint]");
+      if (hint) hint.textContent = "Внимание! Отметьте фразы таблицы для «Текущего набора».";
+      return;
+    }
+    positionsContext = {
+      scope: scope,
+      ids: scope === "set" ? ids : [],
+      tab: tab,
+      tabId: (state.tabs[tab] || {}).tabId || 0
+    };
+    qs('[data-modal="positions-place"]').hidden = true;
+    openPositionsCheck();
+  }
+
+  function positionsScopeText() {
+    if (positionsContext.scope === "set") {
+      return "Текущий набор: " + positionsContext.ids.length + " отмеченных фраз.";
+    }
+    if (positionsContext.scope === "all") return "Все вкладки.";
+    return "Текущая вкладка: " +
+      (positionsContext.tab === "clusters" ? "слева" : "справа") + ".";
+  }
+
   async function openPositionsCheck() {
     var overlay = qs('[data-modal="positions-check"]');
     var select = qs("[data-positions-column-select]", overlay);
+    var run = qs("[data-positions-check-run]", overlay);
+    var instruction = qs("[data-positions-instruction]", overlay);
+    var scopeHint = qs("[data-positions-check-scope]", overlay);
+    if (scopeHint) scopeHint.textContent = positionsScopeText();
     positionsMessage(overlay, "Загрузка столбцов…");
     try {
       var columns = await loadPositionColumns(overlay);
       if (select.options.length) select.options[0].selected = true;
-      positionsMessage(overlay, columns.length ? "" : "В проекте нет столбцов позиций.");
+      var hasColumns = columns.length > 0;
+      if (instruction) instruction.hidden = hasColumns;
+      if (run) run.disabled = !hasColumns;
+      positionsMessage(overlay, hasColumns ? "" :
+        "В проекте нет столбцов позиций — создайте столбец с типом «Способ → Сбор позиций».");
     } catch (err) {
       positionsMessage(overlay, "Ошибка: " + err.message);
     }
@@ -1479,23 +1535,26 @@
     for (var index = 0; index < select.options.length; index += 1) {
       if (select.options[index].selected) names.push(select.options[index].value);
     }
-    var scope = qs("[data-positions-scope]", overlay).value;
     if (!names.length) {
       positionsMessage(overlay, "Выберите хотя бы один столбец.");
       return;
     }
     // движок проверки — свойство столбца (ParsingType), в диалоге не выбирается
+    var payload = {
+      columns: names.join(","),
+      scope: positionsContext.scope === "all" ? "both" : "pane",
+      tab: positionsContext.scope === "set" ? "clusters" : positionsContext.tab,
+      tab_id: positionsContext.scope === "set" ? "" : positionsContext.tabId
+    };
+    if (positionsContext.scope === "set") payload.ids = positionsContext.ids.join(",");
     positionsMessage(overlay, "Проверка…");
     try {
-      var payload = await api("/api/workspace/positions/check", {
+      var result = await api("/api/workspace/positions/check", {
         method: "POST",
-        body: formData({
-          columns: names.join(","),
-          scope: scope
-        })
+        body: formData(payload)
       });
       positionsMessage(overlay,
-        "Записано строк: " + (payload.written || 0) + " из " + (payload.phrases || 0) + " фраз.");
+        "Записано строк: " + (result.written || 0) + " из " + (result.phrases || 0) + " фраз.");
     } catch (err) {
       positionsMessage(overlay, "Ошибка: " + err.message);
     }
@@ -1547,47 +1606,247 @@
     }
   }
 
-  async function openStopwords() {
-    var select = qs("[data-stopwords-list]");
-    select.textContent = "";
-    qs("[data-stopwords-result]").textContent = "";
-    KA.openModal("stopwords");
-    try {
-      var payload = await api("/api/workspace/stopwords");
-      if (!payload.lists || !payload.lists.length) {
-        select.appendChild(el("option", "", "Нет списков стоп-слов"));
-        select.disabled = true;
-        return;
+  /* --- менеджер стоп-слов (5.3) --------------------------------------- */
+
+  var stopwordsState = { scope: "local", lists: [], listId: 0 };
+
+  function stopwordsCurrentList() {
+    for (var index = 0; index < stopwordsState.lists.length; index += 1) {
+      if (stopwordsState.lists[index].id === stopwordsState.listId) {
+        return stopwordsState.lists[index];
       }
-      select.disabled = false;
-      payload.lists.forEach(function (list) {
-        var option = el("option", "", (list.name || ("Список " + list.id)) + " (" + (list.count || 0) + ")");
-        option.value = String(list.id);
-        select.appendChild(option);
+    }
+    return null;
+  }
+
+  function stopwordsWordform() {
+    var node = qs('input[name="stopwords-wordform"]:checked');
+    var value = node ? node.value : "none";
+    if (value === "part") return "partial";
+    if (value === "full") return "full";
+    // «Без» и «Нет» — без точной словоформы, совпадение по леммам
+    return "none";
+  }
+
+  function renderStopwordsWords() {
+    var host = qs("[data-stopwords-words]");
+    if (!host) return;
+    host.textContent = "";
+    var filterInput = qs("[data-stopwords-filter]");
+    var filter = filterInput ? filterInput.value.trim().toLowerCase() : "";
+    var list = stopwordsCurrentList();
+    var words = list ? (list.words || []).slice() : [];
+    if (filter) {
+      words = words.filter(function (word) {
+        return String(word).toLowerCase().indexOf(filter) !== -1;
       });
+    }
+    if (!words.length) {
+      var empty = el("tr", "");
+      var cell = el("td", "ka-hint", list ? "Стоп-слов нет." : "Создайте список стоп-слов.");
+      empty.appendChild(cell);
+      host.appendChild(empty);
+      return;
+    }
+    words.forEach(function (word) {
+      var row = el("tr", "");
+      var cell = el("td", "");
+      var label = el("label", "ka-check");
+      var box = el("input", "");
+      box.type = "checkbox";
+      box.setAttribute("data-stopwords-word", "");
+      box.value = word;
+      label.appendChild(box);
+      label.appendChild(document.createTextNode(word));
+      cell.appendChild(label);
+      row.appendChild(cell);
+      host.appendChild(row);
+    });
+  }
+
+  function fillStopwordsList(payload) {
+    var select = qs("[data-stopwords-list]");
+    stopwordsState.lists = payload.lists || [];
+    stopwordsState.scope = payload.scope || stopwordsState.scope;
+    select.textContent = "";
+    if (!stopwordsState.lists.length) {
+      select.appendChild(el("option", "", "Нет списков стоп-слов"));
+      select.disabled = true;
+      stopwordsState.listId = 0;
+      renderStopwordsWords();
+      return;
+    }
+    select.disabled = false;
+    var known = stopwordsState.lists.some(function (list) {
+      return list.id === stopwordsState.listId;
+    });
+    if (!known) stopwordsState.listId = stopwordsState.lists[0].id;
+    stopwordsState.lists.forEach(function (list) {
+      var option = el("option", "", (list.name || ("Список " + list.id)) + " (" + (list.count || 0) + ")");
+      option.value = String(list.id);
+      select.appendChild(option);
+    });
+    select.value = String(stopwordsState.listId);
+    renderStopwordsWords();
+  }
+
+  async function loadStopwords(scope) {
+    try {
+      var payload = await api("/api/workspace/stopwords?scope=" + encodeURIComponent(scope));
+      fillStopwordsList(payload);
     } catch (err) {
-      select.appendChild(el("option", "", "Ошибка: " + err.message));
+      qs("[data-stopwords-result]").textContent = "Ошибка: " + err.message;
+    }
+  }
+
+  function stopwordsHint(text) {
+    var node = qs("[data-stopwords-hint]");
+    if (node) node.textContent = text;
+  }
+
+  async function openStopwords() {
+    stopwordsState = { scope: "local", lists: [], listId: 0 };
+    qsa('input[name="stopwords-mode"]').forEach(function (input) {
+      input.checked = input.value === "local";
+    });
+    qs("[data-stopwords-result]").textContent = "";
+    stopwordsHint("");
+    qs("[data-stopwords-new]").value = "";
+    qs("[data-stopwords-filter]").value = "";
+    qs("[data-stopwords-batch]").hidden = true;
+    qs("[data-stopwords-batch-text]").value = "";
+    KA.openModal("stopwords");
+    await loadStopwords("local");
+  }
+
+  async function addStopwords(text) {
+    var list = stopwordsCurrentList();
+    var result = qs("[data-stopwords-result]");
+    if (!list) {
+      result.textContent = "Создайте список стоп-слов.";
+      return;
+    }
+    var words = String(text || "").trim();
+    if (!words) return;
+    try {
+      var payload = await api("/api/workspace/stopwords/add", {
+        method: "POST",
+        body: formData({
+          scope: stopwordsState.scope,
+          list_id: list.id,
+          words: words
+        })
+      });
+      result.textContent = "Добавлено слов: " + (payload.added || 0) + ".";
+      await loadStopwords(stopwordsState.scope);
+    } catch (err) {
+      result.textContent = "Ошибка: " + err.message;
+    }
+  }
+
+  function addStopwordField() {
+    var input = qs("[data-stopwords-new]");
+    var word = input.value.trim();
+    if (!word) return;
+    addStopwords(word).then(function () { input.value = ""; });
+  }
+
+  async function addStopwordsBatch() {
+    var area = qs("[data-stopwords-batch-text]");
+    var words = area.value.trim();
+    if (!words) return;
+    await addStopwords(words);
+    area.value = "";
+    qs("[data-stopwords-batch]").hidden = true;
+  }
+
+  async function removeStopwords() {
+    var list = stopwordsCurrentList();
+    var result = qs("[data-stopwords-result]");
+    var words = qsa("[data-stopwords-word]:checked").map(function (box) {
+      return box.value;
+    });
+    if (!list || !words.length) {
+      result.textContent = "Отметьте стоп-слова для удаления.";
+      return;
+    }
+    try {
+      var payload = await api("/api/workspace/stopwords/remove", {
+        method: "POST",
+        body: formData({
+          scope: stopwordsState.scope,
+          list_id: list.id,
+          words: words.join("\n")
+        })
+      });
+      result.textContent = "Удалено слов: " + (payload.removed || 0) + ".";
+      await loadStopwords(stopwordsState.scope);
+    } catch (err) {
+      result.textContent = "Ошибка: " + err.message;
+    }
+  }
+
+  async function createStopwordList() {
+    var name = window.prompt("Имя нового списка стоп-слов", "");
+    if (!name || !name.trim()) return;
+    try {
+      var payload = await api("/api/workspace/stopwords/list/create", {
+        method: "POST",
+        body: formData({ scope: stopwordsState.scope, name: name.trim() })
+      });
+      stopwordsState.listId = Number(payload.list_id) || 0;
+      await loadStopwords(stopwordsState.scope);
+    } catch (err) {
+      qs("[data-stopwords-result]").textContent = "Ошибка: " + err.message;
+    }
+  }
+
+  async function deleteStopwordList() {
+    var list = stopwordsCurrentList();
+    if (!list) return;
+    if (!window.confirm("Удалить список «" + list.name + "» со всеми словами?")) return;
+    try {
+      await api("/api/workspace/stopwords/list/delete", {
+        method: "POST",
+        body: formData({ scope: stopwordsState.scope, list_id: list.id })
+      });
+      stopwordsState.listId = 0;
+      await loadStopwords(stopwordsState.scope);
+    } catch (err) {
+      qs("[data-stopwords-result]").textContent = "Ошибка: " + err.message;
     }
   }
 
   async function runStopwords() {
-    var select = qs("[data-stopwords-list]");
-    var host = qs("[data-stopwords-result]");
-    if (!select.value) return;
-    host.textContent = "Поиск…";
+    var result = qs("[data-stopwords-result]");
+    var list = stopwordsCurrentList();
+    if (!list) return;
+    if (stopwordsState.scope !== "local") {
+      result.textContent = "Поиск выполняется по локальным спискам — включите «Локальные».";
+      return;
+    }
+    var areaNode = qs('input[name="stopwords-area"]:checked');
+    var area = areaNode ? areaNode.value : "group";
+    var ids = area === "marked" ? selectedPhraseIds() : [];
+    if (area === "marked" && !ids.length) {
+      result.textContent = "Внимание! Отметьте фразы для поиска по отмеченным.";
+      return;
+    }
+    result.textContent = "Поиск…";
     try {
       var payload = await api("/api/workspace/stopwords/apply", {
         method: "POST",
         body: formData({
-          list_id: select.value,
-          scope: qs("[data-stopwords-scope]").value,
-          wordform: qs("[data-stopwords-wordform]").value
+          list_id: list.id,
+          scope: "all",
+          wordform: stopwordsWordform(),
+          ids: ids.join(",")
         })
       });
-      renderRows(host, payload.rows, "Совпадений нет.");
+      renderRows(result, payload.rows, "Совпадений нет.");
       setStatus("Стоп-слов найдено: " + payload.count);
     } catch (err) {
-      host.textContent = "Ошибка: " + err.message;
+      result.textContent = "Ошибка: " + err.message;
     }
   }
 
@@ -1789,7 +2048,7 @@
     KA.registerAction("positions", openPositions);
     KA.registerAction("positions-import", openPositionsImport);
     KA.registerAction("positions-prune", openPositionsPrune);
-    KA.registerAction("positions-check", openPositionsCheck);
+    KA.registerAction("positions-check", openPositionsPlace);
     KA.registerAction("settings", openSettingsDialog);
     KA.registerAction("autocheck-run", runAutoCheck);
     KA.registerAction("log", openLog);
@@ -1923,6 +2182,60 @@
     qsa('[data-confirm="stopwords"]').forEach(function (button) {
       button.addEventListener("click", runStopwords);
     });
+    qsa('input[name="stopwords-mode"]').forEach(function (input) {
+      input.addEventListener("change", function () {
+        if (!input.checked) return;
+        stopwordsHint(input.value === "global"
+          ? "Глобальные списки: редактирование. Поиск — по локальным."
+          : "");
+        loadStopwords(input.value);
+      });
+    });
+    var stopwordsListSelect = qs("[data-stopwords-list]");
+    if (stopwordsListSelect) {
+      stopwordsListSelect.addEventListener("change", function () {
+        stopwordsState.listId = Number(stopwordsListSelect.value) || 0;
+        renderStopwordsWords();
+      });
+    }
+    var stopwordsFilter = qs("[data-stopwords-filter]");
+    if (stopwordsFilter) stopwordsFilter.addEventListener("input", renderStopwordsWords);
+    qsa("[data-stopwords-add]").forEach(function (button) {
+      button.addEventListener("click", addStopwordField);
+    });
+    var stopwordsNew = qs("[data-stopwords-new]");
+    if (stopwordsNew) {
+      stopwordsNew.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          addStopwordField();
+        }
+      });
+    }
+    qsa("[data-stopwords-add-list]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        var batch = qs("[data-stopwords-batch]");
+        var area = qs("[data-stopwords-batch-text]");
+        if (!batch.hidden && area.value.trim()) {
+          addStopwordsBatch();
+          return;
+        }
+        batch.hidden = !batch.hidden;
+        if (!batch.hidden) area.focus();
+      });
+    });
+    qsa("[data-stopwords-batch-add]").forEach(function (button) {
+      button.addEventListener("click", addStopwordsBatch);
+    });
+    qsa("[data-stopwords-remove]").forEach(function (button) {
+      button.addEventListener("click", removeStopwords);
+    });
+    qsa("[data-stopwords-list-create]").forEach(function (button) {
+      button.addEventListener("click", createStopwordList);
+    });
+    qsa("[data-stopwords-list-delete]").forEach(function (button) {
+      button.addEventListener("click", deleteStopwordList);
+    });
     qsa("[data-topics-engine]").forEach(function (button) {
       button.addEventListener("click", function () {
         topicsEngine = button.dataset.topicsEngine;
@@ -1957,6 +2270,9 @@
         if (run) run.textContent = "Удалить";
         previewPositionsPrune(overlay);
       });
+    });
+    qsa('[data-confirm="positions-place"]').forEach(function (button) {
+      button.addEventListener("click", runPositionsPlace);
     });
     qsa("[data-positions-check-run]").forEach(function (button) {
       button.addEventListener("click", function () { runPositionsCheck(button); });

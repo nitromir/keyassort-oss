@@ -3990,6 +3990,8 @@ def create_app(
         columns: str = Form(""),
         ids: str = Form(""),
         scope: str = Form("left"),
+        tab: str = Form("clusters"),
+        tab_id: int = Form(0),
     ):
         """Run a position check for the checked columns and phrase set.
 
@@ -3997,7 +3999,9 @@ def create_app(
         checkbox and offers the left/right/both phrase scope; each column
         carries its own engine (``PositionColumnsSettings.ParsingType``), so no
         engine is chosen here.  ``ids`` (comma-separated) is an explicit
-        selection override; without it ``scope`` selects the pane phrases.
+        selection override («Текущий набор»); without it ``scope`` selects the
+        pane phrases, where ``pane`` limits the run to the active ``tab``
+        («Текущая вкладка») and ``both`` covers every tab («Все вкладки»).
         """
         names = [
             _form_text(name)
@@ -4032,7 +4036,10 @@ def create_app(
             phrase_ids = [int(item) for item in ids.replace(" ", "").split(",") if item]
             if not phrase_ids:
                 phrase_ids = _collect_scope_ids(
-                    project.connection, scope, "clusters", None
+                    project.connection,
+                    scope,
+                    tab if tab in TABS else "clusters",
+                    int(tab_id) or None,
                 )
             if not phrase_ids:
                 raise WebError("Не выбраны фразы для проверки", 400)
@@ -4358,10 +4365,101 @@ def create_app(
         }
 
     @app.get("/api/workspace/stopwords")
-    def workspace_stopwords(request: Request):
-        with _open(request.app.state.kap_path, readonly=True) as project:
-            lists = CleaningTools(project).stop_word_lists()
-        return {"lists": lists}
+    def workspace_stopwords(request: Request, scope: str = "local"):
+        """Return stop-word lists: local (project) or global (SettingsDB)."""
+        scope = _form_text(scope or "local") or "local"
+        if scope == "global":
+            lists = settingsdb.stop_word_lists(request.app.state.settings_db)
+        else:
+            with _open(request.app.state.kap_path, readonly=True) as project:
+                lists = CleaningTools(project).stop_word_lists()
+        return {"scope": scope, "lists": lists}
+
+    @app.post("/api/workspace/stopwords/add", dependencies=writable)
+    def workspace_stopwords_add(
+        request: Request,
+        scope: str = Form("local"),
+        list_id: int = Form(...),
+        words: str = Form(""),
+    ):
+        """Add one word or a newline/comma separated list to a stop-word list."""
+        scope = _form_text(scope or "local") or "local"
+        try:
+            if scope == "global":
+                added = settingsdb.add_stop_words(
+                    request.app.state.settings_db, int(list_id), words
+                )
+            else:
+                with _open(request.app.state.kap_path, readonly=False) as project:
+                    added = CleaningTools(project).add_stop_words(int(list_id), words)
+        except ValueError as exc:
+            raise WebError(str(exc), 400) from exc
+        return {"ok": True, "scope": scope, "added": added}
+
+    @app.post("/api/workspace/stopwords/remove", dependencies=writable)
+    def workspace_stopwords_remove(
+        request: Request,
+        scope: str = Form("local"),
+        list_id: int = Form(...),
+        words: str = Form(""),
+    ):
+        """Remove checked words from a stop-word list."""
+        scope = _form_text(scope or "local") or "local"
+        try:
+            if scope == "global":
+                removed = settingsdb.remove_stop_words(
+                    request.app.state.settings_db, int(list_id), words
+                )
+            else:
+                with _open(request.app.state.kap_path, readonly=False) as project:
+                    removed = CleaningTools(project).remove_stop_words(
+                        int(list_id), words
+                    )
+        except ValueError as exc:
+            raise WebError(str(exc), 400) from exc
+        return {"ok": True, "scope": scope, "removed": removed}
+
+    @app.post("/api/workspace/stopwords/list/create", dependencies=writable)
+    def workspace_stopwords_list_create(
+        request: Request,
+        scope: str = Form("local"),
+        name: str = Form(""),
+    ):
+        """Create an empty stop-word list."""
+        scope = _form_text(scope or "local") or "local"
+        try:
+            if scope == "global":
+                list_id = settingsdb.create_stop_word_list(
+                    request.app.state.settings_db, name
+                )
+            else:
+                with _open(request.app.state.kap_path, readonly=False) as project:
+                    list_id = CleaningTools(project).create_stop_word_list(name)
+        except ValueError as exc:
+            raise WebError(str(exc), 400) from exc
+        return {"ok": True, "scope": scope, "list_id": list_id}
+
+    @app.post("/api/workspace/stopwords/list/delete", dependencies=writable)
+    def workspace_stopwords_list_delete(
+        request: Request,
+        scope: str = Form("local"),
+        list_id: int = Form(...),
+    ):
+        """Delete a stop-word list with all its words."""
+        scope = _form_text(scope or "local") or "local"
+        try:
+            if scope == "global":
+                removed = settingsdb.delete_stop_word_list(
+                    request.app.state.settings_db, int(list_id)
+                )
+            else:
+                with _open(request.app.state.kap_path, readonly=False) as project:
+                    removed = CleaningTools(project).delete_stop_word_list(
+                        int(list_id)
+                    )
+        except ValueError as exc:
+            raise WebError(str(exc), 400) from exc
+        return {"ok": True, "scope": scope, "removed": removed}
 
     @app.post("/api/workspace/stopwords/apply")
     def workspace_apply_stopwords(
@@ -4369,15 +4467,25 @@ def create_app(
         list_id: int = Form(...),
         scope: str = Form("all"),
         wordform: str = Form("partial"),
+        ids: str = Form(""),
     ):
+        """Preview matches; ``ids`` restricts the area to marked phrases."""
+        selected = [
+            int(item) for item in _form_text(ids).replace(" ", "").split(",") if item
+        ]
         with _open(request.app.state.kap_path, readonly=True) as project:
-            ids = CleaningTools(project).apply_stop_words(
+            matched = CleaningTools(project).apply_stop_words(
                 int(list_id), scope=scope, wordform=wordform
             )
-            texts = _phrase_texts(project, ids)
+            if selected:
+                allowed = set(selected)
+                matched = [item for item in matched if item in allowed]
+            texts = _phrase_texts(project, matched)
         return {
-            "count": len(ids),
-            "rows": [{"id": item, "text": texts.get(item, "")} for item in ids[:200]],
+            "count": len(matched),
+            "rows": [
+                {"id": item, "text": texts.get(item, "")} for item in matched[:200]
+            ],
         }
 
     @app.post("/api/workspace/clear-urls", dependencies=writable)

@@ -4473,6 +4473,7 @@ def create_app(
         scope: str = Form("all"),
         wordform: str = Form("partial"),
         ids: str = Form(""),
+        tab_id: int = Form(0),
     ):
         """Preview matches; ``ids`` restricts the area to marked phrases."""
         selected = [
@@ -4480,7 +4481,10 @@ def create_app(
         ]
         with _open(request.app.state.kap_path, readonly=True) as project:
             matched = CleaningTools(project).apply_stop_words(
-                int(list_id), scope=scope, wordform=wordform
+                int(list_id),
+                scope=scope,
+                wordform=wordform,
+                tab_id=int(tab_id) if int(tab_id or 0) > 0 else None,
             )
             if selected:
                 allowed = set(selected)

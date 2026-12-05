@@ -1867,13 +1867,18 @@
       return;
     }
     result.textContent = "Поиск…";
+    var scopeNode = qs("[data-stopwords-scope]");
+    var tabsNode = qs("[data-stopwords-tabs]");
+    var searchScope = scopeNode ? scopeNode.value : "all";
+    var currentOnly = tabsNode && tabsNode.value === "current";
     try {
       var payload = await api("/api/workspace/stopwords/apply", {
         method: "POST",
         body: formData({
           list_id: list.id,
-          scope: "all",
+          scope: searchScope,
           wordform: stopwordsWordform(),
+          tab_id: currentOnly && KA.currentTabId ? String(KA.currentTabId() || 0) : "0",
           ids: ids.join(",")
         })
       });

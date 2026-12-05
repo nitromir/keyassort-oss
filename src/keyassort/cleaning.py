@@ -1002,7 +1002,11 @@ class CleaningTools:
             return deleted
 
     def apply_stop_words(
-        self, list_id: int, scope: str = "all", wordform: str = "partial"
+        self,
+        list_id: int,
+        scope: str = "all",
+        wordform: str = "partial",
+        tab_id: int | None = None,
     ) -> list[int]:
         """Return phrases that match a stop-word list (preview, no writes).
 
@@ -1012,6 +1016,7 @@ class CleaningTools:
                 (left tab).
             wordform: ``"partial"``, ``"full"`` or ``"none"``; see the module
                 docstring for the exact semantics.
+            tab_id: Restrict to one tab (``None`` = all tabs).
 
         Returns:
             Sorted master ``Phrases.Id`` values.
@@ -1049,7 +1054,7 @@ class CleaningTools:
         if not matchers:
             return []
         matches: list[int] = []
-        for record in self._iter_phrases(scope):
+        for record in self._iter_phrases(scope, tab_id=tab_id):
             lemmas: list[str] | None = None
             for kind, data in matchers:
                 if kind == "partial":

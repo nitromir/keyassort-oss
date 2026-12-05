@@ -66,6 +66,8 @@
   .ka-inline { flex-direction: row !important; align-items: center; gap: 8px !important; }
   .ka-inline select { min-width: 200px; }
   .ka-dupes-head { display: flex; align-items: center; justify-content: space-between; }
+  .ka-num-sm { width: 60px; }
+  .ka-inline-label { align-self: center; font-size: 12px; color: #3d3d3d; }
   .ka-dupes-list { width: 100%; min-height: 180px; border: 1px solid #7a7a7a;
     background: #fff; font: inherit; font-size: 12px; padding: 3px 5px; resize: vertical; }
   /* «Где собирать?»: радио + свой селект режима в каждой строке. */
@@ -409,39 +411,44 @@
   </div>
 
   <div class="ka-overlay" data-modal="cluster" hidden>
-    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-cluster-title">
+    <div class="ka-dialog" style="width:min(560px,92vw)" role="dialog" aria-modal="true" aria-labelledby="ka-cluster-title">
       <div class="ka-dialog-head"><span id="ka-cluster-title">Настройки кластеризации</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
-        <label>Сила группировки по SERP по умолчанию
-          <input type="number" name="strength" min="1" max="500" value="2">
-        </label>
+        <div class="ka-form-row">
+          <label class="ka-inline">Сила группировки по SERP по умолчанию:
+            <input type="number" name="strength" min="1" max="500" value="2" class="ka-num-sm">
+          </label>
+        </div>
         <select name="mode" hidden aria-hidden="true">
           <option value="soft">Soft</option>
           <option value="middle">Middle</option>
           <option value="hard" selected>Hard</option>
         </select>
-        <div class="ka-setting-row">Вид кластеризации</div>
-        <div class="ka-row-inline" role="radiogroup" aria-label="Вид кластеризации" data-cluster-mode-group>
-          <label class="ka-check"><input type="radio" name="cluster-mode-view" value="hard" data-cluster-mode> Hard</label>
-          <label class="ka-check"><input type="radio" name="cluster-mode-view" value="middle" data-cluster-mode> Middle</label>
-          <label class="ka-check"><input type="radio" name="cluster-mode-view" value="soft" data-cluster-mode checked> Soft</label>
+        <div class="ka-form-row">
+          <span class="ka-inline-label">Вид кластеризации:</span>
+          <div class="ka-row-inline" role="radiogroup" aria-label="Вид кластеризации" data-cluster-mode-group style="flex-wrap:nowrap">
+            <label class="ka-check"><input type="radio" name="cluster-mode-view" value="hard" data-cluster-mode> Hard</label>
+            <label class="ka-check"><input type="radio" name="cluster-mode-view" value="middle" data-cluster-mode> Middle</label>
+            <label class="ka-check"><input type="radio" name="cluster-mode-view" value="soft" data-cluster-mode checked> Soft</label>
+          </div>
         </div>
-        <label>Кластеризовать по
-          <select name="top_n">
-            <option value="0" selected>Всем</option>
-            <option value="10">TOP 10</option>
-            <option value="20">TOP 20</option>
-            <option value="30">TOP 30</option>
-            <option value="50">TOP 50</option>
-          </select>
-        </label>
+        <div class="ka-form-row">
+          <label class="ka-inline">Кластеризовать по:
+            <select name="top_n">
+              <option value="0" selected>Всем</option>
+              <option value="10">TOP 10</option>
+              <option value="20">TOP 20</option>
+              <option value="30">TOP 30</option>
+              <option value="50">TOP 50</option>
+            </select>
+          </label>
+        </div>
         <label class="ka-check"><input type="checkbox" name="migration"> Миграция запросов</label>
-        <p class="ka-hint">Поисковая система: <b data-cluster-engine>Google</b></p>
-        <p class="ka-hint">Используется собранная поисковая выдача. Кластеризуется только видимая рабочая выборка (Phrases.Visible = 1).</p>
+        <p class="ka-hint" data-cluster-engine hidden>Google</p>
       </div>
       <div class="ka-dialog-foot">
-        <button type="button" class="ka-btn" data-close>Отмена</button>
         <button type="button" class="ka-btn ka-btn-primary" data-confirm="cluster">Сохранить</button>
+        <button type="button" class="ka-btn" data-close>Отмена</button>
       </div>
     </div>
   </div>
@@ -1323,21 +1330,37 @@
           <label class="ka-check"><input type="radio" name="stopwords-mode" value="global" data-stopwords-mode checked> Глобальные</label>
           <label class="ka-check"><input type="radio" name="stopwords-mode" value="local" data-stopwords-mode> Локальные</label>
         </div>
-        <label>Список
-          <select data-stopwords-list></select>
-        </label>
-        <div class="ka-row-inline">
-          <button type="button" class="ka-btn" data-stopwords-list-create>Создать список</button>
-          <button type="button" class="ka-btn" data-stopwords-list-delete>Удалить список</button>
+        <div class="ka-form-row">
+          <label class="ka-inline">Список:
+            <select data-stopwords-list></select>
+          </label>
+          <button type="button" class="ka-btn" data-stopwords-list-create title="Создать список">+</button>
+          <button type="button" class="ka-btn" data-stopwords-list-delete title="Удалить список">−</button>
         </div>
-        <fieldset>
-          <legend>Зависимость от словоформы</legend>
+        <div class="ka-form-row">
+          <span class="ka-inline-label">Область поиска:</span>
+          <label class="ka-inline">Слева и справа:
+            <select data-stopwords-scope>
+              <option value="all" selected>Слева и справа</option>
+              <option value="clusters">Только слева</option>
+              <option value="results">Только справа</option>
+            </select>
+          </label>
+          <label class="ka-inline">
+            <select data-stopwords-tabs>
+              <option value="current">Текущая вкладка</option>
+              <option value="all" selected>Все вкладки</option>
+            </select>
+          </label>
+        </div>
+        <div class="ka-form-row">
+          <span class="ka-inline-label">Зависимость от словоформы:</span>
           <label class="ka-check"><input type="radio" name="stopwords-wordform" value="part" data-stopwords-wordform> Да (частичное вхождение)</label>
           <label class="ka-check"><input type="radio" name="stopwords-wordform" value="full" data-stopwords-wordform> Да (полное вхождение)</label>
           <label class="ka-check"><input type="radio" name="stopwords-wordform" value="none" data-stopwords-wordform checked> Нет</label>
-        </fieldset>
+        </div>
         <div class="ka-row-inline">
-          <input type="text" data-stopwords-new placeholder="Добавьте новое стоп-слово и нажмите Enter" aria-label="Добавьте новое стоп-слово и нажмите Enter">
+          <input type="text" data-stopwords-new placeholder="Добавьте новое стоп-слово и нажмите Enter" aria-label="Добавьте новое стоп-слово и нажмите Enter" style="flex:1">
           <button type="button" class="ka-btn" data-stopwords-add-list>Добавить списком</button>
           <button type="button" class="ka-btn ka-icon-btn" data-stopwords-remove title="Удалить отмеченные">🗑</button>
         </div>
@@ -1345,21 +1368,21 @@
           <textarea rows="4" data-stopwords-batch-text placeholder="Слова через новую строку"></textarea>
           <button type="button" class="ka-btn" data-stopwords-batch-add>Добавить слова</button>
         </div>
-        <label>Фильтр. Введите текст. <input type="text" data-stopwords-filter placeholder="Введите текст"></label>
+        <label class="ka-inline">Фильтр. Введите текст.
+          <input type="text" data-stopwords-filter placeholder="" style="flex:1">
+        </label>
         <table class="ka-stopwords-table">
           <thead><tr><th>Стоп-слова</th></tr></thead>
           <tbody data-stopwords-words></tbody>
         </table>
-        <fieldset>
-          <legend>Область поиска</legend>
+        <div class="ka-row-inline" role="radiogroup" aria-label="Область поиска">
           <label class="ka-check"><input type="radio" name="stopwords-area" value="group" data-stopwords-area checked> Искать все стоп-слова в этой группе</label>
           <label class="ka-check"><input type="radio" name="stopwords-area" value="marked" data-stopwords-area> Искать только отмеченные</label>
-        </fieldset>
+        </div>
         <div class="ka-collect-result" data-stopwords-result></div>
-        <p class="ka-hint" data-stopwords-hint></p>
+        <p class="ka-hint" data-stopwords-hint hidden></p>
       </div>
       <div class="ka-dialog-foot">
-        <button type="button" class="ka-btn" data-close>Закрыть</button>
         <button type="button" class="ka-btn ka-btn-primary" data-confirm="stopwords">Найти</button>
       </div>
     </div>

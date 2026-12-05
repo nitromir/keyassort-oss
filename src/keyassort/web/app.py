@@ -6030,7 +6030,14 @@ def create_app(
                         "ORDER BY s.npp, s.rowid"
                     )
                     rows = [
-                        {"url": str(row["url"]), "position": int(row["npp"])}
+                        {
+                            "url": str(row["url"]),
+                            "position": int(row["npp"]),
+                            "cnt": 1,
+                            "cnt_top": 1 if int(row["npp"]) <= 10 else 0,
+                            "phrases": 1,
+                            "avg_position": int(row["npp"]),
+                        }
                         for row in conn.execute(sql, (scope_id, engine_id))
                     ]
                 elif scope == "group" and db.table_exists(conn, "ResTable"):
@@ -6041,8 +6048,12 @@ def create_app(
                         "  SELECT r.id FROM ResTable r JOIN subtree s ON r.parentID = s.id"
                         "  WHERE r.isGroup = 1"
                         ") "
-                        "SELECT url, COUNT(*) AS phrases, AVG(npp) AS avg_position FROM ("
-                        "  SELECT u.url AS url, s.id_phrase AS phrase_id, MIN(s.npp) AS npp "
+                        "SELECT url, COUNT(*) AS phrases, MIN(npp) AS npp, "
+                        "SUM(hits) AS cnt, SUM(top_hits) AS cnt_top, "
+                        "AVG(npp) AS avg_position FROM ("
+                        "  SELECT u.url AS url, s.id_phrase AS phrase_id, MIN(s.npp) AS npp, "
+                        "    COUNT(*) AS hits, "
+                        "    SUM(CASE WHEN s.npp <= 10 THEN 1 ELSE 0 END) AS top_hits "
                         "  FROM SprUrls s "
                         "  JOIN UrlsAll u ON u.id = s.id_url "
                         "  JOIN ResTable leaf ON leaf.PhraseID = s.id_phrase AND leaf.isGroup = 0 "
@@ -6056,6 +6067,9 @@ def create_app(
                         {
                             "url": str(row["url"]),
                             "phrases": int(row["phrases"]),
+                            "npp": int(row["npp"]),
+                            "cnt": int(row["cnt"]),
+                            "cnt_top": int(row["cnt_top"] or 0),
                             "avg_position": round(float(row["avg_position"]), 2),
                         }
                         for row in conn.execute(sql, (scope_id, engine_id))
@@ -6067,8 +6081,12 @@ def create_app(
                         "  UNION ALL"
                         "  SELECT c.Id FROM Clusters c JOIN tree t ON c.ParentID = t.id"
                         ") "
-                        "SELECT url, COUNT(*) AS phrases, AVG(npp) AS avg_position FROM ("
-                        "  SELECT u.url AS url, s.id_phrase AS phrase_id, MIN(s.npp) AS npp "
+                        "SELECT url, COUNT(*) AS phrases, MIN(npp) AS npp, "
+                        "SUM(hits) AS cnt, SUM(top_hits) AS cnt_top, "
+                        "AVG(npp) AS avg_position FROM ("
+                        "  SELECT u.url AS url, s.id_phrase AS phrase_id, MIN(s.npp) AS npp, "
+                        "    COUNT(*) AS hits, "
+                        "    SUM(CASE WHEN s.npp <= 10 THEN 1 ELSE 0 END) AS top_hits "
                         "  FROM SprUrls s "
                         "  JOIN UrlsAll u ON u.id = s.id_url "
                         "  JOIN Phrases p ON p.Id = s.id_phrase "
@@ -6082,6 +6100,9 @@ def create_app(
                         {
                             "url": str(row["url"]),
                             "phrases": int(row["phrases"]),
+                            "npp": int(row["npp"]),
+                            "cnt": int(row["cnt"]),
+                            "cnt_top": int(row["cnt_top"] or 0),
                             "avg_position": round(float(row["avg_position"]), 2),
                         }
                         for row in conn.execute(sql, (scope_id, engine_id))

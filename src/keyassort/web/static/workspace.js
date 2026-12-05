@@ -2051,7 +2051,8 @@
     });
     checkHead.appendChild(all);
     headRow.appendChild(checkHead);
-    (grouped ? ["№", "URL", "Кол-во фраз", "Сред. позиция"] : ["№", "URL"]).forEach(function (label) {
+    // frmTop: URL, Cnt, NPP, CntTOP, CountPhrases, MiddlePosition.
+    ["URL", "Cnt", "NPP", "CntTOP", "CountPhrases", "MiddlePosition"].forEach(function (label) {
       var th = el("th", "", label);
       if (label !== "URL") th.style.textAlign = "right";
       headRow.appendChild(th);
@@ -2068,7 +2069,6 @@
       box.value = row.url || "";
       checkCell.appendChild(box);
       tr.appendChild(checkCell);
-      tr.appendChild(el("td", "ka-topics-num", String(index + 1)));
       var urlCell = el("td", "");
       var link = el("a", "", row.url || "");
       link.href = row.url || "#";
@@ -2076,10 +2076,11 @@
       link.rel = "noopener";
       urlCell.appendChild(link);
       tr.appendChild(urlCell);
-      if (grouped) {
-        tr.appendChild(el("td", "ka-topics-num", String(row.phrases || 0)));
-        tr.appendChild(el("td", "ka-topics-num", fmtNumber(row.avg_position)));
-      }
+      tr.appendChild(el("td", "ka-topics-num", fmtNumber(row.cnt != null ? row.cnt : 1)));
+      tr.appendChild(el("td", "ka-topics-num", fmtNumber(row.position != null ? row.position : row.npp)));
+      tr.appendChild(el("td", "ka-topics-num", fmtNumber(row.cnt_top || 0)));
+      tr.appendChild(el("td", "ka-topics-num", fmtNumber(row.phrases || 1)));
+      tr.appendChild(el("td", "ka-topics-num", fmtNumber(row.avg_position != null ? row.avg_position : row.position)));
       body.appendChild(tr);
     });
     table.appendChild(body);

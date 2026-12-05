@@ -1023,17 +1023,18 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
 .ka-log-table th, .ka-log-table td { border: 1px solid #dcdcdc; padding: 3px 6px; text-align: left; }
 .ka-geo-table th, .ka-log-table th { background: #f0f0f0; }
 .ka-log-table { max-height: 50vh; overflow: auto; }
-.ka-topics-engines { display: inline-flex; gap: 2px; }
+.ka-topics-engines { display: inline-flex; gap: 0; align-items: flex-end; }
 .ka-topics-engine {
-  padding: 4px 14px;
-  border: 1px solid #bdbdbd;
-  border-radius: 2px;
-  background: #f7f7f7;
-  color: #333;
+  padding: 3px 16px;
+  border: 1px solid #a8a8a8;
+  border-bottom: 0;
+  border-radius: 2px 2px 0 0;
+  background: #e8e8e8;
+  color: #222;
   font: inherit;
   cursor: pointer;
 }
-.ka-topics-engine.active { background: #2e8b57; border-color: #267348; color: #fff; font-weight: 600; }
+.ka-topics-engine.active { background: #fff; color: #111; font-weight: 600; padding-bottom: 4px; margin-bottom: -1px; }
 .ka-topics-table { max-height: 52vh; overflow: auto; border: 1px solid #cfcfcf; background: #fff; }
 .ka-topics-table table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .ka-topics-table th, .ka-topics-table td { border-bottom: 1px solid #e3e3e3; padding: 4px 8px; text-align: left; }

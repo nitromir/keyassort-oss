@@ -182,8 +182,13 @@ def test_group_aggregate_counts_phrases_and_average_position(
     ).json()
     rows = _rows_by_url(payload)
     assert set(rows) == {"https://shared.example/", "https://single.example/"}
-    assert rows["https://shared.example/"]["phrases"] == 2
-    assert rows["https://shared.example/"]["avg_position"] == 3
+    # frmTop: URL / Cnt / NPP / CntTOP / CountPhrases / MiddlePosition.
+    shared_row = rows["https://shared.example/"]
+    assert shared_row["phrases"] == 2
+    assert shared_row["avg_position"] == 3
+    assert shared_row["npp"] == 2
+    assert shared_row["cnt"] == 3  # две строки SprUrls у первой фразы + одна у второй
+    assert shared_row["cnt_top"] == 3  # все позиции 2/6/4 <= 10
     assert rows["https://single.example/"]["phrases"] == 1
     assert rows["https://single.example/"]["avg_position"] == 1
     assert payload["rows"][0]["url"] == "https://shared.example/"

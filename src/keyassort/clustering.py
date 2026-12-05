@@ -89,7 +89,9 @@ Divergence from the reference (calibration pending)
 The original bodies are IL-protected (``docs/audit/approach.md`` §1.3), so
 this is a specification implementation, not a port.  The write policy
 (visible scope, additive clusters, ``SortOrder=0``, sentinel, encrypted top
-phrase) is oracle-verified.  Middle follows the original's id-order star
+phrase) is oracle-verified.  The oracle keeps emptied cluster rows
+(``Disabled = 1``), so :func:`apply_clusters` deletes them only with the
+explicit ``prune=True`` opt-in.  Middle follows the original's id-order star
 partition with singleton seeds retained as migration targets: on the full
 13,889-phrase clean fixture it reproduces 2,149 of 2,156 oracle clusters
 exactly (Jaccard 0.9987), and on the 300-phrase fixture 40 of 40.  The six
@@ -1257,6 +1259,7 @@ def apply_clusters(
     *,
     replace: bool = True,
     visible_scope: bool = False,
+    prune: bool = False,
 ) -> dict[str, int]:
     """Write clustering results into ``Clusters`` and ``Phrases.Cluster``.
 
@@ -1285,10 +1288,18 @@ def apply_clusters(
             evidence: ``cluster-test.kap`` went from 564 to 784 cluster rows
             and 203 to 423 visible rows, which is exactly additive.  ``replace``
             is ignored when this flag is set.
+        prune: Delete cluster rows that have no phrases after the run.  The
+            vendor verified behavior is the opposite (it keeps the rows and
+            only sets ``Disabled = 1``, ``docs/behavior/clustering.md`` §1.2
+            and §5), so pruning is opt-in and off by default.  The sentinel is
+            never deleted; phrases are never deleted and keep their
+            ``SortOrder``.
 
     Returns:
         ``{"clusters": inserted, "phrases": assigned, "deleted": retired}``.
         ``deleted`` counts the previously active clusters that were disabled.
+        With ``prune=True`` the dict also carries ``"pruned"`` — the number of
+        empty cluster rows deleted.
     """
     if getattr(project, "readonly", False):
         raise db.KapError(f"{project.path.name} is opened read-only")
@@ -1362,4 +1373,24 @@ def apply_clusters(
                     (cluster_id, *chunk),
                 )
                 assigned += int(cursor.rowcount or 0)
-    return {"clusters": inserted, "phrases": assigned, "deleted": deleted}
+        stats = {"clusters": inserted, "phrases": assigned, "deleted": deleted}
+        if prune:
+            # Drop cluster rows that lost every phrase.  The sentinel and
+            # parent rows with children stay; Phrases are untouched, so no
+            # phrase and no phrase SortOrder is lost.
+            parents = [
+                int(row[0])
+                for row in conn.execute(
+                    "SELECT DISTINCT ParentID FROM Clusters WHERE ParentID <> 0"
+                )
+            ]
+            sql = (
+                "DELETE FROM Clusters WHERE Id <> -1 "
+                "AND Id NOT IN (SELECT Cluster FROM Phrases WHERE Cluster <> -1)"
+            )
+            marks = ",".join("?" * len(parents))
+            if parents:
+                sql += f" AND Id NOT IN ({marks})"
+            cursor = conn.execute(sql, parents)
+            stats["pruned"] = int(cursor.rowcount or 0)
+        return stats

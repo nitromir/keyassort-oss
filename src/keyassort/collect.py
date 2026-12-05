@@ -28,6 +28,17 @@ Protocol sources (fetched 2026-12-02, see ``docs/behavior/collection.md``):
 Response parsing is namespace-agnostic.  ``stop()`` cancels between phrases,
 ``skip`` lets a resumed run avoid already collected phrases, and a ``captcha``
 element raises :class:`CollectError`.
+
+Proxy pool
+----------
+The vendor keeps proxies in the global ``SettingsDB.ProxyList`` table and
+passes one ``Proxy in_proxy`` into every parser request
+(``decompiled.cs`` 77248, 77581, 79807); ``GetProxyGoogle``/``GetProxyYandex``
+(33425/33437) pick it from the pool, and ``DataCollectionSettings.ProxyIdFor*``
+defaults to ``-1`` (automatic).  Our transport therefore rotates the working
+pool round-robin per request attempt.  The pool is used only when
+``prUseProxy`` is on (or the caller explicitly enables it); an empty pool
+means direct requests.
 """
 
 from __future__ import annotations
@@ -45,12 +56,12 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import crypto, db
+from . import crypto, db, settingsdb
 from .db import KapError, transaction
 from .serp import SerpRepository
 
@@ -114,29 +125,59 @@ class Transport(Protocol):
 
 
 class UrllibTransport:
-    """Standard-library HTTP transport with optional proxy and retries."""
+    """Standard-library HTTP transport with optional proxy pool and retries.
+
+    ``proxies`` is rotated round-robin once per request attempt, mirroring
+    the vendor's per-request ``Proxy in_proxy`` argument.  Openers are built
+    lazily and cached per proxy URL.  ``proxy`` keeps the single-proxy legacy
+    behavior and is treated as a one-element pool.
+    """
 
     def __init__(
         self,
         *,
         proxy: str | None = None,
+        proxies: Sequence[str] | None = None,
         timeout: float = 30.0,
         retries: int = 2,
         headers: dict[str, str] | None = None,
     ) -> None:
         self.proxy = proxy
+        pool = [str(item).strip() for item in (proxies or ()) if str(item).strip()]
+        if not pool and proxy and str(proxy).strip():
+            pool = [str(proxy).strip()]
+        self.proxies = pool
         self.timeout = float(timeout)
         self.retries = max(0, int(retries))
         self.headers = {
             "User-Agent": "keyassort-oss/1.0 (+https://github.com/nitromir/keyassort-oss)",
             **(headers or {}),
         }
-        handlers: list[Any] = []
-        if proxy:
-            handlers.append(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-            )
-        self._opener = urllib.request.build_opener(*handlers)
+        self._lock = threading.Lock()
+        self._cursor = 0
+        self._openers: dict[str | None, Any] = {}
+
+    def _next_proxy(self) -> str | None:
+        """Return the next pool entry, ``None`` when the pool is empty."""
+        if not self.proxies:
+            return None
+        with self._lock:
+            value = self.proxies[self._cursor % len(self.proxies)]
+            self._cursor += 1
+        return value
+
+    def _opener(self, proxy: str | None) -> Any:
+        with self._lock:
+            opener = self._openers.get(proxy)
+            if opener is None:
+                handlers: list[Any] = []
+                if proxy:
+                    handlers.append(
+                        urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+                    )
+                opener = urllib.request.build_opener(*handlers)
+                self._openers[proxy] = opener
+        return opener
 
     def _full_url(self, url: str, params: Mapping[str, Any]) -> str:
         existing = {
@@ -161,8 +202,11 @@ class UrllibTransport:
         request = urllib.request.Request(full, data=data, headers=headers)
         last_error: Exception | None = None
         for attempt in range(self.retries + 1):
+            # Each attempt takes the next pool entry: the vendor passes one
+            # Proxy per request (decompiled.cs 77248/77581/79807).
+            opener = self._opener(self._next_proxy())
             try:
-                with self._opener.open(request, timeout=self.timeout) as response:
+                with opener.open(request, timeout=self.timeout) as response:
                     raw = response.read()
                 return raw.decode("utf-8", errors="replace")
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -447,7 +491,12 @@ class XmlRiverCollector:
         user: XMLRiver user id when the base URL does not include it.
         key: XMLRiver API key when the base URL does not include it.
         transport: Replaceable HTTP transport (tests use a recorded fixture).
-        proxy: Proxy URL for the default transport.
+        proxy: Proxy URL for the default transport (single proxy).
+        proxies: Proxy pool to rotate round-robin.  Overrides ``proxy``.
+        settings_db: Path to ``SettingsDB.db`` used when no explicit pool is
+            given; defaults to :data:`DEFAULT_SETTINGS_DB`.
+        use_proxy: Force the pool on/off.  ``None`` follows the vendor
+            ``prUseProxy`` switch.
         timeout: Per-request timeout in seconds.
         retries: Retries for transport errors.
         poll_interval: Delay between delayed-mode polls; XMLRiver requires at
@@ -464,6 +513,9 @@ class XmlRiverCollector:
         key: str | None = None,
         transport: Transport | None = None,
         proxy: str | None = None,
+        proxies: Sequence[str] | None = None,
+        settings_db: str | Path | None = None,
+        use_proxy: bool | None = None,
         timeout: float = 30.0,
         retries: int = 2,
         poll_interval: float = 10.0,
@@ -473,8 +525,14 @@ class XmlRiverCollector:
         self.base_url = (base_url or "").strip()
         self.user = (user or "").strip()
         self.key = (key or "").strip()
+        self.proxies = tuple(
+            self._resolve_proxies(proxy, proxies, settings_db, use_proxy)
+        )
         self.transport = transport or UrllibTransport(
-            proxy=proxy, timeout=timeout, retries=retries
+            proxy=proxy if not self.proxies else None,
+            proxies=list(self.proxies),
+            timeout=timeout,
+            retries=retries,
         )
         self.poll_interval = float(poll_interval)
         self.max_polls = max(1, int(max_polls))
@@ -484,6 +542,25 @@ class XmlRiverCollector:
     # ------------------------------------------------------------------
     # public API
     # ------------------------------------------------------------------
+    @staticmethod
+    def _resolve_proxies(
+        proxy: str | None,
+        proxies: Sequence[str] | None,
+        settings_db: str | Path | None,
+        use_proxy: bool | None,
+    ) -> list[str]:
+        """Pick the proxy pool with explicit args winning over ``SettingsDB``."""
+        if proxies is not None:
+            return [str(item).strip() for item in proxies if str(item).strip()]
+        if proxy and str(proxy).strip():
+            return [str(proxy).strip()]
+        if use_proxy is False:
+            return []
+        path = Path(settings_db) if settings_db is not None else DEFAULT_SETTINGS_DB
+        if use_proxy is None and not settingsdb.proxy_enabled(path):
+            return []
+        return settingsdb.collection_proxies(path)
+
     def stop(self) -> None:
         """Cancel the current collection loop between phrases."""
         self._cancelled.set()
@@ -1070,6 +1147,10 @@ def _device_value(value: Any) -> str:
     return text or "desktop"
 
 
+def _bool_value(value: Any) -> bool:
+    return str(value).strip().lower() not in ("", "0", "false", "no", "off")
+
+
 #: ``SettingsDB.Params`` keys written by the original settings dialog.
 _SETTING_DB: dict[str, tuple[str, Callable[[str], Any]]] = {
     "GoogleXMLUrl": ("google_url", str),
@@ -1095,6 +1176,7 @@ _SETTING_DB: dict[str, tuple[str, Callable[[str], Any]]] = {
     "SearchSystem": ("search_system", int),
     "DevicesGoogleRiver": ("google_device", _device_value),
     "DeviceYandexRiver": ("yandex_device", _device_value),
+    "prUseProxy": ("proxy_enabled", _bool_value),
 }
 
 
@@ -1134,14 +1216,17 @@ def _settings_db_values(settings_db: str | Path | None = None) -> dict[str, Any]
     finally:
         conn.close()
     for name, raw in rows:
-        field, caster = _SETTING_DB.get(str(name), ("", str))
-        if not field:
+        field_name, caster = _SETTING_DB.get(str(name), ("", str))
+        if not field_name:
             continue
         try:
             text = crypto.decrypt_text(str(raw))
-            values[field] = caster(text)
+            values[field_name] = caster(text)
         except (TypeError, ValueError):
             continue
+    values["proxies"] = (
+        settingsdb.collection_proxies(path) if values.get("proxy_enabled") else []
+    )
     return values
 
 
@@ -1179,6 +1264,8 @@ class CollectionSettings:
     ws_freq_min: int = 0
     ws_freq_max: int = 999999999
     search_system: int = 2
+    proxy_enabled: bool = False
+    proxies: list[str] = field(default_factory=list)
 
     @classmethod
     def from_properties(cls, conn: Any) -> "CollectionSettings":
@@ -1215,11 +1302,11 @@ class CollectionSettings:
             self._write(conn)
 
     def _write(self, conn: Any) -> None:
-        for key, (field, _caster) in _SETTING_PROPERTIES.items():
+        for key, (field_name, _caster) in _SETTING_PROPERTIES.items():
             conn.execute(
                 "INSERT INTO Properties (PropertyName, PropertyValue) VALUES (?, ?) "
                 "ON CONFLICT(PropertyName) DO UPDATE SET PropertyValue = excluded.PropertyValue",
-                (key, str(getattr(self, field))),
+                (key, str(getattr(self, field_name))),
             )
 
 

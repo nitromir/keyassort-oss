@@ -13,10 +13,15 @@ is what the web UI needs on a machine that never ran the vendor application.
 from __future__ import annotations
 
 import sqlite3
+import urllib.parse
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from keyassort import crypto, db
+
+#: ``ProxyList.TypeProxy`` values (vendor enum ``ProxyType``).  Type 1
+#: (HTTPS) is still addressed over plain HTTP CONNECT, like the vendor client.
+_PROXY_SCHEMES = {0: "http", 1: "http", 2: "socks4", 3: "socks5"}
 
 
 def connect(path: str | Path, *, readonly: bool = True) -> sqlite3.Connection | None:
@@ -46,9 +51,8 @@ def proxy_pool(path: str | Path) -> list[dict[str, Any]]:
     """Return the proxies stored in ``ProxyList`` without their passwords.
 
     The vendor settings dialog edits this table and its collectors route
-    requests through it.  The web client does not use the pool today, but
-    showing its real size keeps the Proxy settings panel honest instead of
-    pretending that no pool exists.
+    requests through it.  The web settings panel shows the pool size, while
+    :func:`collection_proxies` builds the actual URLs for the collector.
     """
     conn = connect(path)
     if conn is None:
@@ -87,6 +91,64 @@ def proxy_summary(path: str | Path) -> dict[str, Any]:
         "working": sum(1 for item in pool if item["working"]),
         "used_by_web": False,
     }
+
+
+def collection_proxies(
+    path: str | Path, *, include_socks: bool = False
+) -> list[str]:
+    """Return usable proxy URLs for the collector, in ``ProxyList`` order.
+
+    The vendor rotates the pool through ``XMLRiver.GetProxyGoogle()`` /
+    ``GetProxyYandex()`` (decompiled.cs 33425/33437) and passes one
+    ``Proxy in_proxy`` into every parser request (77248, 77581, 79807).
+    ``DataCollectionSettings.ProxyIdFor* = -1`` means automatic selection.
+
+    ``TypeProxy`` follows the vendor enum ``ProxyType`` (HTTP, HTTPS,
+    SOCKS4, SOCKS5).  Only rows with ``isWorking = 1`` are returned; SOCKS
+    entries are skipped because Python's stdlib transport has no SOCKS
+    client (pass ``include_socks=True`` for a custom transport).
+    """
+    conn = connect(path)
+    if conn is None:
+        return []
+    try:
+        if not db.table_exists(conn, "ProxyList"):
+            return []
+        rows = conn.execute(
+            "SELECT IP, Port, Login, Password, TypeProxy FROM ProxyList "
+            "WHERE isWorking = 1 ORDER BY ID"
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    result: list[str] = []
+    for ip, port, login, password, type_proxy in rows:
+        host = str(ip or "").strip()
+        port_text = str(port or "").strip()
+        if not host or not port_text:
+            continue
+        try:
+            scheme = _PROXY_SCHEMES.get(int(type_proxy or 0), "http")
+        except (TypeError, ValueError):
+            scheme = "http"
+        if scheme.startswith("socks") and not include_socks:
+            continue
+        auth = ""
+        user = str(login or "").strip()
+        if user:
+            auth = urllib.parse.quote(user, safe="")
+            if password:
+                auth += ":" + urllib.parse.quote(str(password), safe="")
+            auth += "@"
+        result.append(f"{scheme}://{auth}{host}:{port_text}")
+    return result
+
+
+def proxy_enabled(path: str | Path) -> bool:
+    """Return the vendor ``prUseProxy`` switch from ``Params``."""
+    value = read_params(path, ["prUseProxy"]).get("prUseProxy", "")
+    return str(value).strip().lower() not in ("", "0", "false", "no", "off")
 
 
 def write_params(

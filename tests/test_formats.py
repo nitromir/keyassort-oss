@@ -177,6 +177,39 @@ def test_three_sheet_marked_only(project, tmp_path):
     assert export_three_sheet(project, tmp_path / "all.xlsx") == 17
 
 
+def test_three_sheet_honours_param_type_override(project, tmp_path):
+    conn = project.connection
+    with transaction(conn):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ColumnsSettings "
+            "(NameIn TEXT, ParamType TEXT, ParamName TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO ColumnsSettings (NameIn, ParamType, ParamName) VALUES (?, ?, ?)",
+            [("P_N1", "строковое", "_WS"), ("P_N2", "числовое", "(WS)")],
+        )
+
+    target = tmp_path / "typed.xlsx"
+    export_three_sheet(project, target)
+    sheet1 = _workbook(target)["Ключевые фразы"]
+    # «_WS» = P_N1: override to string writes text, not a number.
+    assert sheet1.cell(2, 6).value == "100"
+    assert sheet1.cell(2, 6).data_type == "s"
+    # «(WS)» = P_N2: numeric override keeps a numeric cell.
+    assert sheet1.cell(2, 5).value == 0
+    assert sheet1.cell(2, 5).data_type == "n"
+
+    with transaction(conn):
+        conn.execute(
+            "UPDATE ColumnsSettings SET ParamType = 'числовое' WHERE NameIn = 'P_N1'"
+        )
+    numeric = tmp_path / "numeric.xlsx"
+    export_three_sheet(project, numeric)
+    cell = _workbook(numeric)["Ключевые фразы"].cell(2, 6)
+    assert cell.value == 100
+    assert cell.data_type == "n"
+
+
 def test_export_top_urls_writes_phrase_positions(project, tmp_path):
     agency = _group_id(project, "agency")
     phrases = project.phrases(group_id=agency, limit=0)

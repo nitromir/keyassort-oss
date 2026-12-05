@@ -1068,6 +1068,46 @@ def _param_labels(project: Any) -> dict[str, str]:
     return labels
 
 
+def _param_types(project: Any) -> dict[str, str]:
+    """Return ``ColumnsSettings.NameIn`` → ``"numeric"``/``"string"``.
+
+    The data-type override dialog stores «числовое»/«строковое» in
+    ``ColumnsSettings.ParamType``; exports prefer it over the ``P_N`` prefix.
+    """
+    types: dict[str, str] = {}
+    conn = project.connection
+    if db.table_exists(conn, "ColumnsSettings"):
+        try:
+            for row in conn.execute("SELECT NameIn, ParamType FROM ColumnsSettings"):
+                name = str(row["NameIn"] or "")
+                raw = str(row["ParamType"] or "").strip().casefold()
+                if not name or not raw:
+                    continue
+                if raw in ("числовое", "numeric", "number", "num"):
+                    types[name] = "numeric"
+                elif raw in ("строковое", "string", "text", "str"):
+                    types[name] = "string"
+        except sqlite3.Error:
+            pass
+    return types
+
+
+def _param_kind(name: str, types: Mapping[str, str]) -> str:
+    """Resolve a parameter type: explicit override first, then the P_N rule."""
+    return types.get(name) or (
+        "numeric" if name.upper().startswith("P_N") else "string"
+    )
+
+
+def _typed_value(value: Any, kind: str) -> Any:
+    """Excel cell value for a parameter type: number or text."""
+    if kind == "numeric":
+        return _excel_number(value)
+    if isinstance(value, (int, float)):
+        return str(_excel_number(value))
+    return "" if value is None else str(value)
+
+
 def _marked_phrase_ids(project: Any) -> set[int]:
     """Return ``Phrases.Id`` values whose ``Marker`` is set (IO-20)."""
     conn = project.connection
@@ -1190,6 +1230,7 @@ def write_kc_xml(
     """
     target = Path(path)
     labels = _param_labels(project)
+    types = _param_types(project)
     url_map = _serp_by_phrase(project, top_n=10)
     marked = _marked_phrase_ids(project) if marked_only else None
     root = ET.Element("XMLFieldsKC")
@@ -1208,7 +1249,7 @@ def write_kc_xml(
             for name, value in sorted(phrase.params.items()):
                 if value is None or value == "":
                     continue
-                data_type = "numeric" if str(name).upper().startswith("P_N") else "string"
+                data_type = _param_kind(str(name), types)
                 param = ET.SubElement(
                     params_element,
                     "param",
@@ -1363,7 +1404,12 @@ def export_three_sheet(
     }
 
     phrase_by_id = {phrase.phrase_id: phrase for phrase in phrases}
+    param_types = _param_types(project)
     subtree_cache: dict[int, list[int]] = {}
+
+    def cell(name: str, value: Any) -> Any:
+        """Excel value for a parameter column honouring the data-type override."""
+        return _typed_value(value, _param_kind(name, param_types))
 
     def subtree_phrase_ids(node: Any) -> list[int]:
         cached = subtree_cache.get(int(node.id))
@@ -1435,9 +1481,9 @@ def export_three_sheet(
                         phrase.text,
                         path_text,
                         len(direct),
-                        _excel_number(phrase.params.get("P_N2")),
-                        _excel_number(phrase.params.get("P_N1")),
-                        _excel_number(phrase.params.get("P_N4")),
+                        cell("P_N2", phrase.params.get("P_N2")),
+                        cell("P_N1", phrase.params.get("P_N1")),
+                        cell("P_N4", phrase.params.get("P_N4")),
                     ]
                 )
                 sheet1_rows += 1
@@ -1463,7 +1509,7 @@ def export_three_sheet(
                     node.name,
                     f"{subtree_group_count(node)}/{len(subtree_phrase_ids(node))}",
                     None,
-                    _excel_number(subtree_ws(node)),
+                    cell("P_N1", subtree_ws(node)),
                 ],
                 15,
             )
@@ -1474,9 +1520,9 @@ def export_three_sheet(
                     [
                         phrase.text,
                         None,
-                        _excel_number(phrase.params.get("P_N2")),
-                        _excel_number(phrase.params.get("P_N1")),
-                        _excel_number(phrase.params.get("P_N4")),
+                        cell("P_N2", phrase.params.get("P_N2")),
+                        cell("P_N1", phrase.params.get("P_N1")),
+                        cell("P_N4", phrase.params.get("P_N4")),
                         *url_map.get(phrase.phrase_id, [])[:10],
                     ],
                     15,
@@ -1491,7 +1537,7 @@ def export_three_sheet(
                 node.name,
                 str(len(direct)),
                 None,
-                _excel_number(subtree_ws(node)),
+                cell("P_N1", subtree_ws(node)),
                 None,
                 *group_urls(node),
             ],
@@ -1503,9 +1549,9 @@ def export_three_sheet(
                 [
                     phrase.text,
                     None,
-                    _excel_number(phrase.params.get("P_N2")),
-                    _excel_number(phrase.params.get("P_N1")),
-                    _excel_number(phrase.params.get("P_N4")),
+                    cell("P_N2", phrase.params.get("P_N2")),
+                    cell("P_N1", phrase.params.get("P_N1")),
+                    cell("P_N4", phrase.params.get("P_N4")),
                     *url_map.get(phrase.phrase_id, [])[:10],
                 ],
                 15,

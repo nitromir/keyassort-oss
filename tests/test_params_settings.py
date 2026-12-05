@@ -151,7 +151,7 @@ def test_file_dialog_filters() -> None:
     assert 'accept=".kap"' in html
     assert 'accept=".xlsx,.csv"' in html
     script = (STATIC / "workspace-import.js").read_text(encoding="utf-8")
-    assert 'accept: ".csv,.txt"' in script
+    assert 'accept: ".csv,.txt,.tsv,.xlsx,.xlsm"' in script  # serp
     assert 'accept: ".csv,.tsv,.xlsx,.xlsm"' in script  # params
     assert "data-import-clear-append" in script
     assert "data-import-type" in script

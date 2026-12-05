@@ -806,54 +806,85 @@
     KA.openModal("geo");
   }
 
+  var compareIds = [];
+  // Цвета подсветки: одинаковый хост (домен) → одинаковый цвет во всей матрице.
+  var compareColors = [
+    "#fde2e2", "#e0eefb", "#e4f6df", "#fdf3c7", "#f1e3fb",
+    "#dff7f1", "#fbe6cf", "#e7e7f7", "#f6e0ee", "#e8f1d4"
+  ];
+
   async function openCompare() {
     var ids = selectedPhraseIds();
+    compareIds = ids;
     if (ids.length < 2 || ids.length > 10) {
-      setStatus("Фраз для сравнения должно быть минимум 2 и максимум 10.", true);
+      KA.openModal("compare-warning");
       return;
     }
     qsa("[data-compare-source]").forEach(function (input) {
       input.checked = input.value === state.engine;
     });
-    var hint = qs("[data-compare-hint]");
     var grid = qs("[data-compare-grid]");
-    hint.textContent = "Сравнение TOP " + (state.settings.collectTop || 10) +
-      " для " + ids.length + " фраз. Источники выбираются явно.";
+    grid.classList.add("ka-compare-matrix-host");
     grid.textContent = "Загрузка…";
     KA.openModal("compare");
     await runCompare(ids);
   }
 
   function renderCompareResult(result, grid) {
-    (result.phrases || []).forEach(function (phrase) {
-      var card = el("div", "ka-compare-card");
-      card.appendChild(el("h4", "", phrase.text || ("#" + phrase.phrase_id)));
-      var list = el("ol", "");
-      (phrase.urls || []).forEach(function (url) {
-        var item = el("li", "", url.url);
-        item.title = url.url;
-        list.appendChild(item);
-      });
-      card.appendChild(list);
-      grid.appendChild(card);
-    });
-    if (result.overlaps && result.overlaps.length) {
-      var overlapCard = el("div", "ka-compare-card");
-      overlapCard.appendChild(el("h4", "", "Пересечения"));
-      var lines = el("ul", "");
-      result.overlaps.forEach(function (item) {
-        lines.appendChild(el("li", "", "#" + item.left + " ↔ #" + item.right + ": " + item.count));
-      });
-      overlapCard.appendChild(lines);
-      grid.appendChild(overlapCard);
+    var matrix = result.matrix;
+    if (!matrix || !matrix.columns || !matrix.columns.length) {
+      grid.appendChild(el("p", "ka-hint", "Нет данных для сравнения."));
+      return;
     }
-    if (result.missing && result.missing.length) {
-      grid.appendChild(el("p", "ka-hint", "Без выдачи: " + result.missing.length));
+    var table = el("table", "ka-compare-matrix");
+    var head = el("tr", "");
+    head.appendChild(el("th", "ka-compare-pos", "Поз."));
+    (matrix.columns || []).forEach(function (column) {
+      var th = el("th", "", column.text || ("#" + column.phrase_id));
+      th.title = column.text || "";
+      head.appendChild(th);
+    });
+    var thead = el("thead", "");
+    thead.appendChild(head);
+    table.appendChild(thead);
+    var tbody = el("tbody", "");
+    var rows = Number(matrix.rows || matrix.top_n || 10);
+    for (var position = 1; position <= rows; position += 1) {
+      var row = el("tr", "");
+      row.appendChild(el("td", "ka-compare-pos", String(position)));
+      matrix.columns.forEach(function (column) {
+        var cell = null;
+        (column.cells || []).forEach(function (item) {
+          if (Number(item.position) === position) cell = item;
+        });
+        var td = el("td", "");
+        if (cell) {
+          td.textContent = cell.url;
+          td.title = cell.url;
+          if (Number(cell.color) >= 0) {
+            td.style.backgroundColor = compareColors[cell.color % compareColors.length];
+          }
+        }
+        row.appendChild(td);
+      });
+      tbody.appendChild(row);
+    }
+    table.appendChild(tbody);
+    grid.appendChild(table);
+    var missing = (matrix.columns || []).filter(function (column) {
+      return column.missing;
+    });
+    if (missing.length) {
+      grid.appendChild(el("p", "ka-hint", "Без выдачи: " + missing.map(function (column) {
+        return column.text || ("#" + column.phrase_id);
+      }).join(", ")));
     }
   }
 
   async function runCompare(ids) {
     var grid = qs("[data-compare-grid]");
+    var depthNode = qs("[data-compare-depth]");
+    var depth = depthNode ? parseInt(depthNode.value, 10) || 10 : 10;
     var sources = qsa("[data-compare-source]:checked").map(function (input) {
       return input.value;
     });
@@ -861,21 +892,28 @@
       grid.textContent = "Выберите хотя бы один источник сравнения.";
       return;
     }
+    var hint = qs("[data-compare-hint]");
+    if (hint) {
+      hint.textContent = "Сравнение TOP " + depth + " для " + ids.length +
+        " фраз. Источники выбираются явно.";
+    }
     grid.textContent = "Загрузка…";
     try {
       var payload = await api("/api/workspace/compare", {
         method: "POST",
         body: formData({
           ids: ids.join(","),
-          top_n: state.settings.collectTop || 10,
+          top_n: depth,
           sources: sources.join(",")
         })
       });
       grid.textContent = "";
       if (payload.by_source) {
         Object.keys(payload.by_source).forEach(function (source) {
-          grid.appendChild(el("h3", "", engineText(source)));
-          renderCompareResult(payload.by_source[source], grid);
+          var section = el("div", "");
+          section.appendChild(el("h3", "", engineText(source)));
+          renderCompareResult(payload.by_source[source], section);
+          grid.appendChild(section);
         });
       } else {
         renderCompareResult(payload, grid);
@@ -1530,9 +1568,15 @@
     });
     qsa("[data-compare-source]").forEach(function (input) {
       input.addEventListener("change", function () {
-        runCompare(selectedPhraseIds());
+        runCompare(compareIds.length >= 2 ? compareIds : selectedPhraseIds());
       });
     });
+    var compareDepth = qs("[data-compare-depth]");
+    if (compareDepth) {
+      compareDepth.addEventListener("change", function () {
+        if (compareIds.length >= 2) runCompare(compareIds);
+      });
+    }
     qsa('input[name="columns-pane"]').forEach(function (input) {
       input.addEventListener("change", function () {
         if (!input.checked) return;

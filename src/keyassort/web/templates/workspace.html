@@ -52,6 +52,15 @@
   .ka-dialog-wide > .ka-dialog-head,
   .ka-dialog-wide > .ka-dialog-foot { flex: 0 0 auto; }
   .ka-dialog-wide > .ka-dialog-body { overflow-y: auto; }
+  /* Матрица «Сравнение ТОП-ов»: строки — позиции, столбцы — фразы. */
+  .ka-compare-grid.ka-compare-matrix-host { display: block; }
+  .ka-compare-matrix { border-collapse: collapse; width: 100%; font-size: 11px; background: #fff; }
+  .ka-compare-matrix th, .ka-compare-matrix td { border: 1px solid #d2d2d2;
+    padding: 2px 5px; text-align: left; vertical-align: top; max-width: 220px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ka-compare-matrix th { position: sticky; top: 0; background: #f3f3f3; z-index: 1; }
+  .ka-compare-matrix td.ka-compare-pos { width: 42px; text-align: center;
+    color: #666; background: #fafafa; }
 </style>
 {% endblock %}
 {% block body_class %}workspace-body{% endblock %}
@@ -788,17 +797,37 @@
 
   <div class="ka-overlay" data-modal="compare" hidden>
     <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-compare-title">
-      <div class="ka-dialog-head"><span id="ka-compare-title">Сравнить топы</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-head"><span id="ka-compare-title">Сравнение ТОП-ов</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
         <p class="ka-hint" data-compare-hint></p>
         <p class="ka-hint">Источники сравнения:
           <label><input type="checkbox" data-compare-source value="google" checked> Google</label>
           <label><input type="checkbox" data-compare-source value="yandex"> Yandex</label>
         </p>
+        <p class="ka-hint">Глубина топа:
+          <select data-compare-depth>
+            <option value="10" selected>TOP 10</option>
+            <option value="20">TOP 20</option>
+            <option value="50">TOP 50</option>
+            <option value="100">TOP 100</option>
+          </select>
+        </p>
         <div class="ka-compare-grid" data-compare-grid></div>
       </div>
       <div class="ka-dialog-foot">
         <button type="button" class="ka-btn" data-close>Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="compare-warning" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-compare-warning-title">
+      <div class="ka-dialog-head"><span id="ka-compare-warning-title">Внимание!</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <p>Фраз для сравнения должно быть минимум 2 и максимум 10.</p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn ka-btn-primary" data-close>ОК</button>
       </div>
     </div>
   </div>

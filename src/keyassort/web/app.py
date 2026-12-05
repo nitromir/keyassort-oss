@@ -3545,6 +3545,61 @@ def create_app(
         if not 2 <= len(phrase_ids) <= 10:
             raise WebError("Фраз для сравнения должно быть минимум 2 и максимум 10.", 400)
         depth = max(1, min(int(top_n or 10), 100))
+
+        def _host_of(url: str) -> str:
+            """Хост из URL — ключ подсветки совпадений (SprUrls/UrlsAll)."""
+            value = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", url.strip())
+            return value.split("/")[0].split("?")[0].split("#")[0].split(":")[0].lower()
+
+        def _build_matrix(result: dict[str, Any]) -> dict[str, Any]:
+            """Матрица позиций: строки 1..depth, столбцы — фразы, ячейки — URL."""
+            by_phrase = {
+                int(entry["phrase_id"]): entry for entry in result.get("phrases", [])
+            }
+            absent = [pid for pid in phrase_ids if pid not in by_phrase]
+            texts = engine_obj._phrase_texts(absent) if absent else {}
+            columns: list[dict[str, Any]] = []
+            for phrase_id in phrase_ids:
+                entry = by_phrase.get(phrase_id)
+                cells: list[dict[str, Any]] = []
+                seen: set[int] = set()
+                for url_entry in (entry or {}).get("urls", []):
+                    position = int(url_entry.get("npp") or 0)
+                    if position < 1 or position > depth or position in seen:
+                        continue
+                    seen.add(position)
+                    url = str(url_entry.get("url") or "")
+                    cells.append(
+                        {
+                            "position": position,
+                            "url": url,
+                            "host": _host_of(url),
+                            "color": -1,
+                        }
+                    )
+                columns.append(
+                    {
+                        "phrase_id": phrase_id,
+                        "text": (entry or {}).get("text") or texts.get(phrase_id, ""),
+                        "missing": entry is None,
+                        "cells": cells,
+                    }
+                )
+            # Одинаковый домен — один цвет во всех строках/столбцах.
+            hosts: dict[str, list[dict[str, Any]]] = {}
+            for column in columns:
+                for cell in column["cells"]:
+                    if cell["host"]:
+                        hosts.setdefault(cell["host"], []).append(cell)
+            palette_index = 0
+            for matched in hosts.values():
+                if len(matched) < 2:
+                    continue
+                for cell in matched:
+                    cell["color"] = palette_index
+                palette_index += 1
+            return {"top_n": depth, "rows": depth, "columns": columns}
+
         chosen: list[str] = []
         for token in str(sources or "").replace(" ", "").split(","):
             value = token.strip().casefold()
@@ -3565,11 +3620,14 @@ def create_app(
                     "sources": chosen,
                     "by_source": results,
                 }
+                for result in results.values():
+                    result["matrix"] = _build_matrix(result)
                 if len(chosen) == 1:
                     payload.update(results[chosen[0]])
                 return payload
             engine_filter = engine if engine in ("yandex", "google") else None
             result = engine_obj.compare_tops(phrase_ids, depth, engine=engine_filter)
+            result["matrix"] = _build_matrix(result)
         result["sources"] = [engine_filter or "both"]
         return result
 

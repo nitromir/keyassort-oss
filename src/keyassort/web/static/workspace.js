@@ -16,7 +16,7 @@
     "cluster", "new-group", "rename", "delete", "remove", "add-phrase",
     "visibility", "color", "move", "save-columns", "settings", "clear-urls",
     "collect", "replace", "export-list", "autocheck-run", "new-project",
-    "open-project", "import-phrases"
+    "open-project", "import-phrases", "undo", "redo"
   ];
   var PALETTE = [
     "#fde2e2", "#fcefd2", "#fbf7c9", "#ddf3d8",
@@ -744,12 +744,20 @@
     }
     if (!options || !options.silent) renderTab(tab);
     try {
+      var textFilter = (data.filter || "").trim() || data.words;
       var query = "/api/workspace/tree?tab=" + encodeURIComponent(tab) +
         (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "") +
         "&engine=" + encodeURIComponent(state.engine) +
-        (state.hidden ? "&hidden=1" : "");
+        (state.hidden ? "&hidden=1" : "") +
+        (textFilter
+          ? "&filter=" + encodeURIComponent(data.filter || "") +
+            "&op=" + encodeURIComponent(data.op || "contains") +
+            "&words=" + encodeURIComponent(data.words || 0) +
+            "&groups=" + (state.settings.filterGroups !== false ? "1" : "0")
+          : "");
       var payload = await api(query, { signal: controller.signal });
       data.nodes = payload.nodes || [];
+      data.serverFilter = !!payload.filtered;
       data.stats = payload.stats || {};
       if (payload.tab_id) data.tabId = payload.tab_id;
       if (payload.tabs) data.tabs = payload.tabs[tab] || [];
@@ -817,6 +825,12 @@
     var data = state.tabs[tab];
     return !!((data.filter || "").trim() || data.words || hasColumnFilters(tab));
   }
+  // Сервер уже отфильтровал дерево и фразы по тексту/словам; клиент
+  // досылает только столбцовые фильтры (они живут в браузере).
+  function serverFiltering(tab) {
+    var data = state.tabs[tab];
+    return !!data.serverFilter && !!((data.filter || "").trim() || data.words);
+  }
   function columnFilterHit(tab, kind, row) {
     var filters = state.tabs[tab].colFilters || {};
     return Object.keys(filters).every(function (key) {
@@ -825,20 +839,23 @@
       return matchColumnValue(cellText(tab, kind, row, key), filter.op, filter.value);
     });
   }
-  function filterNodes(nodes, tab) {
+  function filterNodes(nodes, tab, skipText) {
     var out = [];
     var active = (state.tabs[tab].filter || "").trim() || state.tabs[tab].words;
     var matchGroupNames = state.settings.filterGroups !== false;
     nodes.forEach(function (node) {
-      var children = filterNodes(node.children || [], tab);
+      var children = filterNodes(node.children || [], tab, skipText);
       var bucket = state.tabs[tab].phrases.get(Number(node.id));
       var phraseHits = bucket
         ? bucket.items.filter(function (phrase) {
-            return matchesFilter(tab, phrase.text) && columnFilterHit(tab, "phrase", phrase);
+            return (skipText || matchesFilter(tab, phrase.text)) &&
+              columnFilterHit(tab, "phrase", phrase);
           })
         : [];
-      var self = matchesFilter(tab, node.name || "") && columnFilterHit(tab, "group", node);
-      if (active && !matchGroupNames) self = false;
+      var nameHit = state.tabs[tab].op !== "not-contains" &&
+        matchesFilter(tab, node.name || "");
+      var self = (skipText || nameHit) && columnFilterHit(tab, "group", node);
+      if (!skipText && active && !matchGroupNames) self = false;
       if (!self && !children.length && !phraseHits.length) return;
       var copy = Object.assign({}, node, { children: children });
       copy._auto = !self && (children.length > 0 || phraseHits.length > 0);
@@ -908,7 +925,7 @@
     var chip = qs('[data-filter-count="' + tab + '"]');
     if (chip) chip.textContent = String((data.filter.trim() ? 1 : 0) + (data.words ? 1 : 0));
     saveFilterState(tab);
-    renderTab(tab);
+    loadTree(tab);
   }
   function resetFilter(tab) {
     var data = state.tabs[tab];
@@ -924,7 +941,7 @@
     if (words) words.value = "";
     if (chip) chip.textContent = "0";
     saveFilterState(tab);
-    renderTab(tab);
+    loadTree(tab);
   }
 
   /* --- rendering ------------------------------------------------------- */
@@ -944,8 +961,10 @@
       return;
     }
     var needle = (data.filter || "").trim().toLowerCase();
-    var filtered = needle || data.words || hasColumnFilters(tab);
-    var nodes = filtered ? filterNodes(data.nodes, tab) : data.nodes;
+    var textFiltered = !!(needle || data.words);
+    var serverFiltered = textFiltered && !!data.serverFilter;
+    var filtered = textFiltered || hasColumnFilters(tab);
+    var nodes = filtered ? filterNodes(data.nodes, tab, serverFiltered) : data.nodes;
     if (tab === "clusters") {
       // The oracle pins the virtual «НЕ СГРУППИРОВАНО» bucket above all
       // clusters; the stored SortOrder of the sentinel is not authoritative.
@@ -1149,9 +1168,10 @@
     }
     if (!bucket || !bucket.items.length) return;
     var items = bucket.items;
+    var skipText = serverFiltering(tab);
     if (filter || hasColumnFilters(tab)) {
       items = items.filter(function (phrase) {
-        return matchesFilter(tab, phrase.text) &&
+        return (skipText || matchesFilter(tab, phrase.text)) &&
           columnFilterHit(tab, "phrase", phrase);
       });
     }
@@ -1189,6 +1209,11 @@
         (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "") +
         "&engine=" + encodeURIComponent(state.engine) +
         (state.hidden ? "&hidden=1" : "") +
+        ((data.filter || "").trim() || data.words
+          ? "&filter=" + encodeURIComponent(data.filter || "") +
+            "&op=" + encodeURIComponent(data.op || "contains") +
+            "&words=" + encodeURIComponent(data.words || 0)
+          : "") +
         "&limit=500&offset=" + encodeURIComponent(offset || 0)
       );
       bucket.items = offset ? bucket.items.concat(payload.phrases || []) : (payload.phrases || []);
@@ -3005,8 +3030,32 @@
         }
       });
     });
-    registerAction("undo", function () { setStatus("Отмена недоступна: нет стека команд"); });
-    registerAction("redo", function () { setStatus("Повтор недоступен: нет стека команд"); });
+    registerAction("undo", async function () {
+      try {
+        var result = await api("/api/workspace/undo", { method: "POST" });
+        if (!result.ok) {
+          setStatus(result.message || "Нечего отменять");
+          return;
+        }
+        setStatus("Отменено: " + (result.label || "операция"));
+        await reloadBothTabs();
+      } catch (err) {
+        setStatus("Ошибка отмены: " + err.message, true);
+      }
+    });
+    registerAction("redo", async function () {
+      try {
+        var result = await api("/api/workspace/redo", { method: "POST" });
+        if (!result.ok) {
+          setStatus(result.message || "Нечего повторять");
+          return;
+        }
+        setStatus("Повторено: " + (result.label || "операция"));
+        await reloadBothTabs();
+      } catch (err) {
+        setStatus("Ошибка повтора: " + err.message, true);
+      }
+    });
     registerAction("toggle-hidden", function () {
       state.hidden = !state.hidden;
       localStorage.setItem("ka.hidden", state.hidden ? "1" : "0");

@@ -33,6 +33,8 @@ What this module implements, and the ceiling
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import datetime as dt
 import sqlite3
 from dataclasses import dataclass
@@ -447,3 +449,90 @@ def run_autocheck(
         written=written,
         skipped=skipped,
     )
+
+
+class AutoCheckDaemon:
+    """Фоновый тик автопроверки по расписанию ``AutoCollect*``.
+
+    ``collector_for(project)`` возвращает ``collector_for(engine)`` — ту же
+    фабрику, что использует ручной запуск.  ``tick`` синхронный и открывает
+    проект сам, поэтому его можно вызывать из теста и из потока цикла.
+    """
+
+    def __init__(
+        self,
+        project_path: str | Path,
+        *,
+        collector_for: Callable[[Any], Callable[[str], Any]] | None = None,
+        interval: float = 60.0,
+        enabled: bool = True,
+    ) -> None:
+        self.project_path = Path(project_path)
+        self.collector_for = collector_for
+        self.interval = max(1.0, float(interval))
+        self.enabled = bool(enabled)
+        self._task: asyncio.Task[None] | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    async def start(self) -> None:
+        """Запустить фоновый цикл (идемпотентно)."""
+        if not self.enabled or self.running:
+            return
+        self._task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        """Остановить цикл и дождаться отмены."""
+        task = self._task
+        self._task = None
+        if task is None:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def _loop(self) -> None:
+        while True:
+            # Синхронный run_autocheck уходит в поток, чтобы не блокировать
+            # event loop FastAPI.
+            await asyncio.to_thread(self.tick)
+            await asyncio.sleep(self.interval)
+
+    def tick(self, now: dt.datetime | None = None) -> dict[str, Any]:
+        """Один тик: вне расписания ничего не пишет, в срок — проверяет."""
+        moment = now or dt.datetime.now()
+        if not self.enabled:
+            return {"status": "disabled", "reason": "Автопроверка выключена"}
+        from keyassort.kap import KapProject
+
+        try:
+            project = KapProject(str(self.project_path))
+        except Exception as exc:  # noqa: BLE001 - тик не должен ронять цикл
+            return {"status": "error", "reason": str(exc)}
+        try:
+            settings = read_settings(project.connection)
+            state = schedule_state(settings, moment)
+            if not state.due:
+                return {
+                    "status": "idle",
+                    "code": state.code,
+                    "reason": state.reason,
+                }
+            if self.collector_for is None:
+                return {"status": "error", "reason": "Не настроен сборщик позиций"}
+            result = run_autocheck(
+                project, self.collector_for(project), settings, now=moment
+            )
+            return {"status": "ok", **result.as_dict()}
+        except AutoCheckError as exc:
+            return {"status": "error", "reason": str(exc)}
+        except Exception as exc:  # noqa: BLE001 - лог и живой цикл
+            _append_log(project.connection, f"Автопроверка позиций: ошибка: {exc}", moment)
+            with contextlib.suppress(sqlite3.Error):
+                project.connection.commit()
+            return {"status": "error", "reason": str(exc)}
+        finally:
+            with contextlib.suppress(Exception):
+                project.close()

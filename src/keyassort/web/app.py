@@ -187,6 +187,231 @@ def _open(project_path: Path, readonly: bool) -> Iterator[KapProject]:
 
 
 # ---------------------------------------------------------------------------
+# undo/redo stack (P2b 4.1)
+#
+# Простой стек команд в памяти процесса.  Для отката каждой операции
+# сохраняются строки затронутых таблиц: полные (INSERT OR REPLACE) или
+# только изменяемые колонки (UPDATE).  В .kap стек не пишется.
+# ---------------------------------------------------------------------------
+
+UNDO_LIMIT = 20
+
+#: Таблицы уровня фразы, которые чистит ``KapProject._purge_phrases``.
+_PHRASE_TABLES: tuple[tuple[str, str], ...] = (
+    ("SprUrls", "id_phrase"),
+    ("ResTable", "PhraseID"),
+    ("PhrasesWordstat", "Id"),
+    ("PhrasesWordstat", "ParentId"),
+    ("PhraseYandexIds", "PhraseId"),
+    ("RelevantURL", "PhraseId"),
+    ("Positions", "PhraseId"),
+    ("ParValueImp", "ID"),
+    ("Phrases", "Id"),
+)
+
+
+@dataclasses.dataclass
+class _UndoStep:
+    """Снимок before/after одной таблицы."""
+
+    table: str
+    key: str
+    before: list[dict[str, Any]]
+    after: list[dict[str, Any]]
+    columns: tuple[str, ...] | None = None
+
+
+@dataclasses.dataclass
+class _UndoAction:
+    """Одна отменяемая операция: вид, подпись и снимки таблиц."""
+
+    kind: str
+    label: str
+    steps: list[_UndoStep] = dataclasses.field(default_factory=list)
+    _pending: list[tuple[str, str, str, tuple[Any, ...], tuple[str, ...] | None, list]] = (
+        dataclasses.field(default_factory=list)
+    )
+
+    def capture(
+        self,
+        conn: sqlite3.Connection,
+        table: str,
+        where: str = "1 = 1",
+        params: Sequence[Any] = (),
+        *,
+        key: str = "id",
+        columns: Sequence[str] | None = None,
+    ) -> None:
+        cols = tuple(columns) if columns else None
+        query_cols = cols
+        if cols is not None and key not in cols:
+            query_cols = (key, *cols)
+        before = _snapshot_rows(conn, table, where, params, query_cols)
+        self._pending.append((table, key, where, tuple(params), cols, before))
+
+    def finish(self, conn: sqlite3.Connection) -> None:
+        for table, key, where, params, cols, before in self._pending:
+            query_cols = cols
+            if cols is not None and key not in cols:
+                query_cols = (key, *cols)
+            after = _snapshot_rows(conn, table, where, params, query_cols)
+            if cols is not None:
+                # Для колоночных снимков храним только реально изменённые строки.
+                before_map = {row[key]: row for row in before}
+                after_map = {row[key]: row for row in after}
+                changed = [
+                    item
+                    for item in before_map
+                    if before_map[item] != after_map.get(item)
+                ]
+                before = [before_map[item] for item in changed]
+                after = [after_map[item] for item in changed if item in after_map]
+            self.steps.append(_UndoStep(table, key, before, after, cols))
+        self._pending.clear()
+
+
+def _snapshot_rows(
+    conn: sqlite3.Connection,
+    table: str,
+    where: str,
+    params: Sequence[Any],
+    columns: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    selected = ", ".join(columns) if columns else "*"
+    cursor = conn.execute(f"SELECT {selected} FROM {table} WHERE {where}", tuple(params))
+    names = [str(item[0]) for item in cursor.description]
+    return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone() is not None
+
+
+def _group_subtree_ids(conn: sqlite3.Connection, tab: str, group_id: int) -> list[int]:
+    if tab == "results":
+        sql = (
+            "WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT r.id FROM ResTable r "
+            "JOIN sub ON r.parentID = sub.id WHERE r.isGroup = 1) SELECT id FROM sub"
+        )
+    else:
+        sql = (
+            "WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT c.Id FROM Clusters c "
+            "JOIN sub ON c.ParentID = sub.id) SELECT id FROM sub"
+        )
+    return [int(row[0]) for row in conn.execute(sql, (int(group_id),))]
+
+
+def _apply_undo_action(
+    conn: sqlite3.Connection, action: _UndoAction, *, undo: bool
+) -> None:
+    """Восстановить before (undo) или after (redo) по снимкам действия."""
+    steps = list(reversed(action.steps)) if undo else action.steps
+    for step in steps:
+        rows = step.before if undo else step.after
+        keys = sorted(
+            {
+                row[step.key]
+                for row in (*step.before, *step.after)
+                if step.key in row
+            }
+        )
+        if step.columns is None:
+            for start in range(0, len(keys), 500):
+                chunk = keys[start : start + 500]
+                marks = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"DELETE FROM {step.table} WHERE {step.key} IN ({marks})", chunk
+                )
+            for row in rows:
+                names = list(row)
+                marks = ",".join("?" for _ in names)
+                conn.execute(
+                    f"INSERT OR REPLACE INTO {step.table} "
+                    f"({', '.join(names)}) VALUES ({marks})",
+                    [row[name] for name in names],
+                )
+        else:
+            sets = ", ".join(f"{name} = ?" for name in step.columns)
+            for row in rows:
+                conn.execute(
+                    f"UPDATE {step.table} SET {sets} WHERE {step.key} = ?",
+                    [row.get(name) for name in step.columns] + [row[step.key]],
+                )
+
+
+class _UndoStack:
+    """Стек undo/redo с ограничением глубины."""
+
+    def __init__(self, limit: int = UNDO_LIMIT) -> None:
+        self.limit = max(1, int(limit))
+        self._undo: list[_UndoAction] = []
+        self._redo: list[_UndoAction] = []
+        self._lock = threading.Lock()
+
+    def push(self, action: _UndoAction) -> None:
+        if not action.steps:
+            return
+        with self._lock:
+            self._undo.append(action)
+            if len(self._undo) > self.limit:
+                del self._undo[: len(self._undo) - self.limit]
+            self._redo.clear()
+
+    def pop_undo(self) -> _UndoAction | None:
+        with self._lock:
+            if not self._undo:
+                return None
+            action = self._undo.pop()
+            self._redo.append(action)
+            return action
+
+    def pop_redo(self) -> _UndoAction | None:
+        with self._lock:
+            if not self._redo:
+                return None
+            action = self._redo.pop()
+            self._undo.append(action)
+            return action
+
+    def restore_undo(self, action: _UndoAction) -> None:
+        with self._lock:
+            if self._redo and self._redo[-1] is action:
+                self._redo.pop()
+            self._undo.append(action)
+
+    def restore_redo(self, action: _UndoAction) -> None:
+        with self._lock:
+            if self._undo and self._undo[-1] is action:
+                self._undo.pop()
+            self._redo.append(action)
+
+    def counts(self) -> dict[str, int]:
+        with self._lock:
+            return {"undo": len(self._undo), "redo": len(self._redo)}
+
+
+def _capture_phrase_bundle(
+    action: _UndoAction, conn: sqlite3.Connection, phrase_ids: Iterable[int]
+) -> None:
+    """Снимки фразы и всех таблиц, которые чистит ``_purge_phrases``."""
+    ids = sorted({int(value) for value in phrase_ids if int(value or 0) > 0})
+    if not ids:
+        return
+    marks = ",".join("?" for _ in ids)
+    for table, column in _PHRASE_TABLES:
+        if not _table_exists(conn, table):
+            continue
+        key = "id" if table == "ResTable" else column
+        action.capture(conn, table, f"{column} IN ({marks})", ids, key=key)
+
+
+def _push_undo(request: Request, action: _UndoAction) -> None:
+    request.app.state.undo_stack.push(action)
+
+
+# ---------------------------------------------------------------------------
 # tolerant model access
 #
 # docs/architecture.md fixes the KapProject method signatures but not the
@@ -537,6 +762,125 @@ def _decrypt(value: Any) -> str:
         return str(value or "")
 
 
+#: Операторы панельного фильтра (совпадают с режимами UI).
+FILTER_OPS = ("contains", "not-contains", "equals")
+
+
+def _text_filter(
+    needle: str, op: str = "contains", words: int = 0
+) -> Any:
+    """Собрать предикат панельного фильтра по тексту фразы.
+
+    Тексты в ``.kap`` зашифрованы, поэтому LIKE по шифротексту невозможен:
+    строки читаются SQL-выборкой и расшифровываются, как в
+    ``CleaningTools.find_rows``.  ``None`` — фильтр не активен.
+    """
+    text = str(needle or "").strip().casefold()
+    minimum = max(0, int(words or 0))
+    if not text and not minimum:
+        return None
+    mode = op if op in FILTER_OPS else "contains"
+
+    def match(candidate: str) -> bool:
+        haystack = str(candidate or "").casefold()
+        ok = True
+        if text:
+            if mode == "not-contains":
+                ok = text not in haystack
+            elif mode == "equals":
+                ok = haystack.strip() == text
+            else:
+                ok = text in haystack
+        if ok and minimum:
+            ok = len(str(candidate or "").split()) >= minimum
+        return ok
+
+    return match
+
+
+def _workspace_filter_counts(
+    project: KapProject,
+    tab: str,
+    tab_id: int | None,
+    include_hidden: bool,
+    match: Any,
+) -> dict[int, int]:
+    """Число совпавших фраз по группам для серверного фильтра дерева."""
+    conn = project.connection
+    counts: dict[int, int] = {}
+    if tab == "clusters":
+        scope, params = _tab_sql("p", tab_id)
+        visible_sql = "" if include_hidden else " AND p.Visible = 1"
+        rows = conn.execute(
+            "SELECT p.Phrase, p.Cluster FROM Phrases p WHERE 1 = 1"
+            + visible_sql
+            + scope,
+            params,
+        )
+        for row in rows:
+            if match(_decrypt(row[0])):
+                cluster = int(row[1] or 0)
+                group = -1 if cluster == 0 else cluster
+                counts[group] = counts.get(group, 0) + 1
+    else:
+        scope, params = _tab_sql("r", tab_id)
+        disabled_sql = "" if include_hidden else " AND r.Disabled = 0"
+        rows = conn.execute(
+            "SELECT COALESCE(NULLIF(r.Phrase, ''), p.Phrase) AS Phrase, r.parentID "
+            "FROM ResTable r LEFT JOIN Phrases p ON p.Id = r.PhraseID "
+            "WHERE r.isGroup = 0" + disabled_sql + scope,
+            params,
+        )
+        for row in rows:
+            if match(_decrypt(row[0])):
+                group = int(row[1] or 0)
+                counts[group] = counts.get(group, 0) + 1
+    return counts
+
+
+def _filter_tree_nodes(
+    nodes: dict[int, dict[str, Any]],
+    counts: Mapping[int, int],
+    match: Any,
+    match_groups: bool,
+) -> dict[int, dict[str, Any]]:
+    """Оставить группы с совпавшими фразами и их предков.
+
+    ``count`` заменяется числом совпадений; группа, совпавшая только по
+    названию, остаётся с нулём (как в клиентском ``filterNodes``).
+    """
+    children: dict[int, list[int]] = {}
+    for node_id, node in nodes.items():
+        parent = int(node.get("parent_id") or 0)
+        if parent != node_id:
+            children.setdefault(parent, []).append(node_id)
+    memo: dict[int, bool] = {}
+    busy: set[int] = set()
+
+    def walk(node_id: int) -> bool:
+        if node_id in memo:
+            return memo[node_id]
+        if node_id in busy:
+            return False
+        busy.add(node_id)
+        node = nodes[node_id]
+        own = int(counts.get(node_id, 0))
+        name_hit = bool(match_groups and match(node.get("name") or ""))
+        node["count"] = own
+        node["total"] = own
+        descendants = [
+            child
+            for child in children.get(node_id, [])
+            if child in nodes and walk(child)
+        ]
+        busy.discard(node_id)
+        memo[node_id] = bool(own or name_hit or descendants)
+        return memo[node_id]
+
+    kept = {node_id for node_id in nodes if walk(node_id)}
+    return {node_id: nodes[node_id] for node_id in kept}
+
+
 def _form_text(value: str) -> str:
     """Normalize a form field that may arrive as cp1251-as-latin-1 text.
 
@@ -789,6 +1133,9 @@ def _workspace_cluster_tree(
     project: KapProject,
     tab_id: int | None = None,
     include_hidden: bool = False,
+    filter_counts: Mapping[int, int] | None = None,
+    filter_match: Any = None,
+    match_groups: bool = True,
 ) -> list[dict[str, Any]]:
     """Return the cluster tree of the visible working set.
 
@@ -831,6 +1178,8 @@ def _workspace_cluster_tree(
             "children": [],
         }
     _attach_child_counts(nodes)
+    if filter_counts is not None:
+        nodes = _filter_tree_nodes(nodes, filter_counts, filter_match, match_groups)
     return _assemble_workspace(nodes)
 
 
@@ -838,6 +1187,9 @@ def _workspace_result_tree(
     project: KapProject,
     tab_id: int | None = None,
     include_hidden: bool = False,
+    filter_counts: Mapping[int, int] | None = None,
+    filter_match: Any = None,
+    match_groups: bool = True,
 ) -> list[dict[str, Any]]:
     """Return the right-pane group tree of one results tab.
 
@@ -905,6 +1257,8 @@ def _workspace_result_tree(
         }
     nodes = _apply_disabled_visibility(nodes, include_hidden)
     _attach_child_counts(nodes)
+    if filter_counts is not None:
+        nodes = _filter_tree_nodes(nodes, filter_counts, filter_match, match_groups)
     return _assemble_workspace(nodes, operations)
 
 
@@ -1202,6 +1556,8 @@ def _workspace_phrase_rows(
     offset: int,
     include_hidden: bool = False,
     engine: str = "google",
+    search_op: str = "contains",
+    min_words: int = 0,
 ) -> tuple[list[dict[str, Any]], int | None]:
     """Return one page of phrase rows plus the unpaged total.
 
@@ -1259,10 +1615,10 @@ def _workspace_phrase_rows(
         )
         args = list(params) + [int(group_id)]
     rows = conn.execute(sql, args).fetchall()
-    needle = search.strip().casefold()
-    if needle:
-        rows = [row for row in rows if needle in _decrypt(row[2]).casefold()]
-    total = None if needle else len(rows)
+    matcher = _text_filter(search, search_op, min_words)
+    if matcher is not None:
+        rows = [row for row in rows if matcher(_decrypt(row[2]))]
+    total = None if matcher is not None else len(rows)
     page = rows[max(0, offset) : max(0, offset) + max(1, limit)]
     phrases = []
     for row in page:
@@ -1795,11 +2151,23 @@ def create_app(
     if not project_path.is_file():
         raise FileNotFoundError(f"Ожидался файл проекта, получено: {project_path}")
 
+    @contextlib.asynccontextmanager
+    async def lifespan(application: FastAPI):  # noqa: ANN202
+        daemon = getattr(application.state, "autocheck_daemon", None)
+        if daemon is not None:
+            await daemon.start()
+        try:
+            yield
+        finally:
+            if daemon is not None:
+                await daemon.stop()
+
     app = FastAPI(
         title="keyassort-oss",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=lifespan,
     )
     app.state.kap_path = project_path
     app.state.readonly = bool(readonly)
@@ -1808,6 +2176,8 @@ def create_app(
     #: and after an abort/error.
     app.state.collect_status: dict[str, dict[str, Any]] = {}
     app.state.collect_status_lock = threading.Lock()
+    #: Process-local undo/redo stack (P2b 4.1); not persisted to the .kap.
+    app.state.undo_stack = _UndoStack()
     if settings_db is None:
         from keyassort.collect import DEFAULT_SETTINGS_DB
 
@@ -1826,6 +2196,57 @@ def create_app(
         app.state.asset_version = str(int(asset_mtime))
     except OSError:
         app.state.asset_version = "1"
+
+    def autocheck_collector_for(project: KapProject):
+        """Фабрика XMLRiver-сборщика для ручного запуска и daemon (4.3)."""
+        env_url = os.environ.get("XMLRIVER_URL", "").strip()
+        project_url = ""
+        row = project.connection.execute(
+            "SELECT PropertyValue FROM Properties "
+            "WHERE PropertyName = 'OSS.XmlRiverUrl'"
+        ).fetchone()
+        if row is not None:
+            project_url = str(row[0] or "").strip()
+        user = os.environ.get("XMLRIVER_USER", "").strip()
+        key = os.environ.get("XMLRIVER_KEY", "").strip()
+        stored = CollectionSettings.from_settings_db(app.state.settings_db)
+        collectors: dict[str, Any] = {}
+
+        def collector_for(engine_name: str) -> Any:
+            url = env_url or project_url
+            if not url:
+                url = (
+                    stored.yandex_url
+                    if engine_name == "yandex"
+                    else stored.google_url
+                )
+            if not url and not key:
+                raise WebError(
+                    "Не настроен XMLRiver: задайте XMLRIVER_URL/XMLRIVER_KEY, "
+                    "свойство OSS.XmlRiverUrl или URL в SettingsDB",
+                    400,
+                )
+            if engine_name not in collectors:
+                collectors[engine_name] = XmlRiverCollector(
+                    url, user=user or None, key=key or None
+                )
+            return collectors[engine_name]
+
+        return collector_for
+
+    daemon_flag = os.environ.get("KEYASSORT_AUTOCHECK_DAEMON", "1").strip().lower()
+    try:
+        daemon_interval = float(
+            os.environ.get("KEYASSORT_AUTOCHECK_INTERVAL", "60")
+        )
+    except ValueError:
+        daemon_interval = 60.0
+    app.state.autocheck_daemon = autocheck.AutoCheckDaemon(
+        project_path,
+        collector_for=autocheck_collector_for,
+        interval=daemon_interval,
+        enabled=not readonly and daemon_flag not in ("0", "false", "no", "off"),
+    )
 
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     templates.env.trim_blocks = True
@@ -2061,16 +2482,36 @@ def create_app(
         tab_id: int | None = None,
         hidden: int = 0,
         engine: str = "google",
+        filter: str = "",
+        op: str = "contains",
+        words: int = 0,
+        groups: int = 1,
     ):
         if tab not in TABS:
             raise WebError(f"Неизвестная вкладка: {tab}", 400)
         engine_name = _normalize_engine(engine)
+        matcher = _text_filter(filter, op, words)
+        mode = op if op in FILTER_OPS else "contains"
+        want_hidden = bool(hidden)
         with _open(request.app.state.kap_path, readonly=True) as project:
             resolved = _resolve_tab_id(project.connection, tab, tab_id)
+            counts = (
+                _workspace_filter_counts(
+                    project, tab, resolved, want_hidden, matcher
+                )
+                if matcher is not None
+                else None
+            )
+            options = {
+                "filter_counts": counts,
+                "filter_match": matcher,
+                # «Не содержит» не должен «совпадать» с именами групп.
+                "match_groups": bool(groups) and mode != "not-contains",
+            }
             nodes = (
-                _workspace_cluster_tree(project, resolved, bool(hidden))
+                _workspace_cluster_tree(project, resolved, want_hidden, **options)
                 if tab == "clusters"
-                else _workspace_result_tree(project, resolved, bool(hidden))
+                else _workspace_result_tree(project, resolved, want_hidden, **options)
             )
             stats = _workspace_stats(project, tab, resolved, engine_name)
             tabs = _pane_tabs(project)
@@ -2082,6 +2523,7 @@ def create_app(
             "nodes": nodes,
             "stats": stats,
             "tabs": tabs,
+            "filtered": matcher is not None,
         }
 
     @app.get("/api/workspace/phrases")
@@ -2095,17 +2537,22 @@ def create_app(
         tab_id: int | None = None,
         hidden: int = 0,
         engine: str = "google",
+        filter: str = "",
+        op: str = "contains",
+        words: int = 0,
     ):
         if tab not in TABS:
             raise WebError(f"Неизвестная вкладка: {tab}", 400)
         limit = max(1, min(int(limit or 500), 1000))
         offset = max(0, int(offset or 0))
         engine_name = _normalize_engine(engine)
+        needle = filter if filter.strip() else search
         with _open(request.app.state.kap_path, readonly=True) as project:
             resolved = _resolve_tab_id(project.connection, tab, tab_id)
             phrases, total = _workspace_phrase_rows(
-                project, tab, resolved, int(group_id), search.strip(), limit, offset,
+                project, tab, resolved, int(group_id), needle.strip(), limit, offset,
                 include_hidden=bool(hidden), engine=engine_name,
+                search_op=op, min_words=words,
             )
         return {
             "tab": tab,
@@ -2116,6 +2563,7 @@ def create_app(
             "total": total,
             "limit": limit,
             "offset": offset,
+            "filtered": _text_filter(needle, op, words) is not None,
         }
 
     @app.get("/api/workspace/tabs")
@@ -3609,8 +4057,35 @@ def create_app(
         if raw_ids and not phrase_ids:
             raise WebError("Некорректный список фраз для замены", 400)
         with _open(request.app.state.kap_path, readonly=False) as project:
+            tools = CleaningTools(project)
             try:
-                payload = CleaningTools(project).replace_phrases(
+                if raw_ids:
+                    wanted = phrase_ids
+                else:
+                    wanted = sorted(
+                        {
+                            int(row["phrase_id"])
+                            for row in tools.find_rows(
+                                query,
+                                regex=bool(regex),
+                                case_sensitive=bool(case_sensitive),
+                                area=area or scope,
+                                tabs=tabs,
+                                match=match,
+                                left_tab_id=left_tab_id,
+                                right_tab_id=right_tab_id,
+                            )
+                        }
+                    )
+                action = _UndoAction("replace", "Замена текста")
+                if wanted:
+                    marks = ",".join("?" for _ in wanted)
+                    action.capture(conn=project.connection, table="Phrases",
+                                   where=f"Id IN ({marks})", params=wanted, key="Id")
+                    action.capture(conn=project.connection, table="ResTable",
+                                   where=f"isGroup = 0 AND PhraseID IN ({marks})",
+                                   params=wanted)
+                payload = tools.replace_phrases(
                     query,
                     replacement,
                     regex=bool(regex),
@@ -3622,10 +4097,12 @@ def create_app(
                     right_tab_id=right_tab_id,
                     phrase_ids=phrase_ids if raw_ids else None,
                 )
+                action.finish(project.connection)
             except KapError as exc:
                 if "regular expression" in str(exc):
                     raise WebError("Некорректное регулярное выражение", 400) from exc
                 raise WebError(f"Ошибка замены: {exc}", 400) from exc
+        _push_undo(request, action)
         payload["ok"] = True
         payload["count_text"] = f"Было произведено замен {payload['replaced']}"
         return payload
@@ -3644,8 +4121,31 @@ def create_app(
             raise WebError("Некорректный список фраз для удаления", 400) from exc
         if not phrase_ids:
             raise WebError("Не выбраны фразы для удаления", 400)
+        action = _UndoAction("delete", "Удаление фраз")
         with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            marks = ",".join("?" for _ in phrase_ids)
+            parents = [
+                int(row[0])
+                for row in conn.execute(
+                    f"SELECT DISTINCT parentID FROM ResTable WHERE isGroup = 0 "
+                    f"AND PhraseID IN ({marks})",
+                    phrase_ids,
+                )
+            ]
+            _capture_phrase_bundle(action, conn, phrase_ids)
+            if parents:
+                parent_marks = ",".join("?" for _ in parents)
+                action.capture(
+                    conn,
+                    "ResTable",
+                    f"parentID IN ({parent_marks})",
+                    parents,
+                    key="id",
+                )
             payload = project.delete_phrases(phrase_ids)
+            action.finish(conn)
+        _push_undo(request, action)
         payload["ok"] = True
         payload["count_text"] = f"Удалено фраз: {payload['deleted']}"
         return payload
@@ -4131,12 +4631,21 @@ def create_app(
         if mode not in ("soft", "middle", "hard"):
             raise WebError(f"Неизвестный режим кластеризации: {mode}", 400)
         engine_name = _require_engine(engine)
+        action = _UndoAction("cluster", "Кластеризация")
         with _open(request.app.state.kap_path, readonly=False) as project:
             # The oracle clusters the visible working set of the active tab
             # (Phrases.Visible = 1) and binds the run to one engine; phrases
             # without rows for that engine stay unassigned, they are not
             # dropped from the request upfront.
             resolved = _resolve_tab_id(project.connection, "clusters", tab_id)
+            action.capture(project.connection, "Clusters", "1 = 1", key="Id")
+            action.capture(
+                project.connection,
+                "Phrases",
+                "1 = 1",
+                key="Id",
+                columns=("Cluster",),
+            )
             scope, scope_params = _tab_sql("p", resolved)
             ids = [
                 int(row[0])
@@ -4234,6 +4743,8 @@ def create_app(
                 }
             )
             _write_settings(project, settings)
+            action.finish(project.connection)
+        _push_undo(request, action)
         return {
             "clusters": written["clusters"],
             "phrases": written["phrases"],
@@ -4246,6 +4757,36 @@ def create_app(
         }
 
     # -- workspace writes (JSON, used by the dual-pane UI) -------------------
+
+    @app.post("/api/workspace/undo", dependencies=writable)
+    def workspace_undo(request: Request):
+        stack = request.app.state.undo_stack
+        action = stack.pop_undo()
+        if action is None:
+            return {"ok": False, "message": "Нечего отменять", **stack.counts()}
+        try:
+            with _open(request.app.state.kap_path, readonly=False) as project:
+                _apply_undo_action(project.connection, action, undo=True)
+                project.connection.commit()
+        except Exception:
+            stack.restore_undo(action)
+            raise
+        return {"ok": True, "kind": action.kind, "label": action.label, **stack.counts()}
+
+    @app.post("/api/workspace/redo", dependencies=writable)
+    def workspace_redo(request: Request):
+        stack = request.app.state.undo_stack
+        action = stack.pop_redo()
+        if action is None:
+            return {"ok": False, "message": "Нечего повторять", **stack.counts()}
+        try:
+            with _open(request.app.state.kap_path, readonly=False) as project:
+                _apply_undo_action(project.connection, action, undo=False)
+                project.connection.commit()
+        except Exception:
+            stack.restore_redo(action)
+            raise
+        return {"ok": True, "kind": action.kind, "label": action.label, **stack.counts()}
 
     def _workspace_tab(tab: str) -> str:
         if tab not in TABS:
@@ -4290,8 +4831,26 @@ def create_app(
         tab: str = Form("results"),
     ):
         tab = _workspace_tab(tab)
+        table = "ResTable" if tab == "results" else "Clusters"
+        key = "id" if tab == "results" else "Id"
+        parent_key = "parentID" if tab == "results" else "ParentID"
+        action = _UndoAction("move", "Перемещение группы")
         with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            row = conn.execute(
+                f"SELECT {parent_key} FROM {table} WHERE {key} = ?", (int(group_id),)
+            ).fetchone()
+            old_parent = int(row[0] or 0) if row else 0
+            action.capture(
+                conn,
+                table,
+                f"{key} = ? OR {parent_key} IN (?, ?)",
+                (int(group_id), old_parent, int(parent_id)),
+                key=key,
+            )
             _call(project.move_group, int(group_id), int(parent_id), tab)
+            action.finish(conn)
+        _push_undo(request, action)
         return {"ok": True, "id": int(group_id), "parent_id": int(parent_id), "tab": tab}
 
     @app.post("/api/workspace/groups/{group_id}/delete", dependencies=writable)
@@ -4302,8 +4861,52 @@ def create_app(
         tab: str = Form("results"),
     ):
         tab = _workspace_tab(tab)
+        action = _UndoAction("delete", "Удаление группы")
         with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            ids = (
+                _group_subtree_ids(conn, tab, int(group_id))
+                if recursive
+                else [int(group_id)]
+            )
+            marks = ",".join("?" for _ in ids)
+            if tab == "results":
+                action.capture(
+                    conn,
+                    "ResTable",
+                    f"id IN ({marks}) OR (isGroup = 0 AND parentID IN ({marks}))",
+                    [*ids, *ids],
+                )
+                phrase_ids = [
+                    int(row[0])
+                    for row in conn.execute(
+                        f"SELECT DISTINCT PhraseID FROM ResTable WHERE isGroup = 0 "
+                        f"AND parentID IN ({marks})",
+                        ids,
+                    )
+                ]
+                _capture_phrase_bundle(action, conn, phrase_ids)
+            else:
+                action.capture(conn, "Clusters", f"Id IN ({marks})", ids, key="Id")
+                member_ids = [
+                    int(row[0])
+                    for row in conn.execute(
+                        f"SELECT Id FROM Phrases WHERE Cluster IN ({marks})", ids
+                    )
+                ]
+                if member_ids:
+                    member_marks = ",".join("?" for _ in member_ids)
+                    action.capture(
+                        conn,
+                        "Phrases",
+                        f"Id IN ({member_marks})",
+                        member_ids,
+                        key="Id",
+                        columns=("Cluster",),
+                    )
             _call(project.delete_group, int(group_id), bool(recursive), tab)
+            action.finish(conn)
+        _push_undo(request, action)
         return {"ok": True, "id": int(group_id), "tab": tab}
 
     @app.post("/api/workspace/phrases", dependencies=writable)
@@ -4338,9 +4941,10 @@ def create_app(
         group_id: int = Form(...),
         tab: str = Form("results"),
     ):
+        action = _UndoAction("move", "Перемещение фразы")
         with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
             if tab == "clusters":
-                conn = project.connection
                 if conn.execute(
                     "SELECT 1 FROM Phrases WHERE Id = ?", (int(phrase_id),)
                 ).fetchone() is None:
@@ -4349,13 +4953,27 @@ def create_app(
                     "SELECT 1 FROM Clusters WHERE Id = ?", (int(group_id),)
                 ).fetchone() is None:
                     raise WebError(f"Кластер {group_id} не найден", 404)
+                action.capture(conn, "Phrases", "Id = ?", (int(phrase_id),), key="Id")
                 conn.execute(
                     "UPDATE Phrases SET Cluster = ? WHERE Id = ?",
                     (int(group_id), int(phrase_id)),
                 )
                 conn.commit()
             else:
+                row = conn.execute(
+                    "SELECT parentID FROM ResTable WHERE id = ? AND isGroup = 0",
+                    (int(phrase_id),),
+                ).fetchone()
+                old_parent = int(row[0] or 0) if row else 0
+                action.capture(
+                    conn,
+                    "ResTable",
+                    "id = ? OR parentID IN (?, ?)",
+                    (int(phrase_id), old_parent, int(group_id)),
+                )
                 _call(project.move_phrase, int(phrase_id), int(group_id))
+            action.finish(conn)
+        _push_undo(request, action)
         return {"ok": True, "row_id": int(phrase_id), "group_id": int(group_id), "tab": tab}
 
     @app.post("/api/workspace/group-ops", dependencies=writable)
@@ -4386,7 +5004,35 @@ def create_app(
         if not clean:
             raise WebError("Не отмечено ни одной строки", 400)
         kind = str(action or "").strip().lower()
+        undo = _UndoAction(
+            "move" if kind in ("move-left", "transfer") else "cluster",
+            "Перемещение узлов" if kind in ("move-left", "transfer") else "Сброс кластеров",
+        )
         with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            if kind in ("move-left", "transfer"):
+                # Межпанельный перенос создаёт/удаляет строки с новыми id,
+                # поэтому снимаем таблицы целиком (простой и точный откат).
+                # ponytail: полный снимок ResTable/Clusters на операцию;
+                # сузить до поддерева, если проекты станут очень большими.
+                undo.capture(conn, "ResTable", "1 = 1")
+                undo.capture(conn, "Clusters", "1 = 1", key="Id")
+                undo.capture(
+                    conn,
+                    "Phrases",
+                    "1 = 1",
+                    key="Id",
+                    columns=("Cluster", "Visible", "SortOrder"),
+                )
+            elif kind == "reset-clusters":
+                undo.capture(conn, "Clusters", "1 = 1", key="Id")
+                undo.capture(
+                    conn,
+                    "Phrases",
+                    "1 = 1",
+                    key="Id",
+                    columns=("Cluster", "Visible", "SortOrder"),
+                )
             if kind == "move-left":
                 result = _call(project.transfer_nodes, clean, "clusters", 0)
             elif kind == "transfer":
@@ -4410,22 +5056,27 @@ def create_app(
                 result = _call(project.reset_cluster_subtrees, ids)
             else:
                 raise WebError(f"Неизвестная групповая операция: {action}", 400)
+            if undo._pending:
+                undo.finish(conn)
+        _push_undo(request, undo)
         return {"ok": True, "action": kind, **result}
 
     @app.post("/api/workspace/phrases/{phrase_id}/delete", dependencies=writable)
     def workspace_delete_phrase(
         request: Request, phrase_id: int, tab: str = Form("results")
     ):
+        action = _UndoAction("delete", "Удаление фразы")
         with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
             if tab == "clusters":
                 # A left-pane row is a master Phrases row; there is no ResTable
                 # leaf to delete.  Same cleanup as KapProject._purge_phrases,
                 # with the public backup call first.
-                conn = project.connection
                 if conn.execute(
                     "SELECT 1 FROM Phrases WHERE Id = ?", (int(phrase_id),)
                 ).fetchone() is None:
                     raise WebError(f"Фраза {phrase_id} не найдена", 404)
+                _capture_phrase_bundle(action, conn, [int(phrase_id)])
                 project.make_backup()
                 conn.execute("DELETE FROM SprUrls WHERE id_phrase = ?", (int(phrase_id),))
                 conn.execute(
@@ -4436,7 +5087,19 @@ def create_app(
                 conn.execute("DELETE FROM Phrases WHERE Id = ?", (int(phrase_id),))
                 conn.commit()
             else:
+                row = conn.execute(
+                    "SELECT parentID, PhraseID FROM ResTable WHERE id = ? AND isGroup = 0",
+                    (int(phrase_id),),
+                ).fetchone()
+                if row is not None:
+                    parent = int(row[0] or 0)
+                    action.capture(
+                        conn, "ResTable", "parentID = ?", (parent,), key="id"
+                    )
+                    _capture_phrase_bundle(action, conn, [int(row[1] or 0)])
                 _call(project.delete_phrase, int(phrase_id))
+            action.finish(conn)
+        _push_undo(request, action)
         return {"ok": True, "row_id": int(phrase_id), "tab": tab}
 
     # -- tree ----------------------------------------------------------------
@@ -5118,52 +5781,20 @@ def create_app(
     def workspace_autocheck_run(request: Request, force: int = Form(0)):
         """Run the configured automatic position check once.
 
-        This is the explicit consumer of ``AutoCollect*``; there is no daemon
-        (a browser cannot keep the vendor scheduler alive).  Without ``force``
-        the run is refused unless the configured weekday/time is due now.
+        Without ``force`` the run is refused unless the configured weekday/time
+        is due now.  The background daemon uses the same consumer; this endpoint
+        is the explicit "run now" action.
         """
         with _open(request.app.state.kap_path, readonly=False) as project:
             settings = autocheck.read_settings(project.connection)
             if not settings.columns:
                 raise WebError("Не выбраны столбцы автопроверки", 400)
-            env_url = os.environ.get("XMLRIVER_URL", "").strip()
-            project_url = ""
-            row = project.connection.execute(
-                "SELECT PropertyValue FROM Properties "
-                "WHERE PropertyName = 'OSS.XmlRiverUrl'"
-            ).fetchone()
-            if row is not None:
-                project_url = str(row[0] or "").strip()
-            user = os.environ.get("XMLRIVER_USER", "").strip()
-            key = os.environ.get("XMLRIVER_KEY", "").strip()
-            stored = CollectionSettings.from_settings_db(
-                request.app.state.settings_db
-            )
-            collectors: dict[str, Any] = {}
-
-            def collector_for(engine_name: str) -> Any:
-                url = env_url or project_url
-                if not url:
-                    url = (
-                        stored.yandex_url
-                        if engine_name == "yandex"
-                        else stored.google_url
-                    )
-                if not url and not key:
-                    raise WebError(
-                        "Не настроен XMLRiver: задайте XMLRIVER_URL/XMLRIVER_KEY, "
-                        "свойство OSS.XmlRiverUrl или URL в SettingsDB",
-                        400,
-                    )
-                if engine_name not in collectors:
-                    collectors[engine_name] = XmlRiverCollector(
-                        url, user=user or None, key=key or None
-                    )
-                return collectors[engine_name]
-
             try:
                 result = autocheck.run_autocheck(
-                    project, collector_for, settings, force=bool(force)
+                    project,
+                    autocheck_collector_for(project),
+                    settings,
+                    force=bool(force),
                 )
             except autocheck.AutoCheckError as exc:
                 raise WebError(str(exc), 400) from exc

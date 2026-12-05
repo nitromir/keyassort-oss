@@ -95,6 +95,7 @@
     selected: null,
     multi: [],
     clipboard: [],
+    clipboardHidden: [],
     prompt: null,
     deleteTarget: null,
     moveTarget: null,
@@ -380,8 +381,10 @@
     });
     var widths = data.widths || {};
     keys.forEach(function (item) {
+      // Дефолт «имени» — вендорский WidthLeft/Right_Phrase (302/320), не 1fr:
+      // гибкая колонка считалась от ширины контейнера и шапка уезжала.
       item.width = widths[item.key] ||
-        (item.key === "name" ? "minmax(170px, 1fr)" : widthFor(item.key));
+        (item.key === "name" ? (tab === "clusters" ? "302px" : "320px") : widthFor(item.key));
     });
     return { keys: keys, template: keys.map(function (item) { return item.width; }).join(" ") };
   }
@@ -951,7 +954,10 @@
     var table = qs('[data-table="' + tab + '"]');
     if (!table) return;
     var scroll = table.scrollTop;
+    var head = qs('[data-grid-head="' + tab + '"]');
     table.textContent = "";
+    // Шапка — первый ребёнок скроллера: переживает пересборку строк.
+    if (head) table.appendChild(head);
     if (data.loading && !data.nodes.length) {
       table.appendChild(el("div", "ka-loading", "Загрузка дерева…"));
       return;
@@ -977,8 +983,6 @@
     }
     nodes.forEach(function (node) { renderGroup(table, tab, node, 0, !!filtered); });
     table.scrollTop = scroll;
-    var head = qs('[data-grid-head="' + tab + '"]');
-    if (head) head.scrollLeft = table.scrollLeft;
   }
 
   function buildGroupRow(tab, node, depth) {
@@ -1410,22 +1414,96 @@
     setStatus("Поиск в Google: " + value);
   }
 
-  function cutSelection() {
+  /* --- eager cut/paste ------------------------------------------------ *
+   * «Вырезать» прячет строки сразу (Visible=0 / Disabled=1 — штатные флаги
+   * глаза). «Вставить» возвращает видимость и переносит через transfer_nodes.
+   * ponytail: cut = флаг скрытия + буфер в JS, не DELETE; серверный
+   * clipboard-endpoint — если понадобится переживать перезагрузку/undo cut.
+   */
+  function entryVisibilityTarget(entry) {
+    if (entry.tab === "results") {
+      // Правая панель: ResTable.Disabled.
+      return { kind: "result", id: Number(entry.id) };
+    }
+    if (entry.kind === "group") return { kind: "cluster", id: Number(entry.id) };
+    return { kind: "phrase", id: entryPhraseId(entry) || Number(entry.id) };
+  }
+
+  function clusterSubtreeTargets(node, sink) {
+    sink.push({ kind: "cluster", id: Number(node.id) });
+    (node.children || []).forEach(function (child) {
+      clusterSubtreeTargets(child, sink);
+    });
+  }
+
+  function cutHiddenTargets(entries) {
+    var targets = [];
+    var seen = {};
+    function add(target) {
+      if (!target.id) return;
+      var key = target.kind + ":" + target.id;
+      if (seen[key]) return;
+      seen[key] = true;
+      targets.push(target);
+    }
+    entries.forEach(function (entry) {
+      if (entry.tab === "clusters" && entry.kind === "group") {
+        // Скрытая левая группа не тянет детей — те всплывут корнями,
+        // поэтому прячем всё поддерево (как один узел на экране).
+        clusterSubtreeTargets(entry.payload || { id: entry.id }, []).forEach(add);
+      } else {
+        add(entryVisibilityTarget(entry));
+      }
+    });
+    return targets;
+  }
+
+  async function applyVisibility(targets, visible) {
+    for (var i = 0; i < targets.length; i += 1) {
+      await api("/api/workspace/visibility", {
+        method: "POST",
+        body: formData({
+          kind: targets[i].kind,
+          id: targets[i].id,
+          value: visible ? "1" : "0"
+        })
+      });
+    }
+  }
+
+  async function cutSelection() {
     var entries = operationEntries();
     if (!entries.length) {
       setStatus("Отметьте строки для вырезания.", true);
       return;
     }
-    state.clipboard = entries.map(function (entry) {
-      return {
-        tab: entry.tab,
-        kind: entry.kind,
-        id: Number(entry.id),
-        phrase_id: entryPhraseId(entry),
-        cluster_id: entry.kind === "group" ? Number(entry.id) : entryGroupId(entry)
-      };
-    });
-    setStatus("Вырезано: " + state.clipboard.length);
+    if (readonly) return;
+    try {
+      // Повторный cut заменяет буфер: старые строки возвращаем в дерево.
+      if (state.clipboardHidden.length) {
+        await applyVisibility(state.clipboardHidden, true);
+        state.clipboardHidden = [];
+      }
+      state.clipboard = entries.map(function (entry) {
+        return {
+          tab: entry.tab,
+          kind: entry.kind,
+          id: Number(entry.id),
+          phrase_id: entryPhraseId(entry),
+          cluster_id: entry.kind === "group" ? Number(entry.id) : entryGroupId(entry)
+        };
+      });
+      state.clipboardHidden = cutHiddenTargets(entries);
+      // Eager: строки уходят из дерева сейчас, paste только переносит.
+      await applyVisibility(state.clipboardHidden, false);
+      setStatus("Вырезано: " + state.clipboard.length + " (Ctrl+V — вставить)");
+      await reloadBothTabs();
+    } catch (err) {
+      try { await applyVisibility(state.clipboardHidden, true); } catch (ignored) { /* ignore */ }
+      state.clipboard = [];
+      state.clipboardHidden = [];
+      setStatus("Ошибка вырезания: " + err.message, true);
+    }
   }
 
   async function pasteSelection(tab, targetId) {
@@ -1434,6 +1512,8 @@
       return;
     }
     try {
+      // Сначала показать вырезанное, иначе перенос оставит флаги скрытия.
+      await applyVisibility(state.clipboardHidden, true);
       var payload = await api("/api/workspace/group-ops", {
         method: "POST",
         body: formData({
@@ -1445,6 +1525,7 @@
       });
       setStatus("Вставлено: " + Number(payload.moved || 0));
       state.clipboard = [];
+      state.clipboardHidden = [];
       clearSelection();
       await reloadBothTabs();
     } catch (err) {
@@ -2810,15 +2891,6 @@
 
     qsa("[data-zoom]").forEach(function (button) {
       button.addEventListener("click", function () { setZoom(Number(button.dataset.zoom) * 10); });
-    });
-    qsa("[data-table]").forEach(function (table) {
-      // The header is a separate grid: keep it locked to the body's
-      // horizontal scroll so column labels stay over their columns.
-      table.addEventListener("scroll", function () {
-        var pane = table.closest(".ka-pane");
-        var head = pane ? pane.querySelector("[data-grid-head]") : null;
-        if (head) head.scrollLeft = table.scrollLeft;
-      });
     });
     qsa(".ka-engine").forEach(function (button) {
       button.addEventListener("click", function () { setEngine(button.dataset.engine); });

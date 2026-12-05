@@ -31,6 +31,11 @@
   .ka-overlay.ka-overlay-modeless .ka-dialog { pointer-events: auto; }
   .ka-row.ka-found { background: #fbf3c9; box-shadow: inset 0 0 0 2px #d9a400; }
   .ka-row.ka-found .ka-label { font-weight: 600; }
+  /* Шапка — тот же скроллер, что тело: одна ширина и один grid-шаблон.
+     Ширины строк = max(сумма колонок, видимая часть); без 1fr не плывёт. */
+  .ka-table > .ka-grid-head { position: sticky; top: 0; z-index: 2; }
+  .ka-table > .ka-grid-head,
+  .ka-table > .ka-row { width: max-content; min-width: 100%; }
   .ka-import-row { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-end; }
   .ka-import-row label { flex: 0 1 200px; }
   .ka-import-fields > label { display: block; margin: 8px 0; }
@@ -280,8 +285,9 @@
           </div>
         </div>
       </div>
-      <div class="ka-grid-head" data-grid-head="clusters" role="row"></div>
-      <div class="ka-table" data-table="clusters" role="tree" tabindex="0"></div>
+      <div class="ka-table" data-table="clusters" role="tree" tabindex="0">
+        <div class="ka-grid-head" data-grid-head="clusters" role="row"></div>
+      </div>
       <div class="ka-pane-status">
         <span data-status="clusters">Фраз/групп: —</span>
         <span data-collected="clusters">Собрано данных: —</span>
@@ -352,8 +358,9 @@
           </div>
         </div>
       </div>
-      <div class="ka-grid-head" data-grid-head="results" role="row"></div>
-      <div class="ka-table" data-table="results" role="tree" tabindex="0"></div>
+      <div class="ka-table" data-table="results" role="tree" tabindex="0">
+        <div class="ka-grid-head" data-grid-head="results" role="row"></div>
+      </div>
       <div class="ka-pane-status">
         <span data-status="results">Фраз/групп: —</span>
         <span data-collected="results">Собрано данных: —</span>

@@ -1142,12 +1142,67 @@
   </div>
 
   <div class="ka-overlay" data-modal="geo" hidden>
-    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-geo-title">
-      <div class="ka-dialog-head"><span id="ka-geo-title">Геозависимость</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+    <div class="ka-dialog" style="width:min(760px,94vw)" role="dialog" aria-modal="true" aria-labelledby="ka-geo-title">
+      <div class="ka-dialog-head"><span id="ka-geo-title">Задайте 2 региона для сравнения выдачи Google</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
-        <div class="ka-geo-table" data-geo-table></div>
+        <div class="ka-row-inline">
+          <div class="ka-topics-engines" role="tablist" aria-label="Местоположение">
+            <button type="button" class="ka-topics-engine active" data-geo-tab="primary" role="tab">Первичное местоположение</button>
+            <button type="button" class="ka-topics-engine" data-geo-tab="secondary" role="tab">Вторичное местоположение</button>
+          </div>
+        </div>
+        <div data-geo-panel="primary">
+          <div class="ka-form-row">
+            <label class="ka-inline">Регион:
+              <input type="number" data-geo-region-id="primary" class="ka-num-sm" placeholder="ID">
+              <input type="text" data-geo-region="primary" value="Moscow,Moscow,Russia" style="min-width:280px">
+            </label>
+          </div>
+        </div>
+        <div data-geo-panel="secondary" hidden>
+          <div class="ka-form-row">
+            <label class="ka-inline">Регион:
+              <input type="number" data-geo-region-id="secondary" class="ka-num-sm" placeholder="ID">
+              <input type="text" data-geo-region="secondary" value="Saint Petersburg,Saint Petersburg,Russia" style="min-width:280px">
+            </label>
+          </div>
+        </div>
+        <div class="ka-form-row">
+          <label class="ka-inline">Домен:
+            <select data-geo-domain>
+              <option value="com" selected>com</option>
+              <option value="ru">ru</option>
+              <option value="by">by</option>
+              <option value="kz">kz</option>
+              <option value="ua">ua</option>
+            </select>
+          </label>
+          <label class="ka-inline">Язык: <input type="text" data-geo-language value="-" class="ka-num-sm"></label>
+          <label class="ka-inline">Топ:
+            <select data-geo-top>
+              <option value="10" selected>TOP 10</option>
+              <option value="20">TOP 20</option>
+              <option value="50">TOP 50</option>
+              <option value="100">TOP 100</option>
+            </select>
+          </label>
+          <label class="ka-inline">Устройство:
+            <select data-geo-device>
+              <option value="desktop" selected>desktop</option>
+              <option value="mobile">mobile</option>
+              <option value="tablet">tablet</option>
+            </select>
+          </label>
+        </div>
+        <label class="ka-check"><input type="checkbox" data-geo-save checked> Сохранить данные о поисковой выдаче</label>
+        <p class="ka-hint">Процент геозависимости показывает в какой степени содержание поисковой выдачи зависит от географического местоположения.</p>
+        <div class="ka-collect-result" data-geo-result></div>
+        <div class="ka-geo-table" data-geo-table hidden></div>
       </div>
-      <div class="ka-dialog-foot"><button type="button" class="ka-btn" data-close>Закрыть</button></div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn ka-btn-primary" data-geo-run>Начать сбор</button>
+        <button type="button" class="ka-btn" data-close>Закрыть</button>
+      </div>
     </div>
   </div>
 

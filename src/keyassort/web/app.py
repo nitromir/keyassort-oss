@@ -4565,6 +4565,105 @@ def create_app(
                 }
         return {"engine": engine_name, **counters}
 
+    @app.post("/api/workspace/geo/compare")
+    def workspace_geo_compare(
+        request: Request,
+        ids: str = Form(""),
+        region_primary: str = Form(""),
+        region_secondary: str = Form(""),
+        domain: str = Form("com"),
+        language: str = Form("-"),
+        top_n: int = Form(10),
+        device: str = Form("desktop"),
+        save: int = Form(0),
+    ):
+        """Сравнить выдачу Google по двум регионам (окно «Геозависимость»).
+
+        Процент геозависимости = 100 - среднее пересечение TOP-URL двух
+        регионов. При ``save=1`` выдача первичного региона пишется в
+        ``SprUrls`` тем же ``SerpRepository``, что и обычный сбор.
+        """
+        phrase_ids = [int(item) for item in ids.replace(" ", "").split(",") if item]
+        if not phrase_ids:
+            raise WebError("Не выбраны фразы для сбора", 400)
+        with _open(request.app.state.kap_path, readonly=not bool(save)) as project:
+            conn = project.connection
+            texts: dict[int, str] = {}
+            for phrase_id in phrase_ids:
+                row = conn.execute(
+                    "SELECT Phrase FROM Phrases WHERE Id = ?", (phrase_id,)
+                ).fetchone()
+                if row is not None:
+                    texts[phrase_id] = _decrypt(row[0])
+            if not texts:
+                raise WebError("Не выбраны фразы для сбора", 400)
+            url = os.environ.get("XMLRIVER_URL", "").strip()
+            if not url:
+                row = conn.execute(
+                    "SELECT PropertyValue FROM Properties WHERE PropertyName = 'OSS.XmlRiverUrl'"
+                ).fetchone()
+                url = str(row[0]).strip() if row else ""
+            user = os.environ.get("XMLRIVER_USER", "").strip()
+            key = os.environ.get("XMLRIVER_KEY", "").strip()
+            if not url:
+                url = CollectionSettings.from_settings_db().google_url
+            if not url and not key:
+                raise WebError(
+                    "Не настроен XMLRiver: задайте XMLRIVER_URL/XMLRIVER_KEY "
+                    "или URL в SettingsDB",
+                    400,
+                )
+            collector = XmlRiverCollector(url, user=user or None, key=key or None)
+            depth = max(1, min(int(top_n or 10), 100))
+            common = {
+                "engine": "google",
+                "top_n": depth,
+                "domain": (domain or "").strip() or None,
+                "language": None if (language or "-").strip() in ("", "-") else language.strip(),
+                "device": (device or "").strip() or None,
+            }
+            first = _call(
+                collector.collect_serp,
+                list(texts.values()),
+                region=(region_primary or "").strip() or None,
+                **common,
+            )
+            second = _call(
+                collector.collect_serp,
+                list(texts.values()),
+                region=(region_secondary or "").strip() or None,
+                **common,
+            )
+            rows: list[dict[str, Any]] = []
+            percents: list[float] = []
+            for phrase_id, phrase_text in texts.items():
+                a = set(first.get(phrase_text, []))
+                b = set(second.get(phrase_text, []))
+                union = a | b
+                matched = len(a & b)
+                percent = 0.0 if not union else round(100.0 * (1 - matched / len(union)), 1)
+                percents.append(percent)
+                rows.append(
+                    {
+                        "phrase_id": phrase_id,
+                        "phrase": phrase_text,
+                        "matched": matched,
+                        "percent": percent,
+                    }
+                )
+            if save:
+                store = SerpRepository(project)
+                for phrase_id, phrase_text in texts.items():
+                    store.set_phrase_urls(
+                        phrase_id,
+                        "google",
+                        first.get(phrase_text, []),
+                        top_n=depth,
+                    )
+                conn.commit()
+        percent = round(sum(percents) / len(percents), 1) if percents else 0.0
+        return {"percent": percent, "phrases": len(texts), "rows": rows}
+
     @app.post("/api/workspace/collect", dependencies=writable)
     def workspace_collect(
         request: Request,

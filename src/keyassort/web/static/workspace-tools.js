@@ -1103,26 +1103,74 @@
   }
 
   function openGeo() {
-    var entries = KA.selectedEntries("phrase");
+    // Живой оракул: 2 вкладки регионов, домен/язык/топ/устройство,
+    // «Сохранить данные о поисковой выдаче», кнопка «Начать сбор».
+    var result = qs("[data-geo-result]");
     var table = qs("[data-geo-table]");
-    table.textContent = "";
-    if (!entries.length) {
-      table.appendChild(el("p", "ka-hint", "Выберите фразы в панели."));
-    } else {
-      var grid = el("table", "");
-      var head = el("tr", "");
-      ["Фраза", "Я - Geo", "G - Geo"].forEach(function (label) { head.appendChild(el("th", "", label)); });
-      grid.appendChild(head);
-      entries.forEach(function (entry) {
-        var row = el("tr", "");
-        row.appendChild(el("td", "", entry.text));
-        row.appendChild(el("td", "", KA.fmtNumber(entry.payload.geo_y === 255 ? "" : entry.payload.geo_y)));
-        row.appendChild(el("td", "", KA.fmtNumber(entry.payload.geo_g === 255 ? "" : entry.payload.geo_g)));
-        grid.appendChild(row);
-      });
-      table.appendChild(grid);
-    }
+    if (result) result.textContent = "";
+    if (table) { table.hidden = true; table.textContent = ""; }
+    qsa("[data-geo-tab]").forEach(function (button) {
+      button.classList.toggle("active", button.dataset.geoTab === "primary");
+    });
+    qsa("[data-geo-panel]").forEach(function (panel) {
+      panel.hidden = panel.dataset.geoPanel !== "primary";
+    });
     KA.openModal("geo");
+  }
+
+  async function runGeo() {
+    var ids = selectedPhraseIds();
+    var result = qs("[data-geo-result]");
+    if (!ids.length) {
+      if (result) result.textContent = "Внимание! Отметьте фразы в таблице.";
+      return;
+    }
+    function val(selector, fallback) {
+      var node = qs(selector);
+      return node && node.value !== "" ? node.value : fallback;
+    }
+    if (result) result.textContent = "Сбор выдачи по двум регионам…";
+    try {
+      var payload = await api("/api/workspace/geo/compare", {
+        method: "POST",
+        body: formData({
+          ids: ids.join(","),
+          region_primary: val('[data-geo-region="primary"]', ""),
+          region_secondary: val('[data-geo-region="secondary"]', ""),
+          domain: val("[data-geo-domain]", "com"),
+          language: val("[data-geo-language]", "-"),
+          top_n: val("[data-geo-top]", "10"),
+          device: val("[data-geo-device]", "desktop"),
+          save: qs("[data-geo-save]") && qs("[data-geo-save]").checked ? "1" : "0"
+        })
+      });
+      if (result) {
+        result.textContent = "Геозависимость: " + fmtNumber(payload.percent) + "% " +
+          "(фраз: " + payload.phrases + ").";
+      }
+      var table = qs("[data-geo-table]");
+      if (table && payload.rows && payload.rows.length) {
+        table.hidden = false;
+        table.textContent = "";
+        var grid = el("table", "");
+        var head = el("tr", "");
+        ["Фраза", "Совпало URL", "Геозависимость, %"].forEach(function (label) {
+          head.appendChild(el("th", "", label));
+        });
+        grid.appendChild(head);
+        payload.rows.forEach(function (row) {
+          var tr = el("tr", "");
+          tr.appendChild(el("td", "", row.phrase));
+          tr.appendChild(el("td", "ka-topics-num", String(row.matched)));
+          tr.appendChild(el("td", "ka-topics-num", fmtNumber(row.percent)));
+          grid.appendChild(tr);
+        });
+        table.appendChild(grid);
+      }
+      setStatus("Геозависимость: " + fmtNumber(payload.percent) + "%");
+    } catch (err) {
+      if (result) result.textContent = "Ошибка: " + err.message;
+    }
   }
 
   var compareIds = [];
@@ -2118,6 +2166,19 @@
     });
     KA.registerAction("serp-settings", openSerpSettings);
     KA.registerAction("geo", openGeo);
+    qsa("[data-geo-tab]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        qsa("[data-geo-tab]").forEach(function (item) {
+          item.classList.toggle("active", item === button);
+        });
+        qsa("[data-geo-panel]").forEach(function (panel) {
+          panel.hidden = panel.dataset.geoPanel !== button.dataset.geoTab;
+        });
+      });
+    });
+    qsa("[data-geo-run]").forEach(function (button) {
+      button.addEventListener("click", runGeo);
+    });
     KA.registerAction("positions", openPositions);
     KA.registerAction("positions-import", openPositionsImport);
     KA.registerAction("positions-prune", openPositionsPrune);

@@ -388,6 +388,67 @@
     });
     return { keys: keys, template: keys.map(function (item) { return item.width; }).join(" ") };
   }
+
+  /* --- панель частотности/метрик над таблицей -------------------------- *
+   * Кнопка панели = столбец данных. Состояние — ka.metrics.<tab> в
+   * localStorage, поэтому переживает перерисовку и перезагрузку. */
+  var METRIC_TOGGLES = [
+    { key: "P_N1", label: "WS" },
+    { key: "P_N2", label: "M" },
+    { key: "P_N3", label: "M!" },
+    { key: "P_S1", label: "[M]" },
+    { key: "P_S2", label: "[!M]" },
+    { key: "P_N4", label: "CPC" },
+    { key: "CntMainPage", label: "M..." },
+    { key: "P_S3", label: "Language" },
+    { key: "P_S4", label: "Vertical" }
+  ];
+  function metricState(tab) {
+    try {
+      var stored = JSON.parse(localStorage.getItem("ka.metrics." + tab) || "{}");
+      return stored && typeof stored === "object" ? stored : {};
+    } catch (err) {
+      return {};
+    }
+  }
+  function applyMetricToggles(tab) {
+    var stored = metricState(tab);
+    (state.tabs[tab].columns || []).forEach(function (col) {
+      if (Object.prototype.hasOwnProperty.call(stored, col.key)) {
+        col.visible = !!stored[col.key];
+      }
+    });
+  }
+  function toggleMetric(tab, key) {
+    var col = columnMeta(tab, key);
+    if (!col) return;
+    var stored = metricState(tab);
+    stored[key] = !col.visible;
+    try {
+      localStorage.setItem("ka.metrics." + tab, JSON.stringify(stored));
+    } catch (err) { /* приватный режим — состояние живёт до перезагрузки */ }
+    col.visible = !col.visible;
+    renderHead(tab);
+    renderTab(tab);
+    renderMetricsBar(tab);
+    setStatus("Столбец «" + col.label + "» " + (col.visible ? "показан" : "скрыт"));
+  }
+  function renderMetricsBar(tab) {
+    var host = qs('[data-metrics-bar="' + tab + '"]');
+    if (!host) return;
+    host.textContent = "";
+    METRIC_TOGGLES.forEach(function (item) {
+      var col = columnMeta(tab, item.key);
+      if (!col) return;
+      var button = el("button", "ka-metric-btn" + (col.visible ? " active" : ""), item.label);
+      button.type = "button";
+      button.dataset.metricKey = item.key;
+      button.setAttribute("aria-pressed", col.visible ? "true" : "false");
+      button.title = (col.visible ? "Скрыть" : "Показать") + " столбец «" + col.label + "»";
+      button.addEventListener("click", function () { toggleMetric(tab, item.key); });
+      host.appendChild(button);
+    });
+  }
   function renderHead(tab) {
     var head = qs('[data-grid-head="' + tab + '"]');
     if (!head) return;
@@ -484,6 +545,7 @@
         (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "")
       );
       data.columns = payload.columns || [];
+      applyMetricToggles(tab);
       data.widths = {};
       Object.keys(payload.widths || {}).forEach(function (key) {
         data.widths[key] = String(payload.widths[key]) + "px";
@@ -494,6 +556,7 @@
       data.widths = {};
     }
     renderHead(tab);
+    renderMetricsBar(tab);
   }
   /* --- per-column Σ / funnel popups ------------------------------------ */
 
@@ -689,20 +752,32 @@
 
   /* --- statistics and bottom bar -------------------------------------- */
 
+  function counterPair(stats) {
+    // Левая панель = фразы проекта (листья ResTable): эталон 12 246 из
+    // 12 246. Числитель и знаменатель из одного набора, X не больше Y.
+    var pair = stats.project_phrases
+      ? { collected: stats.project_collected, phrases: stats.project_phrases }
+      : { collected: stats.collected, phrases: stats.phrases };
+    var phrases = Math.max(0, Number(pair.phrases) || 0);
+    var collected = Math.min(Math.max(0, Number(pair.collected) || 0), phrases);
+    return { collected: collected, phrases: phrases };
+  }
+
   function updateStats(tab) {
     var data = state.tabs[tab];
     var stats = data.stats || {};
     var status = qs('[data-status="' + tab + '"]');
     var collected = qs('[data-collected="' + tab + '"]');
     var progress = qs('[data-progress="' + tab + '"]');
+    var pair = counterPair(stats);
     if (status) {
       status.textContent = "Фраз/групп: " + fmt(stats.phrases || 0) + "/" + fmt(stats.groups || 0);
     }
     if (collected) {
-      collected.textContent = "Собрано данных: " + fmt(stats.collected || 0) + " из " + fmt(stats.phrases || 0);
+      collected.textContent = "Собрано данных: " + fmt(pair.collected) + " из " + fmt(pair.phrases);
     }
     if (progress) {
-      var percent = stats.phrases ? Math.round((stats.collected || 0) * 100 / stats.phrases) : 0;
+      var percent = pair.phrases ? Math.round(pair.collected * 100 / pair.phrases) : 0;
       progress.textContent = percent + "%";
     }
   }

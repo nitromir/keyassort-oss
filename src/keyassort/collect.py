@@ -796,6 +796,7 @@ class XmlRiverCollector:
         language: str | None = None,
         domain: str | None = None,
         country: str | int | None = None,
+        device: str | None = None,
         variants: Sequence[str] = ("",),
         brute_force: bool = False,
         space: bool = False,
@@ -843,6 +844,7 @@ class XmlRiverCollector:
                 language=language,
                 domain=domain,
                 country=country,
+                device=device,
             )
             payload = self._post(self._endpoint("serp", engine_name), params, query)
             return _parse_suggestions_payload(payload)
@@ -959,6 +961,7 @@ class XmlRiverCollector:
         language: str | None,
         domain: str | None,
         country: str | int | None,
+        device: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"query": query, "setab": "tips", **self._auth()}
         if region not in (None, ""):
@@ -967,6 +970,8 @@ class XmlRiverCollector:
             params["lr" if engine == "google" else "lang"] = language
         if country not in (None, "") and engine == "google":
             params["country"] = country
+        if device:
+            params["device"] = device
         if domain:
             params["domain"] = domain
         return params

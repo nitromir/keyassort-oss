@@ -638,8 +638,90 @@
     }
   }
 
+  /* Окно «Сбор поисковых подсказок»: 3 вкладки + перебор (3.1/3.2). */
+  function tipsChecked(attr) {
+    return qsa("input[" + attr + "]:checked").map(function (node) {
+      return node.getAttribute(attr);
+    });
+  }
+
+  function openTips(engine) {
+    collectContext = { kind: "suggestions", engine: engine || state.engine };
+    var title = qs("[data-tips-title]");
+    if (title) {
+      title.textContent = "Сбор поисковых подсказок " + engineText(collectContext.engine);
+    }
+    var area = qs("[data-tips-phrases]");
+    if (area) {
+      area.value = KA.selectedEntries("phrase").map(function (entry) {
+        return entry.text;
+      }).join("\n");
+    }
+    var result = qs("[data-tips-result]");
+    if (result) result.textContent = "";
+    KA.openModal("tips");
+  }
+
+  async function runTipsCollect() {
+    var result = qs("[data-tips-result]");
+    var button = qs('[data-confirm="tips"]');
+    var phrases = qs("[data-tips-phrases]").value.split(/\r?\n/).map(function (line) {
+      return line.trim();
+    }).filter(Boolean);
+    if (!phrases.length) {
+      result.textContent = "Введите фразы — по одной в строке.";
+      return;
+    }
+    var positions = tipsChecked("data-tips-position");
+    var alphabets = tipsChecked("data-tips-alphabet");
+    var language = qs("[data-tips-language]").value.trim() ||
+      qs("[data-tips-settings-language]").value.trim();
+    button.disabled = true;
+    button.textContent = "Сбор…";
+    result.textContent = "Сбор выполняется…";
+    try {
+      var payload = await api("/api/workspace/collect", {
+        method: "POST",
+        body: formData({
+          kind: "suggestions",
+          text: phrases.join("\n"),
+          engine: collectContext.engine,
+          region: qs("[data-tips-region]").value.trim(),
+          domain: qs("[data-tips-domain]").value,
+          language: language,
+          device: qs("[data-tips-device]").value,
+          depth: parseInt(qs("[data-tips-depth]").value, 10) || 1,
+          tips_positions: positions.join(","),
+          tips_alphabets: alphabets.join(","),
+          tips_custom: qs("[data-tips-custom]").value,
+          status_id: "tips-" + Date.now()
+        })
+      });
+      var items = payload.suggestions || [];
+      result.textContent = "";
+      if (items.length) {
+        var list = el("ul", "");
+        items.forEach(function (item) { list.appendChild(el("li", "", item)); });
+        result.appendChild(list);
+      } else {
+        result.textContent = "Подсказок не найдено.";
+      }
+      setStatus("Подсказок получено: " + items.length);
+    } catch (err) {
+      result.textContent = err.message;
+      setStatus("Ошибка сбора: " + err.message, true);
+    } finally {
+      button.disabled = false;
+      button.textContent = "Собрать";
+    }
+  }
+
   async function openCollect(kind, engine) {
     collectContext = { kind: kind, engine: engine || state.engine };
+    if (kind === "suggestions") {
+      await openTips(collectContext.engine);
+      return;
+    }
     if (!collectPrefs) await loadEngineState();
     var titles = {
       suggestions: "Сбор подсказок",
@@ -1604,6 +1686,19 @@
     });
     qsa('[data-confirm="collect"]').forEach(function (button) {
       button.addEventListener("click", runCollect);
+    });
+    qsa("[data-tips-tab]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        qsa("[data-tips-tab]").forEach(function (item) {
+          item.classList.toggle("active", item === button);
+        });
+        qsa("[data-tips-panel]").forEach(function (panel) {
+          panel.hidden = panel.dataset.tipsPanel !== button.dataset.tipsTab;
+        });
+      });
+    });
+    qsa('[data-confirm="tips"]').forEach(function (button) {
+      button.addEventListener("click", runTipsCollect);
     });
     qsa('[data-cancel="collect"]').forEach(function (button) {
       button.addEventListener("click", cancelCollect);

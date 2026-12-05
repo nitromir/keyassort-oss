@@ -61,6 +61,13 @@
   .ka-compare-matrix th { position: sticky; top: 0; background: #f3f3f3; z-index: 1; }
   .ka-compare-matrix td.ka-compare-pos { width: 42px; text-align: center;
     color: #666; background: #fafafa; }
+  /* Панель частотности/метрик над таблицей: кнопки-переключатели столбцов. */
+  .ka-metrics-bar { display: flex; align-items: center; gap: 3px; flex-wrap: wrap;
+    padding: 2px 6px; border-bottom: 1px solid #d7d7d7; background: #f4f4f4; }
+  .ka-metric-btn { padding: 1px 7px; border: 1px solid #c2c2c2; border-radius: 3px;
+    background: #fbfbfb; color: #444; font: inherit; font-size: 11px; cursor: pointer; }
+  .ka-metric-btn.active { background: #dfeee4; border-color: #7aa98c;
+    color: #145c33; font-weight: 600; }
 </style>
 {% endblock %}
 {% block body_class %}workspace-body{% endblock %}
@@ -294,6 +301,8 @@
           </div>
         </div>
       </div>
+      <div class="ka-metrics-bar" data-metrics-bar="clusters" role="toolbar"
+        aria-label="Колонки частотности и метрик левой панели"></div>
       <div class="ka-table" data-table="clusters" role="tree" tabindex="0">
         <div class="ka-grid-head" data-grid-head="clusters" role="row"></div>
       </div>
@@ -367,6 +376,8 @@
           </div>
         </div>
       </div>
+      <div class="ka-metrics-bar" data-metrics-bar="results" role="toolbar"
+        aria-label="Колонки частотности и метрик правой панели"></div>
       <div class="ka-table" data-table="results" role="tree" tabindex="0">
         <div class="ka-grid-head" data-grid-head="results" role="row"></div>
       </div>
@@ -872,6 +883,76 @@
         <button type="button" class="ka-btn" data-close>Закрыть</button>
         <button type="button" class="ka-btn" data-cancel="collect" hidden>Отмена</button>
         <button type="button" class="ka-btn ka-btn-primary" data-confirm="collect">Собрать</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="tips" hidden>
+    <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-tips-title">
+      <div class="ka-dialog-head"><span id="ka-tips-title" data-tips-title>Сбор поисковых подсказок Google</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-settings">
+        <nav class="ka-settings-nav" data-tips-nav>
+          <button type="button" class="active" data-tips-tab="general">Общие</button>
+          <button type="button" data-tips-tab="region">Регион</button>
+          <button type="button" data-tips-tab="settings">Настройки</button>
+        </nav>
+        <div class="ka-settings-body">
+          <section data-tips-panel="general">
+            <fieldset>
+              <legend>Варианты перебора</legend>
+              <label class="ka-check"><input type="checkbox" data-tips-position="start"> в начале</label>
+              <label class="ka-check"><input type="checkbox" data-tips-position="space_end"> с пробелом в конце</label>
+              <label class="ka-check"><input type="checkbox" data-tips-position="no_space_end"> без пробела в конце</label>
+              <label class="ka-check"><input type="checkbox" data-tips-position="inside"> внутри фразы</label>
+            </fieldset>
+            <fieldset>
+              <legend>Использование перебора</legend>
+              <label class="ka-check"><input type="checkbox" data-tips-alphabet="digits"> Цифры</label>
+              <label class="ka-check"><input type="checkbox" data-tips-alphabet="latin"> Латиница</label>
+              <label class="ka-check"><input type="checkbox" data-tips-alphabet="cyrillic"> Кириллица</label>
+              <label class="ka-check"><input type="checkbox" data-tips-alphabet="custom"> Свой набор</label>
+            </fieldset>
+            <label>Свой набор <input type="text" data-tips-custom placeholder="Например: .,-"></label>
+            <label>Язык <input type="text" data-tips-language placeholder="ru"></label>
+            <label>Фразы <textarea data-tips-phrases rows="6" placeholder="По одной фразе в строке"></textarea></label>
+          </section>
+          <section data-tips-panel="region" hidden>
+            <label>Регион <input type="text" data-tips-region value="-1"></label>
+            <p class="ka-hint">Код региона XMLRiver; -1 — все регионы.</p>
+          </section>
+          <section data-tips-panel="settings" hidden>
+            <label>Доменная зона google.
+              <select data-tips-domain>
+                <option value="com" selected>.com</option>
+                <option value="ru">.ru</option>
+                <option value="co.uk">.co.uk</option>
+                <option value="de">.de</option>
+                <option value="fr">.fr</option>
+              </select>
+            </label>
+            <label>Язык
+              <select data-tips-settings-language>
+                <option value="ru" selected>ru</option>
+                <option value="en">en</option>
+                <option value="de">de</option>
+                <option value="fr">fr</option>
+              </select>
+            </label>
+            <label>Глубина парсинга <input type="number" min="1" max="3" data-tips-depth value="1"></label>
+            <label>Устройство
+              <select data-tips-device>
+                <option value="desktop" selected>desktop</option>
+                <option value="mobile">mobile</option>
+                <option value="tablet">tablet</option>
+              </select>
+            </label>
+          </section>
+          <div class="ka-collect-result" data-tips-result></div>
+        </div>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Закрыть</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="tips">Собрать</button>
       </div>
     </div>
   </div>

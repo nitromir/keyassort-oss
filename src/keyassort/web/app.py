@@ -23,6 +23,7 @@ import base64
 import contextlib
 import datetime
 import dataclasses
+import itertools
 import json
 import os
 import re
@@ -1072,6 +1073,68 @@ def _tab_sql(alias: str, tab_id: int | None) -> tuple[str, list[Any]]:
     return f" AND {alias}.idTab = ?", [int(tab_id)]
 
 
+#: Наборы символов перебора подсказок (п.3 аудита).
+_TIPS_ALPHABETS: dict[str, str] = {
+    "digits": "0123456789",
+    "latin": "abcdefghijklmnopqrstuvwxyz",
+    "cyrillic": "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+}
+
+#: Порядок вариантов перебора в выдаче — как в окне «Общие».
+_TIPS_POSITIONS: tuple[str, ...] = ("start", "space_end", "no_space_end", "inside")
+
+
+def _tips_variants(
+    phrase: str,
+    positions: Iterable[str] = (),
+    alphabets: Iterable[str] = (),
+    custom: str = "",
+    depth: int = 1,
+) -> list[str]:
+    """Чистая генерация вариантов перебора подсказок (3.2).
+
+    ``start`` ставит символ перед фразой (с пробелом и слитно), ``space_end``
+    и ``no_space_end`` — после, ``inside`` — между словами. Наборы: цифры,
+    латиница, кириллица и свой набор; ``depth`` — длина токена (1 — один
+    символ, 2 — пара и т.д.). Без позиций или наборов остаётся сама фраза.
+    """
+    text = str(phrase).strip()
+    if not text:
+        return []
+    position_set = set(positions or ())
+    alphabet_set = set(alphabets or ())
+    chars: list[str] = []
+    for name in ("digits", "latin", "cyrillic"):
+        if name in alphabet_set:
+            chars.extend(_TIPS_ALPHABETS[name])
+    if "custom" in alphabet_set:
+        chars.extend(ch for ch in str(custom or "") if not ch.isspace())
+    chars = list(dict.fromkeys(chars))
+    if not chars or not position_set:
+        return [text]
+    step = max(1, min(int(depth or 1), 3))
+    tokens = ["".join(item) for item in itertools.product(chars, repeat=step)]
+    words = text.split()
+    result = [text]
+    for position in _TIPS_POSITIONS:
+        if position not in position_set:
+            continue
+        for token in tokens:
+            if position == "start":
+                result.append(f"{token} {text}")
+                result.append(f"{token}{text}")
+            elif position == "space_end":
+                result.append(f"{text} {token}")
+            elif position == "no_space_end":
+                result.append(f"{text}{token}")
+            elif len(words) > 1:
+                for index in range(len(words) - 1):
+                    left = " ".join(words[: index + 1])
+                    right = " ".join(words[index + 1 :])
+                    result.append(f"{left} {token} {right}")
+    return list(dict.fromkeys(result))
+
+
 def _collect_scope_ids(
     conn: sqlite3.Connection,
     scope: str,
@@ -1518,6 +1581,27 @@ def _workspace_stats(
                 [search_system, *params],
             ).fetchone()[0]
         )
+    # «Фразы проекта»: тот же набор, что видит правая панель (листья
+    # ResTable активной вкладки результатов). Числитель и знаменатель из
+    # одного набора — X не может превысить Y (баг 13 845 из 12 039).
+    results_tab = _resolve_tab_id(conn, "results", None)
+    project_scope, project_params = _tab_sql("r", results_tab)
+    project_phrases = int(
+        conn.execute(
+            "SELECT count(*) FROM ResTable r WHERE r.isGroup = 0 "
+            "AND r.Disabled = 0" + project_scope,
+            project_params,
+        ).fetchone()[0]
+    )
+    project_collected = int(
+        conn.execute(
+            "SELECT count(DISTINCT s.id_phrase) FROM SprUrls s "
+            "JOIN ResTable r ON r.PhraseID = s.id_phrase "
+            "WHERE r.isGroup = 0 AND r.Disabled = 0 AND s.SearchSystem = ?"
+            + project_scope,
+            [search_system, *project_params],
+        ).fetchone()[0]
+    )
     total = int(conn.execute("SELECT count(*) FROM Phrases").fetchone()[0])
     total_collected = int(
         conn.execute(
@@ -1528,9 +1612,12 @@ def _workspace_stats(
     )
     return {
         "phrases": phrases,
-        "collected": collected,
+        # Страховка инварианта X <= Y: счётчик не врёт больше знаменателя.
+        "collected": min(collected, phrases),
         "total": total,
-        "total_collected": total_collected,
+        "total_collected": min(total_collected, total),
+        "project_phrases": project_phrases,
+        "project_collected": min(project_collected, project_phrases),
     }
 
 
@@ -4309,6 +4396,10 @@ def create_app(
         tab_id: int | None = Form(None),
         group_id: int = Form(0),
         status_id: str = Form(""),
+        tips_positions: str = Form(""),
+        tips_alphabets: str = Form(""),
+        tips_custom: str = Form(""),
+        depth: int = Form(1),
     ):
         """Collect suggestions, Wordstat frequency or SERP through XMLRiver.
 
@@ -4378,6 +4469,10 @@ def create_app(
                 language=language,
                 device=device,
                 status_id=status_id,
+                tips_positions=tips_positions,
+                tips_alphabets=tips_alphabets,
+                tips_custom=tips_custom,
+                depth=depth,
                 app=request.app,
             )
         except WebError as exc:
@@ -4424,6 +4519,10 @@ def create_app(
         language: str,
         device: str,
         status_id: str,
+        tips_positions: str = "",
+        tips_alphabets: str = "",
+        tips_custom: str = "",
+        depth: int = 1,
         app: FastAPI,
     ) -> dict[str, Any]:
         """Body of the collection endpoint, split out for the 3.3 status hook."""
@@ -4458,7 +4557,12 @@ def create_app(
                 text_rows = [
                     (phrase_id, scoped_texts.get(phrase_id, "")) for phrase_id in scoped
                 ]
-            if not text_rows and seed:
+            if kind == "suggestions" and seed:
+                # Окно подсказок присылает поле фраз: по одной в строке.
+                typed = [line.strip() for line in seed.splitlines() if line.strip()]
+                if typed:
+                    text_rows = [(0, line) for line in dict.fromkeys(typed)]
+            elif not text_rows and seed:
                 text_rows = [(0, seed)]
             if not text_rows:
                 raise WebError("Не выбраны фразы для сбора", 400)
@@ -4564,8 +4668,39 @@ def create_app(
                 "region": region_value or None,
                 "language": language.strip() or None,
             }
-            if kind in ("suggestions", "questions"):
-                variants = ("",) if kind == "suggestions" else (
+            if kind == "suggestions":
+                # Перебор строит чистая функция из параметров окна (3.2);
+                # коллектор получает готовые запросы как суффиксы к пустому seed.
+                positions = [
+                    item.strip() for item in tips_positions.split(",") if item.strip()
+                ]
+                alphabets = [
+                    item.strip() for item in tips_alphabets.split(",") if item.strip()
+                ]
+                queries: list[str] = []
+                for _phrase_id, phrase_text in text_rows[:20]:
+                    queries.extend(
+                        _tips_variants(
+                            phrase_text, positions, alphabets, tips_custom, depth
+                        )
+                    )
+                suggestions = collector.collect_suggestions(
+                    "",
+                    engine_name,
+                    variants=list(dict.fromkeys(queries)),
+                    domain=domain.strip() or None,
+                    device=device.strip() or None,
+                    progress=progress,
+                    **options,
+                )
+                payload: dict[str, Any] = {
+                    "kind": kind,
+                    "engine": engine_name,
+                    "phrases": len(text_rows),
+                    "suggestions": list(dict.fromkeys(suggestions))[:500],
+                }
+            elif kind == "questions":
+                variants = (
                     "", " как", " что", " почему", " где", " когда", " сколько", " какой",
                 )
                 suggestions: list[str] = []
@@ -4579,7 +4714,7 @@ def create_app(
                         )
                     )
                     progress(index, min(len(text_rows), 20), phrase_text)
-                payload: dict[str, Any] = {
+                payload = {
                     "kind": kind,
                     "engine": engine_name,
                     "phrases": len(text_rows),

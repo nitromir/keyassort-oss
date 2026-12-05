@@ -82,6 +82,14 @@ def _patch_wordstat(monkeypatch: pytest.MonkeyPatch) -> None:
             {},
         ),
     )
+    # «Что собирать?»: состав статистики расширяет сбор видами phrase/exact.
+    monkeypatch.setattr(
+        web_app.XmlRiverCollector,
+        "collect_wordstat_frequencies",
+        lambda self, phrases, kinds=("base",), **kwargs: {
+            phrase: {kind: 7 for kind in kinds} for phrase in phrases
+        },
+    )
 
 
 def _seed_google_rows(path: Path, phrase_id: int, urls: list[str]) -> None:
@@ -142,7 +150,7 @@ def _modal(body: str, name: str) -> str:
 
 
 def test_collect_place_markup_has_three_scopes_and_modes(client: TestClient) -> None:
-    """Радио Левая/Правая/Обе + у каждого свой селект режима, Продолжить/Отмена."""
+    """Радио Левая/Правая/Обе; режим у каждой стороны (4 как в оракуле)."""
     body = client.get("/").text
     modal = _modal(body, "collect-place")
     assert "Где собирать?" in modal
@@ -153,11 +161,14 @@ def test_collect_place_markup_has_three_scopes_and_modes(client: TestClient) -> 
     ):
         assert f'value="{scope}"' in modal
         assert label in modal
-    assert modal.count("Дособрать") == 3
-    assert modal.count("Пересобрать отмеченное") == 3
+    # Оракул: TypeOfDataCollection = Collect/CollectNew/CollectAdd/CollectChecked.
+    assert modal.count("Собирать новые") == 2
+    assert modal.count("Добавить к собранному") == 2
+    assert modal.count("Пересобрать отмеченное") == 2
+    assert modal.count("Собирать отмеченное") == 2
     assert 'data-collect-place-mode="left"' in modal
     assert 'data-collect-place-mode="right"' in modal
-    assert 'data-collect-place-mode="both"' in modal
+    assert 'data-collect-place-mode="both"' not in modal
     assert 'data-confirm="collect-place"' in modal
     assert "Продолжить" in modal
     assert "Отмена" in modal

@@ -590,6 +590,8 @@ class XmlRiverCollector:
         threads: int = 1,
         skip: set[str] | None = None,
         progress: Callable[[int, int, str], None] | None = None,
+        errors: list[tuple[str, Exception]] | None = None,
+        delay: float = 0.0,
     ) -> dict[str, list[str]]:
         """Return ``{phrase: [url, ...]}`` for the requested engine.
 
@@ -611,6 +613,9 @@ class XmlRiverCollector:
             threads: Concurrent requests; 1 keeps the original sequential loop.
             skip: Phrases already collected by a previous run.
             progress: Called as ``(done, total, phrase)`` after each phrase.
+            errors: Optional sink for per-phrase failures; when given, one
+                failing phrase no longer aborts the whole run.
+            delay: Pause in seconds between phrases (oracle ``DelayTrys``).
         """
         engine_name = self._engine(engine)
         wanted = max(1, int(top_n))
@@ -624,6 +629,9 @@ class XmlRiverCollector:
         todo = [phrase for phrase in selected if phrase not in skipped]
 
         def worker(phrase: str) -> list[str]:
+            if delay and delay > 0:
+                # Оракул DelayTrys: пауза между запросами к поисковику.
+                time.sleep(float(delay))
             urls: list[str] = []
             for index in range(page_count):
                 if self._cancelled.is_set():
@@ -645,7 +653,7 @@ class XmlRiverCollector:
                     break
             return urls[:wanted]
 
-        return dict(self._run(todo, worker, threads, progress))
+        return dict(self._run(todo, worker, threads, progress, errors))
 
     def collect_wordstat(
         self, phrases: Iterable[str], *args: Any, **kwargs: Any
@@ -1057,13 +1065,29 @@ class XmlRiverCollector:
         worker: Callable[[str], Any],
         threads: int,
         progress: Callable[[int, int, str], None] | None,
+        errors: list[tuple[str, Exception]] | None = None,
     ) -> list[tuple[str, Any]]:
+        """Run ``worker`` over ``todo``.
+
+        When ``errors`` is provided, a failing phrase is recorded there and the
+        run continues (the oracle counts errors instead of aborting the whole
+        collection).  Without it exceptions propagate as before.
+        """
         results: dict[str, Any] = {}
+
+        def handle(phrase: str) -> None:
+            try:
+                results[phrase] = worker(phrase)
+            except Exception as exc:  # noqa: BLE001 - режим счётчика ошибок
+                if errors is None:
+                    raise
+                errors.append((phrase, exc))
+
         if threads <= 1:
             for index, phrase in enumerate(todo, start=1):
                 if self._cancelled.is_set():
                     break
-                results[phrase] = worker(phrase)
+                handle(phrase)
                 if progress is not None:
                     progress(index, len(todo), phrase)
             return [(phrase, results[phrase]) for phrase in todo if phrase in results]
@@ -1077,7 +1101,13 @@ class XmlRiverCollector:
                 futures = {pool.submit(worker, phrase): phrase for phrase in chunk}
                 for future in as_completed(futures):
                     phrase = futures[future]
-                    results[phrase] = future.result()
+                    if errors is None:
+                        results[phrase] = future.result()
+                    else:
+                        try:
+                            results[phrase] = future.result()
+                        except Exception as exc:  # noqa: BLE001
+                            errors.append((phrase, exc))
                     if progress is not None:
                         progress(len(results), len(todo), phrase)
         return [(phrase, results[phrase]) for phrase in todo if phrase in results]

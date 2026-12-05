@@ -242,6 +242,67 @@ def test_find_duplicates_general_and_exact(project: KapProject) -> None:
         tools.find_duplicates("general", scope="middle")
 
 
+def test_find_duplicates_tab_filter(project: KapProject) -> None:
+    """«Текущая вкладка»: дубли ищутся только среди фраз выбранной вкладки."""
+
+    def _insert(text: str, tab: int, sort: int, visible: int = 1) -> int:
+        return int(
+            project.connection.execute(
+                "INSERT INTO Phrases (Phrase, Cluster, Visible, Marker, idTab, SortOrder) "
+                "VALUES (?, -1, ?, 0, ?, ?)",
+                (crypto.encrypt(text), visible, tab, sort),
+            ).lastrowid
+        )
+
+    left = [_insert("аренда склада москва", 1, 1), _insert("аренда склада москва", 1, 2)]
+    stray = _insert("аренда склада москва", 2, 3)
+    tools = CleaningTools(project)
+
+    everyone = next(g for g in tools.find_duplicates("general") if left[0] in g)
+    assert set(everyone) == {*left, stray}
+
+    tab1 = next(g for g in tools.find_duplicates("general", tab_id=1) if left[0] in g)
+    assert set(tab1) == set(left)
+    assert not any(stray in g for g in tools.find_duplicates("general", tab_id=2))
+
+    # scope=clusters фильтрует по p.idTab
+    clusters = tools.find_duplicates("general", scope="clusters", tab_id=1)
+    assert any(set(left) <= set(g) for g in clusters)
+    assert not any(stray in g for g in clusters)
+
+    # scope=results фильтрует по ResTable.idTab
+    group_id = int(
+        project.connection.execute(
+            "INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, "
+            "BackColor, Disabled, SortOrder, idUrlSite, idTab, Comment) "
+            "VALUES (0, 1, ?, ?, 0, -1, 0, 1, -1, 1, '')",
+            (crypto.encrypt("serp"), crypto.encrypt("serp")),
+        ).lastrowid
+    )
+
+    def _leaf(text: str, tab: int, sort: int) -> int:
+        phrase_id = _insert(text, tab, sort, visible=0)
+        project.connection.execute(
+            "INSERT INTO ResTable (parentID, isGroup, NameGroup, Phrase, PhraseID, "
+            "BackColor, Disabled, SortOrder, idUrlSite, idTab, Comment) "
+            "VALUES (?, 0, '', ?, ?, -1, 0, ?, -1, ?, '')",
+            (group_id, crypto.encrypt(text), phrase_id, sort, tab),
+        )
+        return phrase_id
+
+    res = [
+        _leaf("доставка грузов спб", 1, 11),
+        _leaf("доставка грузов спб", 1, 12),
+        _leaf("доставка грузов спб", 2, 13),
+    ]
+    results = tools.find_duplicates("general", scope="results")
+    assert any(set(res) <= set(g) for g in results)
+
+    results_tab1 = tools.find_duplicates("general", scope="results", tab_id=1)
+    assert any(set(res[:2]) <= set(g) for g in results_tab1)
+    assert not any(res[2] in g for g in results_tab1)
+
+
 def test_mark_duplicates_marker_and_restore(project: KapProject) -> None:
     """Reference "Умная отметка": Marker=1 on every member except the kept
     one; the duplicates stay visible (Disabled is not touched)."""

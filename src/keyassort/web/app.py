@@ -43,7 +43,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from keyassort import KapError, crypto, db, formats
 from keyassort import autocheck, importer, notices, serp, settingsdb
 from keyassort.cleaning import CleaningTools
-from keyassort.clustering import DEFAULT_MULTI_STRENGTH, ClusterEngine, apply_clusters
+from keyassort.clustering import ClusterEngine, apply_clusters
 from keyassort.collect import (
     CollectError,
     CollectionSettings,
@@ -78,7 +78,6 @@ CLUSTER_MODES = ("soft", "middle", "hard")
 SETTINGS_KEYS = {
     "mode": "OSS.ClusteringMode",
     "strength": "OSS.ClusteringStrength",
-    "multi_strength": "OSS.ClusteringMultiStrength",
     "top_n": "OSS.TopN",
     "migration": "OSS.Migration",
     "site_clustering": "OSS.ClusteringSite",
@@ -93,11 +92,12 @@ SETTINGS_KEYS = {
     "custom_urls": "OSS.ClusteringCustomUrls",
 }
 SETTINGS_DEFAULTS: dict[str, Any] = {
-    "mode": "hard",
+    # Оракул: диалог «Настройки кластеризации» открывается на Soft + миграция
+    # снята (frmClusteringSettings, KeyAssort.decompiled.cs:18952-18956).
+    "mode": "soft",
     "strength": 2,
-    "multi_strength": DEFAULT_MULTI_STRENGTH,
     "top_n": 20,
-    "migration": True,
+    "migration": False,
     "site_clustering": False,
     "extend_semantic": False,
     "use_markers": False,
@@ -112,7 +112,7 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
 SETTINGS_BOOL_KEYS = tuple(
     key
     for key in SETTINGS_KEYS
-    if key not in ("mode", "strength", "multi_strength", "top_n", "custom_urls")
+    if key not in ("mode", "strength", "top_n", "custom_urls")
 )
 
 #: 3.1 verdict: the oracle keeps the active engine only in the static
@@ -2149,7 +2149,7 @@ def _read_settings(project: KapProject) -> dict[str, Any]:
     mode = stored.get(SETTINGS_KEYS["mode"], "")
     if mode in CLUSTER_MODES:
         values["mode"] = mode
-    for field in ("strength", "multi_strength", "top_n"):
+    for field in ("strength", "top_n"):
         number = _as_int(stored.get(SETTINGS_KEYS[field]), 0)
         if number >= 1:
             values[field] = number
@@ -4346,12 +4346,15 @@ def create_app(
         scope: str = Form("all"),
         exact: int = Form(0),
         exclude: str = Form(""),
+        tabs: str = Form("all"),
+        tab_id: int = Form(0),
     ):
         with _open(request.app.state.kap_path, readonly=True) as project:
             groups = CleaningTools(project).find_duplicates(
                 "exact" if exact else "general",
                 scope=scope,
                 exclude_words=exclude or None,
+                tab_id=int(tab_id) if tabs == "current" and int(tab_id) > 0 else None,
             )
             flat = [phrase_id for group in groups for phrase_id in group]
             texts = _phrase_texts(project, flat)
@@ -4544,6 +4547,15 @@ def create_app(
         group_ids_left: str = Form(""),
         group_ids_right: str = Form(""),
         ws_fields: str = Form(""),
+        ws_depth: int = Form(0),
+        ws_deep_freq: int = Form(1),
+        ws_freq_min: int = Form(0),
+        ws_freq_max: int = Form(0),
+        ws_all_parsed: int = Form(0),
+        ws_column: str = Form("left"),
+        ws_pages: int = Form(1),
+        serp_retries: int = Form(2),
+        serp_delay: float = Form(0.0),
         status_id: str = Form(""),
         tips_positions: str = Form(""),
         tips_alphabets: str = Form(""),
@@ -4629,6 +4641,15 @@ def create_app(
                 group_id=int(group_id or 0),
                 group_ids=marked_groups,
                 ws_fields=ws_fields,
+                ws_depth=ws_depth,
+                ws_deep_freq=ws_deep_freq,
+                ws_freq_min=ws_freq_min,
+                ws_freq_max=ws_freq_max,
+                ws_all_parsed=ws_all_parsed,
+                ws_column=ws_column,
+                ws_pages=ws_pages,
+                serp_retries=serp_retries,
+                serp_delay=serp_delay,
                 top_n=top_n,
                 region=region,
                 domain=domain,
@@ -4682,6 +4703,15 @@ def create_app(
         group_id: int,
         group_ids: Mapping[str, Sequence[int]],
         ws_fields: str,
+        ws_depth: int,
+        ws_deep_freq: int,
+        ws_freq_min: int,
+        ws_freq_max: int,
+        ws_all_parsed: int,
+        ws_column: str,
+        ws_pages: int,
+        serp_retries: int,
+        serp_delay: float,
         top_n: int | None,
         region: str | None,
         domain: str,
@@ -4825,7 +4855,10 @@ def create_app(
                     400,
                 )
             collector = XmlRiverCollector(
-                url, user=user or None, key=key or None
+                url,
+                user=user or None,
+                key=key or None,
+                retries=max(0, min(int(serp_retries or 0), 10)),
             )
 
             def progress(done: int, total: int, phrase: str) -> None:
@@ -4895,19 +4928,64 @@ def create_app(
                     "suggestions": list(dict.fromkeys(suggestions))[:500],
                 }
             elif kind == "wordstat":
+                # «Что собирать?»: мультивыбор состава -> виды запросов Wordstat.
+                # ws -> base, ws_quote -> phrase, ws_excl/ws_excl_quote -> exact.
+                _WS_KIND = {
+                    "ws": "base",
+                    "ws_quote": "phrase",
+                    "ws_excl": "exact",
+                    "ws_excl_quote": "exact",
+                    "search_volume": "base",
+                    "competition": "base",
+                    "cpc": "base",
+                }
+                picked = [
+                    item.strip()
+                    for item in ws_fields.split(",")
+                    if item.strip() in _WS_KIND
+                ]
+                kinds: list[str] = []
+                for item in picked:
+                    mapped = _WS_KIND[item]
+                    if mapped not in kinds:
+                        kinds.append(mapped)
+                if not kinds:
+                    kinds = ["base"]
+                # Wordstat-методы принимают только region (не language).
+                ws_options = {"region": region_value or None}
                 frequencies, edges = collector.collect_wordstat_with_edges(
                     text_rows[0][1] if len(text_rows) == 1 else [t for _i, t in text_rows],
+                    depth=max(0, min(int(ws_depth or 0), 5)),
+                    device=device.strip() or None,
+                    freq_min=int(ws_freq_min) if int(ws_freq_min or 0) > 0 else None,
+                    freq_max=int(ws_freq_max) if int(ws_freq_max or 0) > 0 else None,
+                    column=(ws_column or "left").strip().lower(),
+                    pages=max(1, min(int(ws_pages or 1), 40)),
                     progress=progress,
-                    **options,
+                    **ws_options,
                 )
+                extra: dict[str, dict[str, int]] = {}
+                if any(item != "base" for item in kinds):
+                    extra = collector.collect_wordstat_frequencies(
+                        [t for _i, t in text_rows],
+                        kinds=kinds,
+                        progress=progress,
+                        device=device.strip() or None,
+                        **ws_options,
+                    )
                 writer = CollectionWriter(project)
                 updated = 0
                 for phrase_id, phrase_text in text_rows:
-                    if phrase_text not in frequencies:
+                    values: dict[str, int] = {"base": frequencies.get(phrase_text, 0)}
+                    for item in kinds:
+                        if item == "base":
+                            continue
+                        got = extra.get(phrase_text, {}).get(item)
+                        if got is not None:
+                            values[item] = int(got)
+                    if not values:
                         continue
-                    writer.write_frequencies(
-                        phrase_text, {"base": frequencies[phrase_text]}
-                    )
+                    writer.write_frequencies(phrase_text, values)
                     updated += 1
                 for seed_text, children in edges.items():
                     writer.write_wordstat_edges(seed_text, children)
@@ -4918,12 +4996,13 @@ def create_app(
                     "updated": updated,
                     "frequencies": frequencies,
                     # «Что собирать?»: состав статистики из диалога (мультивыбор).
-                    "ws_fields": [
-                        item.strip() for item in ws_fields.split(",") if item.strip()
-                    ],
+                    "ws_fields": picked,
+                    "ws_kinds": kinds,
                     "edges": {seed_text: len(items) for seed_text, items in edges.items()},
                 }
             else:
+                # Оракул считает ошибки по фразам, не валя весь прогон.
+                collect_errors: list[tuple[str, Exception]] = []
                 serp_data = collector.collect_serp(
                     [t for _i, t in targets],
                     engine=engine_name,
@@ -4931,6 +5010,8 @@ def create_app(
                     domain=domain.strip() or None,
                     device=device.strip() or None,
                     progress=progress,
+                    errors=collect_errors,
+                    delay=max(0.0, min(float(serp_delay or 0.0), 60.0)),
                     **options,
                 )
                 store = SerpRepository(project)
@@ -4955,9 +5036,12 @@ def create_app(
                     "requested": len(text_rows),
                     "collected": collected,
                     "skipped": skipped,
-                    # Успешный прогон = 0 ошибок; сбой уходит в 502 целиком,
-                    # поэтому счётчик никогда не выводится из total.
-                    "errors": 0,
+                    # Счётчик ошибок — реальные сбои по фразам (оракул).
+                    "errors": len(collect_errors),
+                    "failed": [phrase for phrase, _exc in collect_errors][:50],
+                    "error_text": (
+                        _error_text(collect_errors[0][1]) if collect_errors else ""
+                    ),
                     "urls": written,
                     "urls_written": written,
                     "top_n": top_value,
@@ -4996,12 +5080,11 @@ def create_app(
     @app.post("/api/workspace/cluster", dependencies=writable)
     def workspace_cluster(
         request: Request,
-        mode: str = Form("middle"),
-        strength: int = Form(3),
-        top_n: int = Form(10),
+        mode: str = Form("soft"),
+        strength: int = Form(2),
+        top_n: int = Form(20),
         engine: str = Form(""),
-        migration: str = Form("1"),
-        multi: str = Form("0"),
+        migration: str = Form("0"),
         tab_id: int | None = Form(None),
     ):
         if mode not in ("soft", "middle", "hard"):
@@ -5061,17 +5144,10 @@ def create_app(
                     )
                 }
             default_strength = max(1, int(strength))
-            multi_strength_value = max(
-                1, int(settings.get("multi_strength") or DEFAULT_MULTI_STRENGTH)
-            )
-            # Мультирежим: один запуск на несколько вкладок/наборов — берёт
-            # отдельный порог из настроек, а не силу по умолчанию.
-            strength_value = (
-                multi_strength_value
-                if str(multi).strip().lower() in ("1", "true", "yes", "on")
-                else default_strength
-            )
-            top_value = max(1, int(top_n))
+            strength_value = default_strength
+            # Оракул: «Кластеризовать по: Всем» (0) — без ограничения TOP N;
+            # берём всю собранную выдачу (100 = потолок XMLRiver-страниц).
+            top_value = int(top_n) if int(top_n or 0) > 0 else 100
             engine_obj = ClusterEngine(project)
             site = ""
             if settings.get("site_clustering"):
@@ -5141,7 +5217,6 @@ def create_app(
             "unassigned": max(0, requested - int(written["phrases"])),
             "engine": engine_name,
             "strength": strength_value,
-            "multi_strength": multi_strength_value,
             "stats": stats,
         }
 
@@ -6055,7 +6130,6 @@ def create_app(
         request: Request,
         mode: str = Form(""),
         strength: str = Form(""),
-        multi_strength: str = Form(""),
         top_n: str = Form(""),
         migration: str = Form(""),
         site_clustering: str = Form(""),
@@ -6097,16 +6171,9 @@ def create_app(
                 if mode not in CLUSTER_MODES:
                     raise WebError("Неизвестный тип кластеризации", 400)
                 strength_value = _as_int(strength, 0)
-                multi_value = _as_int(
-                    multi_strength, SETTINGS_DEFAULTS["multi_strength"]
-                )
                 top_value = _as_int(top_n, 0)
                 if strength_value < 1 or top_value < 1:
                     raise WebError("Сила и TOP N должны быть целыми числами не меньше 1", 400)
-                if multi_value < 1:
-                    raise WebError(
-                        "Сила в мультирежиме должна быть целым числом не меньше 1", 400
-                    )
 
                 def flag(value: str) -> bool:
                     return value.strip().lower() in ("1", "on", "true", "yes")
@@ -6117,7 +6184,6 @@ def create_app(
                     {
                         "mode": mode,
                         "strength": strength_value,
-                        "multi_strength": multi_value,
                         "top_n": top_value,
                         "migration": flag(migration),
                         "site_clustering": flag(site_clustering),

@@ -190,10 +190,17 @@ def test_variants_depth_and_empty_options() -> None:
 class _FakeCollector:
     calls: list[dict] = []
 
-    def __init__(self, url: str, user: str | None = None, key: str | None = None):
+    def __init__(
+        self,
+        url: str,
+        user: str | None = None,
+        key: str | None = None,
+        retries: int = 2,
+    ):
         self.url = url
         self.user = user
         self.key = key
+        self.retries = retries
 
     def collect_suggestions(self, seed: str, engine: str = "google", **kwargs):
         _FakeCollector.calls.append({"seed": seed, "engine": engine, **kwargs})

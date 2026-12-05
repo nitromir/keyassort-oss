@@ -1222,7 +1222,6 @@ def test_settings_save(client: TestClient, project_path: Path) -> None:
     assert _properties(project_path) == {
         "OSS.ClusteringMode": "hard",
         "OSS.ClusteringStrength": "5",
-        "OSS.ClusteringMultiStrength": "29",
         "OSS.TopN": "25",
         "OSS.Migration": "1",
         "OSS.ClusteringSite": "0",
@@ -2224,7 +2223,6 @@ def test_cluster_settings_ui_covers_backend_keys() -> None:
     ).read_text(encoding="utf-8")
     ui_fields = {
         "strength": "clusterStrength",
-        "multi_strength": "clusterMultiStrength",
         "mode": "clusterMode",
         "top_n": "clusterTop",
         "migration": "clusterMigration",

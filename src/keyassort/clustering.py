@@ -139,7 +139,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 __all__ = [
     "DEFAULT_ENGINE",
-    "DEFAULT_MULTI_STRENGTH",
     "ClusterEngine",
     "ClusterResult",
     "apply_clusters",
@@ -148,9 +147,6 @@ __all__ = [
 #: Engine a production clustering run uses unless the caller passes one.
 #: The oracle binds a run to the single active engine (``ParamsClast.SearchSystem``).
 DEFAULT_ENGINE = "google"
-
-#: «Сила группировки по SERP в мультирежиме» — vendor dialog default.
-DEFAULT_MULTI_STRENGTH = 29
 
 _MODES = ("soft", "middle", "hard")
 _IN_CHUNK = 500

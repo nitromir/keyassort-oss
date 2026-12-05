@@ -771,13 +771,16 @@ class CleaningTools:
         if row is None:
             raise KapError(f"stop-word list {list_id} does not exist")
 
-    def _iter_phrases(self, scope: str = "all") -> Iterator[_PhraseRec]:
+    def _iter_phrases(
+        self, scope: str = "all", tab_id: int | None = None
+    ) -> Iterator[_PhraseRec]:
         """Yield every master phrase selected by ``scope``.
 
         ``clusters`` is the left-pane working set (``Phrases.Visible = 1``),
         ``results`` is the right-pane assigned structure (a ``ResTable``
         leaf).  ``all`` is their union.  Trashed phrases (``Disabled = 1``)
-        are not shown in either pane and are skipped.
+        are not shown in either pane and are skipped.  ``tab_id`` ограничивает
+        выборку текущей вкладкой панели.
         """
         scope = _normalize_choice(scope, _SCOPES, "scope")
         sql = (
@@ -787,20 +790,35 @@ class CleaningTools:
             "AS in_results FROM Phrases p LEFT JOIN ParValueImp v ON v.ID = p.Id "
             "WHERE p.Disabled = 0"
         )
+        args: list[Any] = []
         if scope == "results":
             sql += (
                 " AND EXISTS (SELECT 1 FROM ResTable r WHERE r.isGroup = 0 "
-                "AND r.PhraseID = p.Id)"
+                "AND r.PhraseID = p.Id"
             )
+            if tab_id is not None:
+                sql += " AND r.idTab = ?"
+                args.append(int(tab_id))
+            sql += ")"
         elif scope == "clusters":
             sql += " AND p.Visible = 1"
+            if tab_id is not None:
+                sql += " AND p.idTab = ?"
+                args.append(int(tab_id))
         else:
             sql += (
                 " AND (p.Visible = 1 OR EXISTS (SELECT 1 FROM ResTable r "
                 "WHERE r.isGroup = 0 AND r.PhraseID = p.Id))"
             )
+            if tab_id is not None:
+                # фраза вкладки: левая (p.idTab) или правая (лист ResTable)
+                sql += (
+                    " AND (p.idTab = ? OR EXISTS (SELECT 1 FROM ResTable rt "
+                    "WHERE rt.isGroup = 0 AND rt.PhraseID = p.Id AND rt.idTab = ?))"
+                )
+                args.extend([int(tab_id), int(tab_id)])
         sql += " ORDER BY p.Id"
-        for row in self._conn.execute(sql):
+        for row in self._conn.execute(sql, args):
             yield _PhraseRec(
                 pid=int(row["pid"]),
                 text=crypto.decrypt_text(str(row["cipher"] or "")),
@@ -1060,6 +1078,7 @@ class CleaningTools:
         *,
         scope: str = "all",
         exclude_words: str | Iterable[str] | None = None,
+        tab_id: int | None = None,
     ) -> list[list[int]]:
         """Return groups of duplicate phrases as master ids.
 
@@ -1084,7 +1103,7 @@ class CleaningTools:
                 exclusions.update(_lemma(token) for token in _tokens(word))
         buckets: dict[Any, list[_PhraseRec]] = defaultdict(list)
         records: dict[int, _PhraseRec] = {}
-        for record in self._iter_phrases(scope):
+        for record in self._iter_phrases(scope, tab_id=tab_id):
             if mode == "exact":
                 key: Any = _normalize_text(record.text)
             else:

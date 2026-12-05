@@ -414,8 +414,6 @@
       var clustering = payload.clustering || {};
       state.settings.clusterMode = clustering.mode || state.settings.clusterMode;
       state.settings.clusterStrength = clustering.strength || state.settings.clusterStrength;
-      state.settings.clusterMultiStrength =
-        clustering.multi_strength || state.settings.clusterMultiStrength || 29;
       state.settings.clusterTop = clustering.top_n || state.settings.clusterTop;
       state.settings.clusterMigration = clustering.migration !== false;
       state.settings.clusterSite = !!clustering.site_clustering;
@@ -432,10 +430,6 @@
       // the stored project value so the clustering dialog opens with it.
       var spinner = qs("[data-strength-spinner]");
       if (spinner) spinner.value = String(state.settings.clusterStrength);
-      var multiInput = qs("[data-cluster-multi-strength]");
-      if (multiInput) {
-        multiInput.value = String(state.settings.clusterMultiStrength);
-      }
       var props = payload.properties || {};
       state.settings.relevantPage = props.URLRelevantPage || state.settings.relevantPage;
       state.settings.xmlriverUrl = props["OSS.XmlRiverUrl"] || state.settings.xmlriverUrl;
@@ -521,7 +515,6 @@
         body: formData({
           mode: state.settings.clusterMode,
           strength: state.settings.clusterStrength,
-          multi_strength: state.settings.clusterMultiStrength,
           top_n: state.settings.clusterTop,
           migration: state.settings.clusterMigration ? "1" : "0",
           site_clustering: state.settings.clusterSite ? "1" : "0",
@@ -805,14 +798,22 @@
   function runCollectPlace() {
     var scopeNode = qs('input[name="collect-place-scope"]:checked');
     var scope = scopeNode ? scopeNode.value : "left";
-    var modeNode = qs('[data-collect-place-mode="' + scope + '"]');
     var groups = markedGroupIds();
     var placeGroups = { clusters: [], results: [] };
     if (scope !== "right") placeGroups.clusters = groups.clusters;
     if (scope !== "left") placeGroups.results = groups.results;
+    // Оракул: режим выбирается отдельно для левой и правой вкладки,
+    // «Обе вкладки» — объединение двух выбранных режимов.
+    function placeMode(side) {
+      var node = qs('[data-collect-place-mode="' + side + '"]');
+      return node ? node.value : "do";
+    }
+    var mode = scope === "both"
+      ? (placeMode("left") === "do" && placeMode("right") === "do" ? "do" : "add")
+      : placeMode(scope);
     collectContext.direct = true;
     collectContext.scope = scope;
-    collectContext.collectMode = modeNode ? modeNode.value : "do";
+    collectContext.collectMode = mode;
     collectContext.groupIds = placeGroups;
     collectContext.ids = selectedPhraseIdsFor(scope);
     qs('[data-modal="collect-place"]').hidden = true;
@@ -852,6 +853,11 @@
     button.disabled = true;
     button.textContent = "Сбор…";
     result.textContent = "Сбор выполняется…";
+    var wsValue = function (selector, fallback) {
+      var node = qs(selector);
+      return node && node.value !== "" ? node.value : fallback;
+    };
+    var wsRegionInput = qs("[data-ws-region]");
     try {
       var payload = await api("/api/workspace/collect", {
         method: "POST",
@@ -860,7 +866,14 @@
           ids: ids.join(","),
           engine: collectContext.engine || state.engine,
           ws_fields: fields.join(","),
-          region: collectPrefsFor(collectContext.engine).region || "",
+          ws_depth: wsValue("[data-ws-depth]", "0"),
+          ws_pages: wsValue("[data-ws-pages]", "1"),
+          ws_freq_min: wsValue("[data-ws-freq-min]", "0"),
+          ws_freq_max: wsValue("[data-ws-freq-max]", "0"),
+          ws_column: wsValue("[data-ws-column]", "left"),
+          ws_all_parsed: qs("[data-ws-all-parsed]") && qs("[data-ws-all-parsed]").checked ? "1" : "0",
+          device: wsValue("[data-ws-device]", "all"),
+          region: (wsRegionInput && wsRegionInput.value) || collectPrefsFor(collectContext.engine).region || "",
           status_id: "ws-" + Date.now()
         })
       });
@@ -891,6 +904,10 @@
     if (top) top.value = String(prefs.top_n || state.settings.collectTop || 10);
     if (length) length.value = String(state.settings.serpLength || 200);
     if (language) language.value = state.settings.serpLanguage || "com";
+    var retries = qs("[data-serp-retries]");
+    var delay = qs("[data-serp-delay]");
+    if (retries) retries.value = String(state.settings.serpRetries != null ? state.settings.serpRetries : 2);
+    if (delay) delay.value = String(state.settings.serpDelay != null ? state.settings.serpDelay : 0);
     var picker = qs("[data-region-picker]");
     if (picker) picker.hidden = true;
     KA.openModal("serp-settings");
@@ -915,6 +932,10 @@
     state.settings.collectRegion = region;
     state.settings.serpLength = parseInt(qs("[data-serp-length]").value, 10) || 200;
     state.settings.serpLanguage = qs("[data-serp-language]").value.trim() || "com";
+    var retriesNode = qs("[data-serp-retries]");
+    var delayNode = qs("[data-serp-delay]");
+    state.settings.serpRetries = retriesNode ? parseInt(retriesNode.value, 10) || 0 : 2;
+    state.settings.serpDelay = delayNode ? parseFloat(delayNode.value) || 0 : 0;
     if (collectPrefs) collectPrefs[engine] = { top_n: top, region: region };
     KA.saveSettings();
     qs('[data-modal="serp-settings"]').hidden = true;
@@ -983,6 +1004,8 @@
           region: regionValue,
           domain: state.settings.collectDomain || "",
           device: state.settings.collectDevice || "",
+          serp_retries: String(state.settings.serpRetries != null ? state.settings.serpRetries : 2),
+          serp_delay: String(state.settings.serpDelay != null ? state.settings.serpDelay : 0),
           status_id: statusId
         })
       });
@@ -1593,6 +1616,7 @@
         body: formData({
           scope: qs("[data-duplicates-scope]").value,
           tabs: tabs ? tabs.value : "all",
+          tab_id: KA.currentTabId ? String(KA.currentTabId() || 0) : "0",
           exact: wordform && wordform.value === "exact" ? 1 : 0,
           exclude: qs("[data-duplicates-exclude]").value
         })
@@ -2131,8 +2155,8 @@
       body: formData({
         mode: select ? select.value : (s.clusterMode || "hard"),
         strength: strength ? strength.value : s.clusterStrength,
-        multi_strength: s.clusterMultiStrength,
-        top_n: top ? top.value : s.clusterTop,
+        // «Всем» (0) — разовый режим прогона, в Properties пишем прошлый TOP.
+        top_n: top && Number(top.value) > 0 ? top.value : (s.clusterTop || 20),
         migration: s.clusterMigration ? "1" : "0",
         site_clustering: s.clusterSite ? "1" : "0",
         extend_semantic: s.clusterExtendSemantic ? "1" : "0",
@@ -2155,14 +2179,6 @@
         if (input.checked && select) select.value = input.value;
       });
     });
-    var multi = qs("[data-cluster-multi-strength]");
-    if (multi) {
-      multi.addEventListener("change", function () {
-        state.settings.clusterMultiStrength = Number(multi.value) || 29;
-        KA.saveSettings();
-        persistClusterSettings();
-      });
-    }
     var overlay = qs('[data-modal="cluster"]');
     var confirm = overlay ? qs('[data-confirm="cluster"]', overlay) : null;
     if (confirm) {
@@ -2171,18 +2187,12 @@
         var checked = qs("[data-cluster-mode-group] input:checked");
         var select = clusterModeSelect();
         if (checked && select) select.value = checked.value;
-        var field = qs("[data-cluster-multi-strength]");
-        if (field) state.settings.clusterMultiStrength = Number(field.value) || 29;
         KA.saveSettings();
       }, true);
     }
     qsa('[data-action="cluster"]').forEach(function (button) {
       button.addEventListener("click", function () {
         setTimeout(syncClusterModeRadios, 0);
-        var field = qs("[data-cluster-multi-strength]");
-        if (field) {
-          field.value = String(state.settings.clusterMultiStrength || 29);
-        }
       });
     });
   }
@@ -2309,9 +2319,7 @@
     }
     var stopwordsFilter = qs("[data-stopwords-filter]");
     if (stopwordsFilter) stopwordsFilter.addEventListener("input", renderStopwordsWords);
-    qsa("[data-stopwords-add]").forEach(function (button) {
-      button.addEventListener("click", addStopwordField);
-    });
+    // ka: add через Enter в поле ввода (кнопки «Добавить» в оракуле нет)
     var stopwordsNew = qs("[data-stopwords-new]");
     if (stopwordsNew) {
       stopwordsNew.addEventListener("keydown", function (event) {

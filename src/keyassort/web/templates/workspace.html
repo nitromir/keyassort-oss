@@ -824,19 +824,21 @@
     <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-compare-title">
       <div class="ka-dialog-head"><span id="ka-compare-title">Сравнение ТОП-ов</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
+        <div class="ka-row-inline">
+          <div class="ka-topics-engines" role="tablist" aria-label="Поисковая система">
+            <button type="button" class="ka-topics-engine" data-compare-engine="yandex" role="tab">Yandex</button>
+            <button type="button" class="ka-topics-engine active" data-compare-engine="google" role="tab">Google</button>
+          </div>
+          <label>Глубина топа:
+            <select data-compare-depth>
+              <option value="10" selected>TOP 10</option>
+              <option value="20">TOP 20</option>
+              <option value="50">TOP 50</option>
+              <option value="100">TOP 100</option>
+            </select>
+          </label>
+        </div>
         <p class="ka-hint" data-compare-hint></p>
-        <p class="ka-hint">Источники сравнения:
-          <label><input type="checkbox" data-compare-source value="google" checked> Google</label>
-          <label><input type="checkbox" data-compare-source value="yandex"> Yandex</label>
-        </p>
-        <p class="ka-hint">Глубина топа:
-          <select data-compare-depth>
-            <option value="10" selected>TOP 10</option>
-            <option value="20">TOP 20</option>
-            <option value="50">TOP 50</option>
-            <option value="100">TOP 100</option>
-          </select>
-        </p>
         <div class="ka-compare-grid" data-compare-grid></div>
       </div>
       <div class="ka-dialog-foot">
@@ -870,6 +872,7 @@
             <option value="rebuild">Пересобрать отмеченное</option>
             <option value="checked">Собирать отмеченное</option>
           </select>
+          <span class="ka-hint" data-collect-counters="left"></span>
         </div>
         <div class="ka-place-row">
           <label class="ka-check"><input type="radio" name="collect-place-scope" value="right" data-collect-place-scope> Правая вкладка</label>
@@ -879,6 +882,7 @@
             <option value="rebuild">Пересобрать отмеченное</option>
             <option value="checked">Собирать отмеченное</option>
           </select>
+          <span class="ka-hint" data-collect-counters="right"></span>
         </div>
         <div class="ka-place-row">
           <label class="ka-check"><input type="radio" name="collect-place-scope" value="both" data-collect-place-scope> Обе вкладки</label>
@@ -1471,28 +1475,12 @@
     </div>
   </div>
 
-  <div class="ka-overlay" data-modal="positions-place" hidden>
-    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-positions-place-title">
-      <div class="ka-dialog-head"><span id="ka-positions-place-title">Где собирать?</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
-      <div class="ka-dialog-body">
-        <p class="ka-hint">Выберите, для каких фраз проверять позиции.</p>
-        <label class="ka-check"><input type="radio" name="positions-place-scope" value="tab" data-positions-place-scope checked> Текущая вкладка</label>
-        <label class="ka-check"><input type="radio" name="positions-place-scope" value="set" data-positions-place-scope> Текущий набор</label>
-        <label class="ka-check"><input type="radio" name="positions-place-scope" value="all" data-positions-place-scope> Все вкладки</label>
-        <p class="ka-hint" data-positions-place-hint></p>
-      </div>
-      <div class="ka-dialog-foot">
-        <button type="button" class="ka-btn" data-close>Отмена</button>
-        <button type="button" class="ka-btn ka-btn-primary" data-confirm="positions-place">Продолжить</button>
-      </div>
-    </div>
-  </div>
-
   <div class="ka-overlay" data-modal="positions-check" hidden>
     <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-positions-check-title">
       <div class="ka-dialog-head"><span id="ka-positions-check-title">Проверка позиций</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
-        <label>Столбцы <select data-positions-column-select multiple size="4"></select></label>
+        <p class="ka-hint">Столбцы позиций:</p>
+        <div data-positions-column-list></div>
         <p class="ka-hint" data-positions-check-scope></p>
         <div class="ka-hint" data-positions-instruction hidden>
           <p><strong>В проекте нет столбцов позиций.</strong></p>
@@ -1508,7 +1496,7 @@
         <p class="ka-hint" data-positions-result></p>
       </div>
       <div class="ka-dialog-foot">
-        <button type="button" class="ka-btn" data-positions-check-run>Проверить</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-positions-check-run>Старт</button>
         <button type="button" class="ka-btn" data-close>Закрыть</button>
       </div>
     </div>

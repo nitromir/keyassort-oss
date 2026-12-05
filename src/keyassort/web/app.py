@@ -3710,19 +3710,18 @@ def create_app(
                         "cells": cells,
                     }
                 )
-            # Одинаковый домен — один цвет во всех строках/столбцах.
-            hosts: dict[str, list[dict[str, Any]]] = {}
+            # DictColors оракула: один URL — один цвет во всей матрице.
+            # Назначение идёт по порядку первого появления URL и не зависит
+            # от хоста; палитра ограничена 62 цветами.
+            url_colors: dict[str, int] = {}
             for column in columns:
                 for cell in column["cells"]:
-                    if cell["host"]:
-                        hosts.setdefault(cell["host"], []).append(cell)
-            palette_index = 0
-            for matched in hosts.values():
-                if len(matched) < 2:
-                    continue
-                for cell in matched:
-                    cell["color"] = palette_index
-                palette_index += 1
+                    url = cell["url"]
+                    if not url:
+                        continue
+                    if url not in url_colors:
+                        url_colors[url] = len(url_colors) % 62
+                    cell["color"] = url_colors[url]
             return {"top_n": depth, "rows": depth, "columns": columns}
 
         chosen: list[str] = []
@@ -3991,19 +3990,21 @@ def create_app(
         column: str = Form(""),
         columns: str = Form(""),
         ids: str = Form(""),
-        scope: str = Form("left"),
+        scope: str = Form("pane"),
         tab: str = Form("clusters"),
         tab_id: int = Form(0),
     ):
         """Run a position check for the checked columns and phrase set.
 
         The reference ``frmCheckPositions`` lists every position column with a
-        checkbox and offers the left/right/both phrase scope; each column
-        carries its own engine (``PositionColumnsSettings.ParsingType``), so no
-        engine is chosen here.  ``ids`` (comma-separated) is an explicit
-        selection override («Текущий набор»); without it ``scope`` selects the
-        pane phrases, where ``pane`` limits the run to the active ``tab``
-        («Текущая вкладка») and ``both`` covers every tab («Все вкладки»).
+        checkbox and starts the run directly; the UI therefore defaults to the
+        current tab (``scope=pane``) and has no separate phrase-area step.  The
+        API still accepts ``scope``/``ids`` for callers that need another phrase
+        set.  Each column carries its own engine
+        (``PositionColumnsSettings.ParsingType``), so no engine is chosen here.
+        ``ids`` (comma-separated) is an explicit selection override; without it
+        ``scope`` selects pane phrases, where ``pane`` limits the run to the
+        active ``tab`` (``tab_id``) and ``both`` covers every tab.
         """
         names = [
             _form_text(name)
@@ -4530,6 +4531,39 @@ def create_app(
     def workspace_collect_status(request: Request, status_id: str = ""):
         """Processed/total counter of the last collection run (3.3)."""
         return _collect_status_get(request.app, status_id)
+
+    @app.get("/api/workspace/collect/counters")
+    def workspace_collect_counters(
+        request: Request,
+        engine: str = "",
+        left_tab_id: int | None = None,
+        right_tab_id: int | None = None,
+    ):
+        """Per-pane phrase and already-collected counters for «Где собирать?».
+
+        ``phrases`` is the size of the pane scope, ``collected`` is its
+        intersection with ``SerpRepository.collected_phrase_ids`` for the
+        active engine; the SQL stays in those two existing helpers.
+        """
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            conn = project.connection
+            engine_name = _normalize_engine(engine or _read_active_engine(conn))
+            collected_ids = SerpRepository(project).collected_phrase_ids(
+                engine_name, visible_only=False
+            )
+            counters: dict[str, Any] = {}
+            for side, tab, tab_id in (
+                ("left", "clusters", left_tab_id),
+                ("right", "results", right_tab_id),
+            ):
+                scope_ids = _collect_scope_ids(conn, side, tab, tab_id)
+                counters[side] = {
+                    "phrases": len(scope_ids),
+                    "collected": sum(
+                        1 for phrase_id in scope_ids if phrase_id in collected_ids
+                    ),
+                }
+        return {"engine": engine_name, **counters}
 
     @app.post("/api/workspace/collect", dependencies=writable)
     def workspace_collect(

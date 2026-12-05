@@ -169,9 +169,37 @@ def test_collect_place_markup_has_three_scopes_and_modes(client: TestClient) -> 
     assert 'data-collect-place-mode="left"' in modal
     assert 'data-collect-place-mode="right"' in modal
     assert 'data-collect-place-mode="both"' not in modal
+    assert 'data-collect-counters="left"' in modal
+    assert 'data-collect-counters="right"' in modal
     assert 'data-confirm="collect-place"' in modal
     assert "Продолжить" in modal
     assert "Отмена" in modal
+
+
+def test_collect_counters_are_per_pane_and_engine(
+    client: TestClient, kap_path: Path
+) -> None:
+    """«Фраз»/«Уже собрано» считаются отдельно для каждой стороны."""
+    _seed_google_rows(kap_path, LEFT_CLUSTER_PHRASE_IDS[0], ["https://left.example/1"])
+    _seed_google_rows(kap_path, CRM_PHRASE_IDS[0], ["https://right.example/1"])
+    with KapProject(str(kap_path), readonly=True) as project:
+        left_ids = _collect_scope_ids(project.connection, "left", "clusters", None)
+        right_ids = _collect_scope_ids(project.connection, "right", "results", None)
+
+    payload = client.get(
+        "/api/workspace/collect/counters", params={"engine": "google"}
+    ).json()
+    assert payload["engine"] == "google"
+    assert payload["left"] == {"phrases": len(left_ids), "collected": 1}
+    assert payload["right"] == {"phrases": len(right_ids), "collected": 1}
+    assert LEFT_CLUSTER_PHRASE_IDS[0] in left_ids
+    assert CRM_PHRASE_IDS[0] in right_ids
+
+    yandex = client.get(
+        "/api/workspace/collect/counters", params={"engine": "yandex"}
+    ).json()
+    assert yandex["left"]["collected"] == 0
+    assert yandex["right"]["collected"] == 0
 
 
 def test_scope_ids_walk_group_subtrees(kap_path: Path) -> None:

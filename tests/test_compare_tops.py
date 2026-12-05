@@ -169,7 +169,8 @@ def test_matrix_has_positions_as_rows_and_phrases_as_columns(
     assert _cell(third, 2) is None
 
 
-def test_matrix_highlights_matching_hosts(client, kap_path: Path) -> None:
+def test_matrix_highlights_matching_urls(client, kap_path: Path) -> None:
+    """Один URL — один цвет; одинаковый хост с разными URL различается."""
     ids = _phrase_ids(kap_path, 3)
     conn = sqlite3.connect(str(kap_path))
     try:
@@ -203,21 +204,25 @@ def test_matrix_highlights_matching_hosts(client, kap_path: Path) -> None:
 
     shared_url_1 = _cell(_column(matrix, 0), 1)
     shared_url_2 = _cell(_column(matrix, 1), 1)
-    shared_host_3 = _cell(_column(matrix, 2), 1)
-    assert shared_url_1["host"] == shared_url_2["host"] == shared_host_3["host"] == (
+    same_host_other_url = _cell(_column(matrix, 2), 1)
+    assert shared_url_1["host"] == shared_url_2["host"] == same_host_other_url["host"] == (
         "shared.example"
     )
-    assert shared_url_1["color"] == shared_url_2["color"] == shared_host_3["color"]
-    assert shared_url_1["color"] >= 0
+    # Ключ цвета — полный URL, а не хост.
+    assert shared_url_1["color"] == shared_url_2["color"] >= 0
+    assert same_host_other_url["color"] >= 0
+    assert same_host_other_url["color"] != shared_url_1["color"]
+    assert 0 <= shared_url_1["color"] < 62
 
     pair_left = _cell(_column(matrix, 0), 3)
     pair_right = _cell(_column(matrix, 1), 3)
-    assert pair_left["color"] == pair_right["color"] >= 0
+    assert pair_left["color"] >= 0
+    assert pair_left["color"] != pair_right["color"]
     assert pair_left["color"] != shared_url_1["color"]
 
-    # Уникальные домены не подсвечиваются.
-    assert _cell(_column(matrix, 0), 2)["color"] == -1
-    assert _cell(_column(matrix, 1), 2)["color"] == -1
+    # Уникальные URL тоже получают цвет из палитры DictColors.
+    assert _cell(_column(matrix, 0), 2)["color"] >= 0
+    assert _cell(_column(matrix, 1), 2)["color"] >= 0
 
 
 def test_depth_switch_rebuilds_matrix(client, kap_path: Path) -> None:
@@ -307,8 +312,8 @@ def test_matrix_is_present_for_each_selected_source(tmp_path: Path) -> None:
     assert _cell(_column(google, 0), 1)["url"] == "https://g.example/1"
     assert _cell(_column(yandex, 0), 1)["url"] == "https://yandex-0.example/1"
     assert _cell(_column(google, 0), 1)["color"] >= 0
-    # В яндексе у фраз разные домены — подсветки нет.
-    assert _cell(_column(yandex, 0), 1)["color"] == -1
+    # Разные URL получают цвета по URL, даже если хосты уникальны.
+    assert _cell(_column(yandex, 0), 1)["color"] >= 0
 
 
 def test_compare_dialog_markup_and_script_wiring() -> None:
@@ -320,9 +325,16 @@ def test_compare_dialog_markup_and_script_wiring() -> None:
     assert "data-compare-depth" in html
     assert '<option value="20">TOP 20</option>' in html
     assert "ka-compare-matrix" in html
+    # Две вкладки Yandex/Google вместо чекбоксов источников.
+    assert 'data-compare-engine="yandex"' in html
+    assert 'data-compare-engine="google"' in html
+    assert "ka-topics-engines" in html
+    assert "data-compare-source" not in html
 
     script = (STATIC / "workspace-tools.js").read_text(encoding="utf-8")
     assert 'KA.openModal("compare-warning")' in script
     assert '"/api/workspace/compare"' in script
     assert "data-compare-depth" in script
     assert "compareColors" in script
+    assert "data-compare-engine" in script
+    assert 'sources: "yandex,google"' in script

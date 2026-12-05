@@ -48,17 +48,24 @@ def _patch_check(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     return seen
 
 
-def test_positions_place_dialog_markup(client: TestClient) -> None:
+STATIC = Path(__file__).resolve().parents[1] / "src" / "keyassort" / "web" / "static"
+
+
+def test_positions_check_dialog_markup(client: TestClient) -> None:
     body = client.get("/").text
-    assert 'data-modal="positions-place"' in body
-    for value, label in (
-        ("tab", "Текущая вкладка"),
-        ("set", "Текущий набор"),
-        ("all", "Все вкладки"),
-    ):
-        assert f'name="positions-place-scope" value="{value}"' in body
-        assert label in body
-    assert 'data-confirm="positions-place"' in body
+    assert 'data-modal="positions-check"' in body
+    assert "data-positions-column-list" in body
+    assert "data-positions-check-run" in body
+    assert ">Старт<" in body
+    # Промежуточный шаг выбора области больше не открывается.
+    assert 'data-modal="positions-place"' not in body
+    assert "positions-place-scope" not in body
+
+    script = (STATIC / "workspace-tools.js").read_text(encoding="utf-8")
+    assert 'KA.registerAction("positions-check", openPositionsCheck)' in script
+    assert "openPositionsPlace" not in script
+    assert "data-positions-check-column" in script
+    assert 'scope: "pane"' in script
 
 
 def test_positions_check_instruction_markup(client: TestClient) -> None:
@@ -86,6 +93,21 @@ def test_positions_check_current_tab_scope(
     )
     assert response.status_code == 200, response.text
     # кластерная вкладка синтетического проекта — две фразы
+    assert response.json()["phrases"] == 2
+    assert seen == [2]
+
+
+def test_positions_check_defaults_to_current_tab(
+    client: TestClient, kap_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_column(kap_path)
+    seen = _patch_check(monkeypatch)
+    # scope опущен: маршрут использует текущую вкладку (pane).
+    response = client.post(
+        "/api/workspace/positions/check",
+        data={"columns": "CPS_1", "tab": "clusters", "tab_id": "1"},
+    )
+    assert response.status_code == 200, response.text
     assert response.json()["phrases"] == 2
     assert seen == [2]
 

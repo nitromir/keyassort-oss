@@ -741,7 +741,7 @@
     }
     if (!collectPrefs) await loadEngineState();
     if (kind === "serp") {
-      openCollectPlace();
+      await openCollectPlace();
       return;
     }
     if (kind === "wordstat") {
@@ -781,7 +781,34 @@
 
   /* Отметка ГРУПП = все фразы поддерева: сервер обходит его рекурсивно
      (_collect_scope_ids), клиент присылает только id отмеченных групп. */
-  function openCollectPlace() {
+  function collectPlaceCounterText(counter) {
+    return "Фраз: " + fmt((counter || {}).phrases || 0) +
+      ". Уже собрано: " + fmt((counter || {}).collected || 0) + ".";
+  }
+
+  async function updateCollectPlaceCounters() {
+    var left = qs('[data-collect-counters="left"]');
+    var right = qs('[data-collect-counters="right"]');
+    if (left) left.textContent = "Фраз: —, Уже собрано: —.";
+    if (right) right.textContent = "Фраз: —, Уже собрано: —.";
+    try {
+      var engine = collectContext.engine || state.engine;
+      var leftTab = (state.tabs.clusters || {}).tabId || 0;
+      var rightTab = (state.tabs.results || {}).tabId || 0;
+      var payload = await api(
+        "/api/workspace/collect/counters?engine=" + encodeURIComponent(engine) +
+        "&left_tab_id=" + encodeURIComponent(leftTab) +
+        "&right_tab_id=" + encodeURIComponent(rightTab)
+      );
+      if (left) left.textContent = collectPlaceCounterText(payload.left);
+      if (right) right.textContent = collectPlaceCounterText(payload.right);
+    } catch (err) {
+      if (left) left.textContent = "";
+      if (right) right.textContent = "";
+    }
+  }
+
+  async function openCollectPlace() {
     var groups = markedGroupIds();
     var ids = selectedPhraseIds();
     var hint = qs("[data-collect-place-hint]");
@@ -793,6 +820,7 @@
     var result = qs("[data-collect-place-result]");
     if (result) result.textContent = "";
     KA.openModal("collect-place");
+    await updateCollectPlaceCounters();
   }
 
   function runCollectPlace() {
@@ -1098,22 +1126,62 @@
   }
 
   var compareIds = [];
-  // Цвета подсветки: одинаковый хост (домен) → одинаковый цвет во всей матрице.
+  var comparePayload = null;
+  var compareEngine = "google";
+  // DictColors: 62 цвета; сервер назначает индекс по URL (не по хосту).
   var compareColors = [
-    "#fde2e2", "#e0eefb", "#e4f6df", "#fdf3c7", "#f1e3fb",
-    "#dff7f1", "#fbe6cf", "#e7e7f7", "#f6e0ee", "#e8f1d4"
+    "#f1c5c5", "#c5d2f1", "#dff1c5", "#f1c5ec", "#c5f1ea", "#f1ddc5",
+    "#d0c5f1", "#c7f1c5", "#f1c5d4", "#c5e1f1", "#eef1c5", "#e8c5f1",
+    "#c5f1db", "#f1cec5", "#c5c9f1", "#d6f1c5", "#f1c5e3", "#c5f0f1",
+    "#f1e6c5", "#d9c5f1", "#c5f1cc", "#f1c5cb", "#c5d8f1", "#e5f1c5",
+    "#f1c5f1", "#c5f1e4", "#f1d7c5", "#cbc5f1", "#cdf1c5", "#f1c5da",
+    "#c5e7f1", "#f1efc5", "#e2c5f1", "#c5f1d6", "#f1c9c5", "#c5cff1",
+    "#dcf1c5", "#f1c5e8", "#c5f1ee", "#f1e1c5", "#d4c5f1", "#c5f1c7",
+    "#f1c5d0", "#c5ddf1", "#eaf1c5", "#ecc5f1", "#c5f1df", "#f1d2c5",
+    "#c5c5f1", "#d2f1c5", "#f1c5df", "#c5ecf1", "#f1eac5", "#ddc5f1",
+    "#c5f1d0", "#f1c5c7", "#c5d4f1", "#e1f1c5", "#f1c5ee", "#c5f1e8",
+    "#f1dbc5", "#cec5f1"
   ];
+
+  function updateCompareEngines() {
+    qsa("[data-compare-engine]").forEach(function (button) {
+      var active = button.dataset.compareEngine === compareEngine;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-selected", active ? "true" : "false");
+    });
+  }
+
+  function renderComparePayload() {
+    var grid = qs("[data-compare-grid]");
+    if (!grid) return;
+    grid.textContent = "";
+    var hint = qs("[data-compare-hint]");
+    if (hint) {
+      hint.textContent = "Сравнение TOP " +
+        (comparePayload ? comparePayload.top_n : 10) + " для " +
+        compareIds.length + " фраз. Источник: " + engineText(compareEngine) + ".";
+    }
+    if (!comparePayload) return;
+    var result = comparePayload.by_source
+      ? comparePayload.by_source[compareEngine]
+      : comparePayload;
+    if (!result) {
+      grid.appendChild(el("p", "ka-hint", "Нет данных для сравнения."));
+      return;
+    }
+    renderCompareResult(result, grid);
+  }
 
   async function openCompare() {
     var ids = selectedPhraseIds();
     compareIds = ids;
+    comparePayload = null;
     if (ids.length < 2 || ids.length > 10) {
       KA.openModal("compare-warning");
       return;
     }
-    qsa("[data-compare-source]").forEach(function (input) {
-      input.checked = input.value === state.engine;
-    });
+    compareEngine = state.engine === "yandex" ? "yandex" : "google";
+    updateCompareEngines();
     var grid = qs("[data-compare-grid]");
     grid.classList.add("ka-compare-matrix-host");
     grid.textContent = "Загрузка…";
@@ -1176,17 +1244,10 @@
     var grid = qs("[data-compare-grid]");
     var depthNode = qs("[data-compare-depth]");
     var depth = depthNode ? parseInt(depthNode.value, 10) || 10 : 10;
-    var sources = qsa("[data-compare-source]:checked").map(function (input) {
-      return input.value;
-    });
-    if (!sources.length) {
-      grid.textContent = "Выберите хотя бы один источник сравнения.";
-      return;
-    }
     var hint = qs("[data-compare-hint]");
     if (hint) {
       hint.textContent = "Сравнение TOP " + depth + " для " + ids.length +
-        " фраз. Источники выбираются явно.";
+        " фраз. Источник: " + engineText(compareEngine) + ".";
     }
     grid.textContent = "Загрузка…";
     try {
@@ -1195,20 +1256,11 @@
         body: formData({
           ids: ids.join(","),
           top_n: depth,
-          sources: sources.join(",")
+          sources: "yandex,google"
         })
       });
-      grid.textContent = "";
-      if (payload.by_source) {
-        Object.keys(payload.by_source).forEach(function (source) {
-          var section = el("div", "");
-          section.appendChild(el("h3", "", engineText(source)));
-          renderCompareResult(payload.by_source[source], section);
-          grid.appendChild(section);
-        });
-      } else {
-        renderCompareResult(payload, grid);
-      }
+      comparePayload = payload;
+      renderComparePayload();
     } catch (err) {
       grid.textContent = "Ошибка: " + err.message;
       setStatus("Ошибка: " + err.message, true);
@@ -1488,65 +1540,51 @@
     }
   }
 
-  /* «Где собирать?» перед проверкой позиций (5.1):
-     текущая вкладка → scope pane, текущий набор → ids, все вкладки → both. */
-  var positionsContext = { scope: "tab", ids: [], tab: "clusters", tabId: 0 };
+  /* «Проверка позиций»: один диалог — столбцы с чекбоксами и «Старт».
+     Область фраз всегда «текущая вкладка»; отдельного шага выбора нет. */
+  var positionsContext = { tab: "clusters", tabId: 0 };
 
-  function openPositionsPlace() {
-    var ids = selectedPhraseIds();
-    var hint = qs("[data-positions-place-hint]");
-    if (hint) {
-      hint.textContent = ids.length
-        ? "Отмечено фраз: " + ids.length + " — можно проверить «Текущий набор»."
-        : "Фразы не отмечены — «Текущий набор» недоступен.";
-    }
-    var setRadio = qs('input[name="positions-place-scope"][value="set"]');
-    var tabRadio = qs('input[name="positions-place-scope"][value="tab"]');
-    if (setRadio && tabRadio) setRadio.checked = ids.length > 0;
-    if (!ids.length && tabRadio) tabRadio.checked = true;
-    KA.openModal("positions-place");
-  }
-
-  function runPositionsPlace() {
-    var node = qs('input[name="positions-place-scope"]:checked');
-    var scope = node ? node.value : "tab";
-    var tab = KA.currentTab();
-    var ids = selectedPhraseIds();
-    if (scope === "set" && !ids.length) {
-      var hint = qs("[data-positions-place-hint]");
-      if (hint) hint.textContent = "Внимание! Отметьте фразы таблицы для «Текущего набора».";
-      return;
-    }
-    positionsContext = {
-      scope: scope,
-      ids: scope === "set" ? ids : [],
-      tab: tab,
-      tabId: (state.tabs[tab] || {}).tabId || 0
-    };
-    qs('[data-modal="positions-place"]').hidden = true;
-    openPositionsCheck();
+  async function loadPositionCheckColumns(overlay) {
+    var host = qs("[data-positions-column-list]", overlay);
+    host.textContent = "";
+    var payload = await api("/api/workspace/positions");
+    // Для проверки доступны настроенные столбцы PositionColumnsSettings.
+    var columns = (payload.columns || []).filter(function (column) {
+      return column.configured !== false;
+    });
+    columns.forEach(function (column) {
+      var label = el("label", "ka-check");
+      var checkbox = el("input", "");
+      checkbox.type = "checkbox";
+      checkbox.value = column.name;
+      checkbox.setAttribute("data-positions-check-column", "");
+      label.appendChild(checkbox);
+      label.appendChild(el("span", "", column.name));
+      host.appendChild(label);
+    });
+    return columns;
   }
 
   function positionsScopeText() {
-    if (positionsContext.scope === "set") {
-      return "Текущий набор: " + positionsContext.ids.length + " отмеченных фраз.";
-    }
-    if (positionsContext.scope === "all") return "Все вкладки.";
     return "Текущая вкладка: " +
       (positionsContext.tab === "clusters" ? "слева" : "справа") + ".";
   }
 
   async function openPositionsCheck() {
     var overlay = qs('[data-modal="positions-check"]');
-    var select = qs("[data-positions-column-select]", overlay);
     var run = qs("[data-positions-check-run]", overlay);
     var instruction = qs("[data-positions-instruction]", overlay);
+    var tab = KA.currentTab();
+    positionsContext = {
+      tab: tab,
+      tabId: (state.tabs[tab] || {}).tabId || 0
+    };
     var scopeHint = qs("[data-positions-check-scope]", overlay);
     if (scopeHint) scopeHint.textContent = positionsScopeText();
+    KA.openModal("positions-check");
     positionsMessage(overlay, "Загрузка столбцов…");
     try {
-      var columns = await loadPositionColumns(overlay);
-      if (select.options.length) select.options[0].selected = true;
+      var columns = await loadPositionCheckColumns(overlay);
       var hasColumns = columns.length > 0;
       if (instruction) instruction.hidden = hasColumns;
       if (run) run.disabled = !hasColumns;
@@ -1555,28 +1593,24 @@
     } catch (err) {
       positionsMessage(overlay, "Ошибка: " + err.message);
     }
-    KA.openModal("positions-check");
   }
 
   async function runPositionsCheck(button) {
     var overlay = button.closest(".ka-overlay");
-    var select = qs("[data-positions-column-select]", overlay);
-    var names = [];
-    for (var index = 0; index < select.options.length; index += 1) {
-      if (select.options[index].selected) names.push(select.options[index].value);
-    }
+    var names = qsa("[data-positions-check-column]:checked", overlay).map(function (box) {
+      return box.value;
+    });
     if (!names.length) {
       positionsMessage(overlay, "Выберите хотя бы один столбец.");
       return;
     }
-    // движок проверки — свойство столбца (ParsingType), в диалоге не выбирается
+    // Область фраз — текущая вкладка, как в frmCheckPositions.
     var payload = {
       columns: names.join(","),
-      scope: positionsContext.scope === "all" ? "both" : "pane",
-      tab: positionsContext.scope === "set" ? "clusters" : positionsContext.tab,
-      tab_id: positionsContext.scope === "set" ? "" : positionsContext.tabId
+      scope: "pane",
+      tab: positionsContext.tab,
+      tab_id: positionsContext.tabId
     };
-    if (positionsContext.scope === "set") payload.ids = positionsContext.ids.join(",");
     positionsMessage(overlay, "Проверка…");
     try {
       var result = await api("/api/workspace/positions/check", {
@@ -2087,7 +2121,7 @@
     KA.registerAction("positions", openPositions);
     KA.registerAction("positions-import", openPositionsImport);
     KA.registerAction("positions-prune", openPositionsPrune);
-    KA.registerAction("positions-check", openPositionsPlace);
+    KA.registerAction("positions-check", openPositionsCheck);
     KA.registerAction("settings", openSettingsDialog);
     KA.registerAction("autocheck-run", runAutoCheck);
     KA.registerAction("log", openLog);
@@ -2358,6 +2392,19 @@
     qsa("[data-stopwords-list-delete]").forEach(function (button) {
       button.addEventListener("click", deleteStopwordList);
     });
+    qsa("[data-compare-engine]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        compareEngine = button.dataset.compareEngine === "yandex" ? "yandex" : "google";
+        updateCompareEngines();
+        renderComparePayload();
+      });
+    });
+    var compareDepth = qs("[data-compare-depth]");
+    if (compareDepth) {
+      compareDepth.addEventListener("change", function () {
+        if (compareIds.length) runCompare(compareIds);
+      });
+    }
     qsa("[data-topics-engine]").forEach(function (button) {
       button.addEventListener("click", function () {
         topicsEngine = button.dataset.topicsEngine;
@@ -2392,9 +2439,6 @@
         if (run) run.textContent = "Удалить";
         previewPositionsPrune(overlay);
       });
-    });
-    qsa('[data-confirm="positions-place"]').forEach(function (button) {
-      button.addEventListener("click", runPositionsPlace);
     });
     qsa("[data-positions-check-run]").forEach(function (button) {
       button.addEventListener("click", function () { runPositionsCheck(button); });

@@ -612,6 +612,23 @@
     }).filter(Boolean);
   }
 
+  function selectedPhraseIdsFor(scope) {
+    return KA.selectedEntries("phrase").filter(function (entry) {
+      if (scope === "both") return true;
+      return entry.tab === (scope === "left" ? "clusters" : "results");
+    }).map(function (entry) {
+      return entry.tab === "clusters" ? entry.phraseId : (entry.payload.phrase_id || 0);
+    }).filter(Boolean);
+  }
+
+  function markedGroupIds() {
+    var groups = { clusters: [], results: [] };
+    KA.selectedEntries("group").forEach(function (entry) {
+      if (groups[entry.tab]) groups[entry.tab].push(Number(entry.id));
+    });
+    return groups;
+  }
+
   function engineText(engine) {
     return engine === "yandex" ? "Yandex" : "Google";
   }
@@ -723,6 +740,14 @@
       return;
     }
     if (!collectPrefs) await loadEngineState();
+    if (kind === "serp") {
+      openCollectPlace();
+      return;
+    }
+    if (kind === "wordstat") {
+      openWsCollect();
+      return;
+    }
     var titles = {
       suggestions: "Сбор подсказок",
       questions: "Сбор похожих вопросов",
@@ -752,30 +777,177 @@
     KA.openModal("collect");
   }
 
+  /* --- «Где собирать?» (SERP, 4.0) ------------------------------------ */
+
+  /* Отметка ГРУПП = все фразы поддерева: сервер обходит его рекурсивно
+     (_collect_scope_ids), клиент присылает только id отмеченных групп. */
+  function openCollectPlace() {
+    var groups = markedGroupIds();
+    var ids = selectedPhraseIds();
+    var hint = qs("[data-collect-place-hint]");
+    if (hint) {
+      hint.textContent = "Отмечено групп: " +
+        (groups.clusters.length + groups.results.length) +
+        ", фраз: " + ids.length + ". " + collectCountersText();
+    }
+    var result = qs("[data-collect-place-result]");
+    if (result) result.textContent = "";
+    KA.openModal("collect-place");
+  }
+
+  function runCollectPlace() {
+    var scopeNode = qs('input[name="collect-place-scope"]:checked');
+    var scope = scopeNode ? scopeNode.value : "left";
+    var modeNode = qs('[data-collect-place-mode="' + scope + '"]');
+    var groups = markedGroupIds();
+    var placeGroups = { clusters: [], results: [] };
+    if (scope !== "right") placeGroups.clusters = groups.clusters;
+    if (scope !== "left") placeGroups.results = groups.results;
+    collectContext.direct = true;
+    collectContext.scope = scope;
+    collectContext.collectMode = modeNode ? modeNode.value : "do";
+    collectContext.groupIds = placeGroups;
+    collectContext.ids = selectedPhraseIdsFor(scope);
+    qs('[data-modal="collect-place"]').hidden = true;
+    runCollect();
+  }
+
+  /* --- «Что собирать?» для WS (4.1) ----------------------------------- */
+
+  function openWsCollect() {
+    var ids = selectedPhraseIds();
+    var hint = qs("[data-ws-hint]");
+    if (hint) {
+      hint.textContent = ids.length
+        ? "Отмечено фраз: " + ids.length + ". Источник: Wordstat."
+        : "Внимание! Отметьте фразы в таблице — иначе собирать нечего.";
+    }
+    var result = qs("[data-ws-result]");
+    if (result) result.textContent = "";
+    KA.openModal("ws-collect");
+  }
+
+  async function runWsCollect() {
+    var ids = selectedPhraseIds();
+    var result = qs("[data-ws-result]");
+    if (!ids.length) {
+      result.textContent = "Внимание! Отметьте фразы в таблице.";
+      return;
+    }
+    var fields = qsa("[data-ws-field]:checked").map(function (node) {
+      return node.dataset.wsField;
+    });
+    if (!fields.length) {
+      result.textContent = "Выберите хотя бы один пункт состава статистики.";
+      return;
+    }
+    var button = qs('[data-confirm="ws-collect"]');
+    button.disabled = true;
+    button.textContent = "Сбор…";
+    result.textContent = "Сбор выполняется…";
+    try {
+      var payload = await api("/api/workspace/collect", {
+        method: "POST",
+        body: formData({
+          kind: "wordstat",
+          ids: ids.join(","),
+          engine: collectContext.engine || state.engine,
+          ws_fields: fields.join(","),
+          region: collectPrefsFor(collectContext.engine).region || "",
+          status_id: "ws-" + Date.now()
+        })
+      });
+      result.textContent = "Обновлено фраз: " + (payload.updated || 0) +
+        " из " + (payload.phrases || 0) +
+        ". Состав: " + ((payload.ws_fields || fields).join(", ")) + ".";
+      setStatus("Частотность обновлена: " + (payload.updated || 0));
+      await KA.reloadBothTabs();
+    } catch (err) {
+      result.textContent = "Ошибка: " + err.message;
+      setStatus("Ошибка сбора: " + err.message, true);
+    } finally {
+      button.disabled = false;
+      button.textContent = "Продолжить";
+    }
+  }
+
+  /* --- SERP: «Задачи и регионы для сравнения выдачи Google» (4.2) ----- */
+
+  function openSerpSettings() {
+    var engine = collectContext.engine || state.engine;
+    var prefs = collectPrefsFor(engine);
+    var region = qs("[data-serp-region]");
+    var top = qs("[data-serp-top]");
+    var length = qs("[data-serp-length]");
+    var language = qs("[data-serp-language]");
+    if (region) region.value = String(prefs.region || state.settings.collectRegion || "-1");
+    if (top) top.value = String(prefs.top_n || state.settings.collectTop || 10);
+    if (length) length.value = String(state.settings.serpLength || 200);
+    if (language) language.value = state.settings.serpLanguage || "com";
+    var picker = qs("[data-region-picker]");
+    if (picker) picker.hidden = true;
+    KA.openModal("serp-settings");
+  }
+
+  function addRegionPick() {
+    var picked = qsa("[data-region-value]:checked").map(function (box) {
+      return box.dataset.regionValue;
+    });
+    if (!picked.length) return;
+    var field = qs("[data-serp-regions]");
+    var current = field.value.trim();
+    field.value = (current ? current + "; " : "") + picked.join("; ");
+    qsa("[data-region-value]").forEach(function (box) { box.checked = false; });
+  }
+
+  function saveSerpSettings() {
+    var engine = collectContext.engine || state.engine;
+    var top = parseInt(qs("[data-serp-top]").value, 10) || 10;
+    var region = qs("[data-serp-region]").value.trim() || "-1";
+    state.settings.collectTop = top;
+    state.settings.collectRegion = region;
+    state.settings.serpLength = parseInt(qs("[data-serp-length]").value, 10) || 200;
+    state.settings.serpLanguage = qs("[data-serp-language]").value.trim() || "com";
+    if (collectPrefs) collectPrefs[engine] = { top_n: top, region: region };
+    KA.saveSettings();
+    qs('[data-modal="serp-settings"]').hidden = true;
+    setStatus("Параметры выдачи сохранены: TOP " + top + ", регион " + region);
+  }
+
   async function runCollect() {
     if (collectController) return;
-    var ids = selectedPhraseIds();
+    var direct = collectContext.kind === "serp" && collectContext.direct;
+    var ids = direct ? (collectContext.ids || []) : selectedPhraseIds();
     var seed = qs("[data-collect-seed]").value.trim();
     var scopeNode = qs("[data-collect-scope]");
     var modeNode = qs("[data-collect-mode]");
     var isSerp = collectContext.kind === "serp";
-    var scope = isSerp && scopeNode ? scopeNode.value : "selected";
-    var mode = isSerp && modeNode ? modeNode.value : "";
+    var scope = direct
+      ? collectContext.scope
+      : (isSerp && scopeNode ? scopeNode.value : "selected");
+    var mode = direct
+      ? collectContext.collectMode
+      : (isSerp && modeNode ? modeNode.value : "");
     var scopeTab = scope === "right" ? "results" : "clusters";
     var scopeTabId = scope === "right"
       ? state.tabs.results.tabId
       : state.tabs.clusters.tabId;
     var groupId = 0;
-    if (scope === "right" && state.selected && state.selected.tab === "results" &&
+    if (!direct && scope === "right" && state.selected && state.selected.tab === "results" &&
         state.selected.kind === "group") {
       groupId = state.selected.id;
     }
-    if (isSerp && scope !== "selected") ids = [];
+    if (isSerp && !direct && scope !== "selected") ids = [];
     var prefs = collectPrefsFor(collectContext.engine);
     var topNode = qs("[data-collect-top]");
     var regionNode = qs("[data-collect-region]");
-    var topValue = topNode ? (Number(topNode.value) || prefs.top_n) : prefs.top_n;
-    var regionValue = regionNode ? regionNode.value.trim() : prefs.region;
+    var topValue = direct ? prefs.top_n
+      : (topNode ? (Number(topNode.value) || prefs.top_n) : prefs.top_n);
+    var regionValue = direct ? prefs.region
+      : (regionNode ? regionNode.value.trim() : prefs.region);
+    var groupIds = direct && collectContext.groupIds
+      ? collectContext.groupIds
+      : { clusters: [], results: [] };
     var statusId = "collect-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
     var button = qs('[data-confirm="collect"]');
     var cancel = qs('[data-cancel="collect"]');
@@ -798,6 +970,8 @@
           tab: scopeTab,
           tab_id: scopeTabId || "",
           group_id: groupId,
+          group_ids_left: (groupIds.clusters || []).join(","),
+          group_ids_right: (groupIds.results || []).join(","),
           top_n: topValue,
           region: regionValue,
           domain: state.settings.collectDomain || "",
@@ -830,6 +1004,7 @@
         var summary = "Собрано фраз: " + (payload.collected || 0) +
           ", пропущено: " + (payload.skipped || 0) +
           ", записано URL: " + (payload.urls_written || payload.urls || 0) +
+          (payload.errors ? ", ошибок: " + payload.errors : "") +
           " (" + engineText(payload.engine || collectContext.engine) + ")";
         result.textContent = summary;
         setStatus("Поисковая выдача: " + summary);
@@ -862,6 +1037,10 @@
       if (cancel) cancel.hidden = true;
       button.disabled = false;
       button.textContent = "Собрать";
+      // «Где собирать?» — разовый контекст: следующий вызов снова спросит.
+      collectContext.direct = false;
+      collectContext.groupIds = null;
+      collectContext.ids = null;
     }
   }
 
@@ -1605,6 +1784,7 @@
     KA.registerAction("collect", function (source) {
       openCollect(source.dataset.kind || "suggestions", source.dataset.engine || state.engine);
     });
+    KA.registerAction("serp-settings", openSerpSettings);
     KA.registerAction("geo", openGeo);
     KA.registerAction("positions", openPositions);
     KA.registerAction("positions-import", openPositionsImport);
@@ -1686,6 +1866,34 @@
     });
     qsa('[data-confirm="collect"]').forEach(function (button) {
       button.addEventListener("click", runCollect);
+    });
+    qsa('[data-confirm="collect-place"]').forEach(function (button) {
+      button.addEventListener("click", runCollectPlace);
+    });
+    qsa('[data-confirm="ws-collect"]').forEach(function (button) {
+      button.addEventListener("click", runWsCollect);
+    });
+    qsa('[data-confirm="serp-settings"]').forEach(function (button) {
+      button.addEventListener("click", saveSerpSettings);
+    });
+    qsa("[data-serp-tab]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        qsa("[data-serp-tab]").forEach(function (item) {
+          item.classList.toggle("active", item === button);
+        });
+        qsa("[data-serp-panel]").forEach(function (panel) {
+          panel.hidden = panel.dataset.serpPanel !== button.dataset.serpTab;
+        });
+      });
+    });
+    qsa("[data-region-open]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        var picker = qs("[data-region-picker]");
+        if (picker) picker.hidden = !picker.hidden;
+      });
+    });
+    qsa("[data-region-add]").forEach(function (button) {
+      button.addEventListener("click", addRegionPick);
     });
     qsa("[data-tips-tab]").forEach(function (button) {
       button.addEventListener("click", function () {

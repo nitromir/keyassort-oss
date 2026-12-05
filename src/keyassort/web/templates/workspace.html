@@ -68,6 +68,11 @@
     background: #fbfbfb; color: #444; font: inherit; font-size: 11px; cursor: pointer; }
   .ka-metric-btn.active { background: #dfeee4; border-color: #7aa98c;
     color: #145c33; font-weight: 600; }
+  /* «Где собирать?»: радио + свой селект режима в каждой строке. */
+  .ka-place-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
+  .ka-place-row select { min-width: 220px; }
+  .ka-region-list { columns: 2; font-size: 12px; margin: 4px 0; }
+  .ka-region-list label { display: block; break-inside: avoid; }
 </style>
 {% endblock %}
 {% block body_class %}workspace-body{% endblock %}
@@ -194,6 +199,7 @@
           <div class="ka-flyout" role="menu">
             <button type="button" role="menuitem" data-action="collect" data-kind="serp" data-engine="google">Google</button>
             <button type="button" role="menuitem" data-action="collect" data-kind="serp" data-engine="yandex">Yandex</button>
+            <button type="button" role="menuitem" data-action="serp-settings">Задачи и регионы…</button>
             <button type="button" role="menuitem" data-action="positions-check">Проверка позиций</button>
           </div>
         </div>
@@ -839,6 +845,139 @@
       </div>
       <div class="ka-dialog-foot">
         <button type="button" class="ka-btn ka-btn-primary" data-close>ОК</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="collect-place" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-collect-place-title">
+      <div class="ka-dialog-head"><span id="ka-collect-place-title">Где собирать?</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <p class="ka-hint">Отмеченные строки и группы задают фразы: у группы собираются все фразы её поддерева.</p>
+        <div class="ka-place-row">
+          <label class="ka-check"><input type="radio" name="collect-place-scope" value="left" data-collect-place-scope checked> Левая вкладка</label>
+          <select data-collect-place-mode="left" aria-label="Режим левой вкладки">
+            <option value="do" selected>Дособрать</option>
+            <option value="rebuild">Пересобрать отмеченное</option>
+          </select>
+        </div>
+        <div class="ka-place-row">
+          <label class="ka-check"><input type="radio" name="collect-place-scope" value="right" data-collect-place-scope> Правая вкладка</label>
+          <select data-collect-place-mode="right" aria-label="Режим правой вкладки">
+            <option value="do" selected>Дособрать</option>
+            <option value="rebuild">Пересобрать отмеченное</option>
+          </select>
+        </div>
+        <div class="ka-place-row">
+          <label class="ka-check"><input type="radio" name="collect-place-scope" value="both" data-collect-place-scope> Обе вкладки</label>
+          <select data-collect-place-mode="both" aria-label="Режим обеих вкладок">
+            <option value="do" selected>Дособрать</option>
+            <option value="rebuild">Пересобрать отмеченное</option>
+          </select>
+        </div>
+        <p class="ka-hint" data-collect-place-hint></p>
+        <div class="ka-collect-result" data-collect-place-result></div>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Отмена</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="collect-place">Продолжить</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="ws-collect" hidden>
+    <div class="ka-dialog" role="dialog" aria-modal="true" aria-labelledby="ka-ws-title">
+      <div class="ka-dialog-head"><span id="ka-ws-title">Что собирать?</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <p class="ka-hint">Сбор идёт по отмеченным строкам таблицы.</p>
+        <label>Источник
+          <select data-ws-source>
+            <option value="wordstat" selected>Wordstat</option>
+          </select>
+        </label>
+        <fieldset>
+          <legend>Состав статистики</legend>
+          <label class="ka-check"><input type="checkbox" data-ws-field="ws" checked> WS</label>
+          <label class="ka-check"><input type="checkbox" data-ws-field="search_volume"> Search volume</label>
+          <label class="ka-check"><input type="checkbox" data-ws-field="competition"> Competition</label>
+          <label class="ka-check"><input type="checkbox" data-ws-field="cpc"> CPC</label>
+          <label class="ka-check"><input type="checkbox" data-ws-field="ws_quote"> «WS»</label>
+          <label class="ka-check"><input type="checkbox" data-ws-field="ws_excl"> «!WS»</label>
+          <label class="ka-check"><input type="checkbox" data-ws-field="ws_excl_quote"> «[!WS]»</label>
+        </fieldset>
+        <p class="ka-hint" data-ws-hint></p>
+        <div class="ka-collect-result" data-ws-result></div>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Отмена</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="ws-collect">Продолжить</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="serp-settings" hidden>
+    <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-serp-settings-title">
+      <div class="ka-dialog-head"><span id="ka-serp-settings-title">Задачи и регионы для сравнения выдачи Google</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-settings">
+        <nav class="ka-settings-nav" data-serp-nav>
+          <button type="button" class="active" data-serp-tab="search">Параметры поиска</button>
+          <button type="button" data-serp-tab="users">Параметры пользователей</button>
+        </nav>
+        <div class="ka-settings-body">
+          <section data-serp-panel="search">
+            <label>Длина <input type="number" min="1" max="1000" data-serp-length value="200"></label>
+            <label>Язык <input type="text" data-serp-language value="com"></label>
+            <label>Топ
+              <select data-serp-top>
+                <option value="10" selected>TOP-10</option>
+                <option value="20">TOP-20</option>
+                <option value="30">TOP-30</option>
+                <option value="50">TOP-50</option>
+                <option value="100">TOP-100</option>
+              </select>
+            </label>
+            <label>Регион (loc) <input type="text" data-serp-region value="-1"></label>
+            <div class="ka-row-inline">
+              <button type="button" class="ka-btn" data-region-open>Выбрать</button>
+            </div>
+            <div data-region-picker hidden>
+              <div class="ka-region-list">
+                <label><input type="checkbox" data-region-value="Moscow,Moscow,Russia"> Moscow, Moscow, Russia</label>
+                <label><input type="checkbox" data-region-value="Saint Petersburg,Saint Petersburg,Russia"> Saint Petersburg, Saint Petersburg, Russia</label>
+                <label><input type="checkbox" data-region-value="Novosibirsk,Novosibirsk,Russia"> Novosibirsk, Novosibirsk, Russia</label>
+                <label><input type="checkbox" data-region-value="Yekaterinburg,Yekaterinburg,Russia"> Yekaterinburg, Yekaterinburg, Russia</label>
+                <label><input type="checkbox" data-region-value="Kazan,Kazan,Russia"> Kazan, Kazan, Russia</label>
+                <label><input type="checkbox" data-region-value="New York,New York,United States"> New York, New York, United States</label>
+                <label><input type="checkbox" data-region-value="Los Angeles,Los Angeles,United States"> Los Angeles, Los Angeles, United States</label>
+                <label><input type="checkbox" data-region-value="Chicago,Chicago,United States"> Chicago, Chicago, United States</label>
+                <label><input type="checkbox" data-region-value="London,London,United Kingdom"> London, London, United Kingdom</label>
+                <label><input type="checkbox" data-region-value="Berlin,Berlin,Germany"> Berlin, Berlin, Germany</label>
+                <label><input type="checkbox" data-region-value="Paris,Paris,France"> Paris, Paris, France</label>
+                <label><input type="checkbox" data-region-value="Amsterdam,Amsterdam,Netherlands"> Amsterdam, Amsterdam, Netherlands</label>
+              </div>
+              <button type="button" class="ka-btn" data-region-add>Добавить выбранные</button>
+            </div>
+            <label>Выбранные регионы
+              <input type="text" data-serp-regions placeholder="Moscow,Moscow,Russia; Saint Petersburg,Saint Petersburg,Russia">
+            </label>
+            <p class="ka-hint">Справочник — альтернатива ручному вводу региона. Кнопка «Выбрать» раскрывает список.</p>
+          </section>
+          <section data-serp-panel="users" hidden>
+            <label>Страна <input type="text" data-serp-country value="Russia"></label>
+            <label>Устройство
+              <select data-serp-device>
+                <option value="desktop" selected>desktop</option>
+                <option value="mobile">mobile</option>
+                <option value="tablet">tablet</option>
+              </select>
+            </label>
+            <p class="ka-hint">Параметры пользователей применяются к задачам сравнения выдачи вместе с регионами.</p>
+          </section>
+        </div>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Закрыть</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="serp-settings">Сохранить</button>
       </div>
     </div>
   </div>

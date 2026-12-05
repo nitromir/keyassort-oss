@@ -1141,6 +1141,7 @@ def _collect_scope_ids(
     tab: str,
     tab_id: int | None,
     group_id: int = 0,
+    group_ids: Mapping[str, Sequence[int]] | None = None,
 ) -> list[int]:
     """Return the phrase ids of a collection scope.
 
@@ -1149,7 +1150,16 @@ def _collect_scope_ids(
     (or their union), mirroring the oracle's left/right/both collection
     dialog.  ``group_id`` restricts ``results`` to one right-pane group and
     ``clusters`` to one cluster.
+
+    ``group_ids`` is the «Где собирать?» mark set: maps ``"clusters"`` /
+    ``"results"`` to marked group ids.  Every phrase of the group subtrees is
+    returned (recursive walk), not just the direct children.
     """
+    marked = {
+        str(key): [int(item) for item in values]
+        for key, values in (group_ids or {}).items()
+        if values
+    }
     value = str(scope or "pane").strip().lower()
     if value in ("selected", ""):
         return []
@@ -1167,22 +1177,48 @@ def _collect_scope_ids(
     seen: set[int] = set()
     for pane in panes:
         resolved = _resolve_tab_id(conn, pane, tab_id if pane == tab else None)
+        pane_marks = marked.get(pane) or []
         if pane == "clusters":
             suffix, params = _tab_sql("p", resolved)
-            sql = "SELECT p.Id FROM Phrases p WHERE p.Visible = 1" + suffix
-            if group_id > 0:
-                sql += " AND p.Cluster = ?"
-                params = [*params, int(group_id)]
+            if pane_marks:
+                marks = ",".join("?" * len(pane_marks))
+                sql = (
+                    "WITH RECURSIVE sub(id) AS ("
+                    f"SELECT Id FROM Clusters WHERE Id IN ({marks}) "
+                    "UNION SELECT c.Id FROM Clusters c JOIN sub ON c.ParentID = sub.id"
+                    ") SELECT p.Id FROM Phrases p WHERE p.Visible = 1"
+                    + suffix
+                    + " AND p.Cluster IN (SELECT id FROM sub)"
+                )
+                params = [*pane_marks, *params]
+            else:
+                sql = "SELECT p.Id FROM Phrases p WHERE p.Visible = 1" + suffix
+                if group_id > 0:
+                    sql += " AND p.Cluster = ?"
+                    params = [*params, int(group_id)]
             sql += " ORDER BY p.SortOrder, p.Id"
         else:
             suffix, params = _tab_sql("r", resolved)
-            sql = (
-                "SELECT r.PhraseID FROM ResTable r WHERE r.isGroup = 0 "
-                "AND r.Disabled = 0" + suffix
-            )
-            if group_id > 0:
-                sql += " AND r.parentID = ?"
-                params = [*params, int(group_id)]
+            if pane_marks:
+                marks = ",".join("?" * len(pane_marks))
+                sql = (
+                    "WITH RECURSIVE sub(id) AS ("
+                    f"SELECT id FROM ResTable WHERE isGroup = 1 AND id IN ({marks}) "
+                    "UNION SELECT r.id FROM ResTable r JOIN sub ON r.parentID = sub.id "
+                    "WHERE r.isGroup = 1"
+                    ") SELECT r.PhraseID FROM ResTable r WHERE r.isGroup = 0 "
+                    "AND r.Disabled = 0" + suffix +
+                    " AND r.parentID IN (SELECT id FROM sub)"
+                )
+                params = [*pane_marks, *params]
+            else:
+                sql = (
+                    "SELECT r.PhraseID FROM ResTable r WHERE r.isGroup = 0 "
+                    "AND r.Disabled = 0" + suffix
+                )
+                if group_id > 0:
+                    sql += " AND r.parentID = ?"
+                    params = [*params, int(group_id)]
             sql += " ORDER BY r.SortOrder, r.id"
         for row in conn.execute(sql, params):
             phrase_id = int(row[0] or 0)
@@ -4395,6 +4431,9 @@ def create_app(
         tab: str = Form("clusters"),
         tab_id: int | None = Form(None),
         group_id: int = Form(0),
+        group_ids_left: str = Form(""),
+        group_ids_right: str = Form(""),
+        ws_fields: str = Form(""),
         status_id: str = Form(""),
         tips_positions: str = Form(""),
         tips_alphabets: str = Form(""),
@@ -4412,15 +4451,19 @@ def create_app(
         * ``mode=add`` - collect every phrase and append new URLs; previous
           rows are kept.
         * ``mode=checked`` - only the phrases marked in the dialog (``ids``).
+        * ``mode=do`` / ``mode=rebuild`` - the «Где собирать?» dialog:
+          «Дособрать» is ``new`` (only phrases without data), «Пересобрать
+          отмеченное» is ``all`` over the marked rows/groups.
         * when ``mode`` is omitted the legacy replace path is kept (``all``),
           so the find/reparse caller needs no change.
 
         ``scope`` selects the phrase set for SERP: ``selected`` (the ``ids``
         form field), ``pane`` (``tab``), ``left``/``right`` or ``both``.
-        An empty engine is rejected before any write (3.4); TOP and region
-        are stored per engine and reused when the request omits them (3.6).
-        ``status_id`` names the progress slot polled through
-        ``/api/workspace/collect/status`` (3.3).
+        ``group_ids_left`` / ``group_ids_right`` are the marked groups; their
+        whole subtrees are collected.  An empty engine is rejected before any
+        write (3.4); TOP and region are stored per engine and reused when the
+        request omits them (3.6).  ``status_id`` names the progress slot polled
+        through ``/api/workspace/collect/status`` (3.3).
 
         Credentials come from ``XMLRIVER_URL`` / ``XMLRIVER_USER`` /
         ``XMLRIVER_KEY``, the ``OSS.XmlRiverUrl`` project property or the
@@ -4431,6 +4474,9 @@ def create_app(
             raise WebError(f"Неизвестный тип сбора: {kind}", 400)
         engine_name = _require_engine(engine)
         collect_mode = (mode or "").strip().lower()
+        # «Где собирать?»: «Дособрать» = только фразы без данных, «Пересобрать
+        # отмеченное» = перезапись (replace).
+        collect_mode = {"do": "new", "rebuild": "all"}.get(collect_mode, collect_mode)
         if not collect_mode:
             collect_mode = "all" if kind == "serp" else "new"
         if collect_mode not in ("new", "all", "add", "checked"):
@@ -4440,6 +4486,14 @@ def create_app(
             )
         phrase_ids = [int(item) for item in ids.replace(" ", "").split(",") if item]
         phrase_ids = list(dict.fromkeys(phrase_ids))
+        marked_groups = {
+            "clusters": [
+                int(item) for item in group_ids_left.replace(" ", "").split(",") if item
+            ],
+            "results": [
+                int(item) for item in group_ids_right.replace(" ", "").split(",") if item
+            ],
+        }
         if kind == "serp" and collect_mode == "checked" and not phrase_ids:
             raise WebError("Режим «Только отмеченные»: отметьте фразы", 400)
         _collect_status_set(
@@ -4463,6 +4517,8 @@ def create_app(
                 tab=tab,
                 tab_id=tab_id,
                 group_id=int(group_id or 0),
+                group_ids=marked_groups,
+                ws_fields=ws_fields,
                 top_n=top_n,
                 region=region,
                 domain=domain,
@@ -4498,6 +4554,7 @@ def create_app(
             processed=int(payload.get("collected") or 0),
             total=int(payload.get("phrases") or payload.get("collected") or 0),
             urls=int(payload.get("urls_written") or 0),
+            errors=int(payload.get("errors") or 0),
         )
         return payload
 
@@ -4513,6 +4570,8 @@ def create_app(
         tab: str,
         tab_id: int | None,
         group_id: int,
+        group_ids: Mapping[str, Sequence[int]],
+        ws_fields: str,
         top_n: int | None,
         region: str | None,
         domain: str,
@@ -4535,12 +4594,15 @@ def create_app(
                 ).fetchone()
                 if row is not None:
                     text_rows.append((phrase_id, _decrypt(row[0])))
-            if (
-                kind == "serp"
-                and collect_mode != "checked"
-                and str(scope).strip().lower() != "selected"
+            if kind == "serp" and collect_mode != "checked" and (
+                str(scope).strip().lower() != "selected" or group_ids
             ):
-                scoped = _collect_scope_ids(conn, scope, tab, tab_id, group_id)
+                # «Где собирать?»: фразы панели(ей) + поддеревья отмеченных
+                # групп + отмеченные строки (ids).
+                scoped = _collect_scope_ids(
+                    conn, scope, tab, tab_id, group_id, group_ids
+                )
+                scoped = list(dict.fromkeys([*phrase_ids, *scoped]))
                 scoped_texts: dict[int, str] = {}
                 for start in range(0, len(scoped), 500):
                     chunk = scoped[start : start + 500]
@@ -4618,9 +4680,11 @@ def create_app(
                     "engine": engine_name,
                     "mode": collect_mode,
                     "scope": str(scope or "selected").strip().lower(),
-                    "phrases": 0,
+                    "phrases": len(text_rows),
+                    "requested": len(text_rows),
                     "collected": 0,
                     "skipped": skipped,
+                    "errors": 0,
                     "urls": 0,
                     "urls_written": 0,
                 }
@@ -4743,6 +4807,10 @@ def create_app(
                     "phrases": len(text_rows),
                     "updated": updated,
                     "frequencies": frequencies,
+                    # «Что собирать?»: состав статистики из диалога (мультивыбор).
+                    "ws_fields": [
+                        item.strip() for item in ws_fields.split(",") if item.strip()
+                    ],
                     "edges": {seed_text: len(items) for seed_text, items in edges.items()},
                 }
             else:
@@ -4773,9 +4841,13 @@ def create_app(
                     "engine": engine_name,
                     "mode": collect_mode,
                     "scope": str(scope or "selected").strip().lower(),
-                    "phrases": collected,
+                    "phrases": len(text_rows),
+                    "requested": len(text_rows),
                     "collected": collected,
                     "skipped": skipped,
+                    # Успешный прогон = 0 ошибок; сбой уходит в 502 целиком,
+                    # поэтому счётчик никогда не выводится из total.
+                    "errors": 0,
                     "urls": written,
                     "urls_written": written,
                     "top_n": top_value,

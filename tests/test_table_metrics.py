@@ -262,38 +262,18 @@ def test_reference_project_counter_consistent(real_kap_path: Path, tmp_path: Pat
         assert clusters["project_collected"] == 12246
 
 
-def test_metrics_panel_markup_and_toggles() -> None:
+def test_metrics_columns_live_in_headers_not_a_toggle_bar() -> None:
+    """Оракул: метрики — столбцы шапки с Σ/воронкой, отдельной панели нет."""
     html = (TEMPLATES / "workspace.html").read_text(encoding="utf-8")
-    assert 'data-metrics-bar="clusters"' in html
-    assert 'data-metrics-bar="results"' in html
-    assert html.index('data-metrics-bar="clusters"') < html.index(
-        'data-table="clusters"'
-    )
-    assert html.index('data-metrics-bar="results"') < html.index(
-        'data-table="results"'
-    )
+    assert "data-metrics-bar" not in html
+    assert "ka-metric-btn" not in html
 
     script = (STATIC / "workspace.js").read_text(encoding="utf-8")
-    assert "var METRIC_TOGGLES" in script
-    for label in ("WS", "M", "M!", "[M]", "[!M]", "CPC", "M...", "Language", "Vertical"):
-        assert '"' + label + '"' in script, label
-    for key in (
-        "P_N1",
-        "P_N2",
-        "P_N3",
-        "P_S1",
-        "P_S2",
-        "P_N4",
-        "CntMainPage",
-        "P_S3",
-        "P_S4",
-    ):
-        assert '"' + key + '"' in script, key
-    # Переключатель мутирует видимость колонки, остальное режет columnLayout.
-    assert "col.visible = !col.visible" in script
-    assert 'localStorage.setItem("ka.metrics."' in script
-    assert "function renderMetricsBar" in script
-    assert "renderMetricsBar(tab)" in script
+    assert "METRIC_TOGGLES" not in script
+    assert "renderMetricsBar" not in script
+    # Σ и воронка рисуются в шапке по ColumnsSettings.
+    assert 'el("button", "ka-col-btn"' in script or "ka-col-btn" in script
+    assert "col.operation" in script
     # Счётчик: серверный project-набор, кламп X <= Y.
     assert "project_collected" in script
     assert "project_phrases" in script

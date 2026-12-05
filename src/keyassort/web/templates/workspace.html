@@ -61,13 +61,13 @@
   .ka-compare-matrix th { position: sticky; top: 0; background: #f3f3f3; z-index: 1; }
   .ka-compare-matrix td.ka-compare-pos { width: 42px; text-align: center;
     color: #666; background: #fafafa; }
-  /* Панель частотности/метрик над таблицей: кнопки-переключатели столбцов. */
-  .ka-metrics-bar { display: flex; align-items: center; gap: 3px; flex-wrap: wrap;
-    padding: 2px 6px; border-bottom: 1px solid #d7d7d7; background: #f4f4f4; }
-  .ka-metric-btn { padding: 1px 7px; border: 1px solid #c2c2c2; border-radius: 3px;
-    background: #fbfbfb; color: #444; font: inherit; font-size: 11px; cursor: pointer; }
-  .ka-metric-btn.active { background: #dfeee4; border-color: #7aa98c;
-    color: #145c33; font-weight: 600; }
+  /* WinForms-раскладка форм: подпись слева от поля, ряды в две колонки. */
+  .ka-form-row { display: flex; gap: 16px; flex-wrap: wrap; }
+  .ka-inline { flex-direction: row !important; align-items: center; gap: 8px !important; }
+  .ka-inline select { min-width: 200px; }
+  .ka-dupes-head { display: flex; align-items: center; justify-content: space-between; }
+  .ka-dupes-list { width: 100%; min-height: 180px; border: 1px solid #7a7a7a;
+    background: #fff; font: inherit; font-size: 12px; padding: 3px 5px; resize: vertical; }
   /* «Где собирать?»: радио + свой селект режима в каждой строке. */
   .ka-place-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
   .ka-place-row select { min-width: 220px; }
@@ -307,8 +307,6 @@
           </div>
         </div>
       </div>
-      <div class="ka-metrics-bar" data-metrics-bar="clusters" role="toolbar"
-        aria-label="Колонки частотности и метрик левой панели"></div>
       <div class="ka-table" data-table="clusters" role="tree" tabindex="0">
         <div class="ka-grid-head" data-grid-head="clusters" role="row"></div>
       </div>
@@ -382,8 +380,6 @@
           </div>
         </div>
       </div>
-      <div class="ka-metrics-bar" data-metrics-bar="results" role="toolbar"
-        aria-label="Колонки частотности и метрик правой панели"></div>
       <div class="ka-table" data-table="results" role="tree" tabindex="0">
         <div class="ka-grid-head" data-grid-head="results" role="row"></div>
       </div>
@@ -1279,31 +1275,34 @@
     <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-duplicates-title">
       <div class="ka-dialog-head"><span id="ka-duplicates-title">Неявные дубли</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
-        <label>Область поиска
-          <select data-duplicates-scope>
-            <option value="all">Слева и справа</option>
-            <option value="clusters">Только слева</option>
-            <option value="results">Только справа</option>
-          </select>
-        </label>
-        <label>Вкладки
-          <select data-duplicates-tabs>
-            <option value="current">Текущая вкладка</option>
-            <option value="all" selected>Все вкладки</option>
-          </select>
-        </label>
-        <label>Словоформа
-          <select data-duplicates-wordform>
-            <option value="general" selected>Общая</option>
-            <option value="exact">Точная</option>
-          </select>
-        </label>
-        <label>Слова исключения
-          <input type="text" data-duplicates-exclude placeholder="Слова через запятую">
-        </label>
-        <div class="ka-row-inline">
+        <div class="ka-form-row">
+          <label class="ka-inline">Область поиска
+            <select data-duplicates-scope>
+              <option value="all">Слева и справа</option>
+              <option value="clusters">Только слева</option>
+              <option value="results">Только справа</option>
+            </select>
+          </label>
+          <label class="ka-inline">Вкладки
+            <select data-duplicates-tabs>
+              <option value="current">Текущая вкладка</option>
+              <option value="all" selected>Все вкладки</option>
+            </select>
+          </label>
+        </div>
+        <div class="ka-form-row">
+          <label class="ka-inline">Словоформа
+            <select data-duplicates-wordform>
+              <option value="general" selected>Общая</option>
+              <option value="exact">Точная</option>
+            </select>
+          </label>
+        </div>
+        <div class="ka-dupes-head">
+          <span>Слова исключения</span>
           <button type="button" class="ka-btn" data-duplicates-exclude-list>Добавить списком</button>
         </div>
+        <textarea class="ka-dupes-list" rows="9" data-duplicates-exclude placeholder="Слова через запятую"></textarea>
         <div data-duplicates-batch hidden>
           <textarea rows="3" data-duplicates-batch-text placeholder="Слова через новую строку"></textarea>
           <button type="button" class="ka-btn" data-duplicates-batch-add>Добавить слова</button>
@@ -1311,7 +1310,6 @@
         <div class="ka-collect-result" data-duplicates-result></div>
       </div>
       <div class="ka-dialog-foot">
-        <button type="button" class="ka-btn" data-close>Закрыть</button>
         <button type="button" class="ka-btn ka-btn-primary" data-confirm="duplicates">Найти</button>
       </div>
     </div>

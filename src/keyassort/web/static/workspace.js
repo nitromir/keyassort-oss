@@ -374,13 +374,13 @@
     var visible = (data.columns || []).filter(function (col) { return col.visible; })
       .sort(function (a, b) { return a.position - b.position; });
     visible.forEach(function (col) {
-      // Σ / funnel are right-pane controls in the reference: the left pane
-      // header has neither icon.
+      // Живой оракул: Σ и воронка есть на метрических столбцах ОБЕИХ
+      // панелей (проверено на скриншоте главного окна 3.2.5).
       keys.push({
         key: col.key,
         label: col.label,
-        aggregate: tab === "results" && !!col.aggregate,
-        filterable: tab === "results" && !!col.filterable,
+        aggregate: !!col.aggregate,
+        filterable: !!col.filterable,
         operation: col.operation || ""
       });
     });
@@ -394,66 +394,6 @@
     return { keys: keys, template: keys.map(function (item) { return item.width; }).join(" ") };
   }
 
-  /* --- панель частотности/метрик над таблицей -------------------------- *
-   * Кнопка панели = столбец данных. Состояние — ka.metrics.<tab> в
-   * localStorage, поэтому переживает перерисовку и перезагрузку. */
-  var METRIC_TOGGLES = [
-    { key: "P_N1", label: "WS" },
-    { key: "P_N2", label: "M" },
-    { key: "P_N3", label: "M!" },
-    { key: "P_S1", label: "[M]" },
-    { key: "P_S2", label: "[!M]" },
-    { key: "P_N4", label: "CPC" },
-    { key: "CntMainPage", label: "M..." },
-    { key: "P_S3", label: "Language" },
-    { key: "P_S4", label: "Vertical" }
-  ];
-  function metricState(tab) {
-    try {
-      var stored = JSON.parse(localStorage.getItem("ka.metrics." + tab) || "{}");
-      return stored && typeof stored === "object" ? stored : {};
-    } catch (err) {
-      return {};
-    }
-  }
-  function applyMetricToggles(tab) {
-    var stored = metricState(tab);
-    (state.tabs[tab].columns || []).forEach(function (col) {
-      if (Object.prototype.hasOwnProperty.call(stored, col.key)) {
-        col.visible = !!stored[col.key];
-      }
-    });
-  }
-  function toggleMetric(tab, key) {
-    var col = columnMeta(tab, key);
-    if (!col) return;
-    var stored = metricState(tab);
-    stored[key] = !col.visible;
-    try {
-      localStorage.setItem("ka.metrics." + tab, JSON.stringify(stored));
-    } catch (err) { /* приватный режим — состояние живёт до перезагрузки */ }
-    col.visible = !col.visible;
-    renderHead(tab);
-    renderTab(tab);
-    renderMetricsBar(tab);
-    setStatus("Столбец «" + col.label + "» " + (col.visible ? "показан" : "скрыт"));
-  }
-  function renderMetricsBar(tab) {
-    var host = qs('[data-metrics-bar="' + tab + '"]');
-    if (!host) return;
-    host.textContent = "";
-    METRIC_TOGGLES.forEach(function (item) {
-      var col = columnMeta(tab, item.key);
-      if (!col) return;
-      var button = el("button", "ka-metric-btn" + (col.visible ? " active" : ""), item.label);
-      button.type = "button";
-      button.dataset.metricKey = item.key;
-      button.setAttribute("aria-pressed", col.visible ? "true" : "false");
-      button.title = (col.visible ? "Скрыть" : "Показать") + " столбец «" + col.label + "»";
-      button.addEventListener("click", function () { toggleMetric(tab, item.key); });
-      host.appendChild(button);
-    });
-  }
   function renderHead(tab) {
     var head = qs('[data-grid-head="' + tab + '"]');
     if (!head) return;
@@ -550,8 +490,7 @@
         (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "")
       );
       data.columns = payload.columns || [];
-      applyMetricToggles(tab);
-      data.widths = {};
+        data.widths = {};
       Object.keys(payload.widths || {}).forEach(function (key) {
         data.widths[key] = String(payload.widths[key]) + "px";
       });
@@ -561,7 +500,6 @@
       data.widths = {};
     }
     renderHead(tab);
-    renderMetricsBar(tab);
   }
   /* --- per-column Σ / funnel popups ------------------------------------ */
 
@@ -993,6 +931,8 @@
         chip.textContent = String(
           (data.filter.trim() ? 1 : 0) + (data.words ? 1 : 0)
         );
+        // Оракул не рисует бейдж, пока фильтров нет.
+        chip.hidden = chip.textContent === "0";
       }
     });
   }
@@ -1006,7 +946,10 @@
     data.op = op ? op.value : "contains";
     data.words = words ? Math.max(0, Number(words.value) || 0) : 0;
     var chip = qs('[data-filter-count="' + tab + '"]');
-    if (chip) chip.textContent = String((data.filter.trim() ? 1 : 0) + (data.words ? 1 : 0));
+    if (chip) {
+      chip.textContent = String((data.filter.trim() ? 1 : 0) + (data.words ? 1 : 0));
+      chip.hidden = chip.textContent === "0";
+    }
     saveFilterState(tab);
     loadTree(tab);
   }
@@ -1022,7 +965,7 @@
     if (input) input.value = "";
     if (op) op.value = "contains";
     if (words) words.value = "";
-    if (chip) chip.textContent = "0";
+    if (chip) { chip.textContent = "0"; chip.hidden = true; }
     saveFilterState(tab);
     loadTree(tab);
   }

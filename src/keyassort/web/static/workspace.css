@@ -1041,11 +1041,37 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
 .ka-topics-table th { position: sticky; top: 0; background: #f0f0f0; z-index: 1; }
 .ka-topics-table td.ka-topics-num { text-align: right; font-variant-numeric: tabular-nums; }
 .ka-topics-table a { color: #0a58a5; }
-/* Окно топов строки: счётчик фиксирован, URL переносится, без гор. скролла. */
+/* Окно топов строки: колонки как в frmTop, URL не выталкивает числа. */
 .ka-row-tops-table { table-layout: fixed; }
-.ka-row-tops-table th:first-child, .ka-row-tops-table td:first-child { width: 34px; }
-.ka-row-tops-table th:nth-child(2), .ka-row-tops-table td:nth-child(2) { width: 118px; }
-.ka-row-tops-table td:last-child { overflow-wrap: anywhere; }
+.ka-row-tops-table th:first-child, .ka-row-tops-table td:first-child { width: 96px; }
+.ka-row-tops-table th:nth-child(3), .ka-row-tops-table td:nth-child(3) { width: 100px; }
+.ka-row-tops-table th:nth-child(4), .ka-row-tops-table td:nth-child(4) { width: 100px; }
+.ka-row-tops-table td:nth-child(2) { overflow: hidden; }
+.ka-row-tops-table td:nth-child(2) a { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ka-row-tops-index { white-space: nowrap; }
+.ka-row-tops-index input { margin: 0 5px 0 3px; vertical-align: middle; }
+.ka-row-tops-toggle {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  margin-right: 3px;
+  border: 1px solid #9a9a9a;
+  background: #fff;
+  color: #222;
+  font: 11px/12px "Segoe UI", sans-serif;
+  text-align: center;
+  vertical-align: middle;
+  cursor: pointer;
+}
+.ka-row-tops-spacer { display: inline-block; width: 14px; margin-right: 3px; }
+.ka-row-tops-num { display: inline-block; min-width: 14px; text-align: right; }
+.ka-row-tops-child td { color: #333; }
+.ka-row-tops-child td:nth-child(2) {
+  padding-left: 30px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .ka-export-count { color: #2b6f47; font-weight: 600; }
 
 /* «Сбор поисковых подсказок» — раскладка оракула (docs 3-11-2). */

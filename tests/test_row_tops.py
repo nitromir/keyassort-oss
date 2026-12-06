@@ -182,7 +182,7 @@ def test_group_aggregate_counts_phrases_and_average_position(
     ).json()
     rows = _rows_by_url(payload)
     assert set(rows) == {"https://shared.example/", "https://single.example/"}
-    # frmTop: URL / Cnt / NPP / CntTOP / CountPhrases / MiddlePosition.
+    # Сырые агрегаты API: Cnt/NPP/CntTOP/CountPhrases/MiddlePosition.
     shared_row = rows["https://shared.example/"]
     assert shared_row["phrases"] == 2
     assert shared_row["avg_position"] == 3
@@ -192,6 +192,42 @@ def test_group_aggregate_counts_phrases_and_average_position(
     assert rows["https://single.example/"]["phrases"] == 1
     assert rows["https://single.example/"]["avg_position"] == 1
     assert payload["rows"][0]["url"] == "https://shared.example/"
+
+
+def test_group_url_expands_to_phrases_with_position(
+    client, kap_path: Path
+) -> None:
+    """Раскрытие URL в frmTop: фраза и её лучшая позиция."""
+    group_id = _group_id(kap_path, "agency")
+    first_phrase = _phrase_id(kap_path, "crm for agency")
+    second_phrase = _phrase_id(kap_path, "best crm for agencies")
+    shared = _add_url(kap_path, "https://expand.example/")
+    _add_hit(kap_path, first_phrase, shared, 6)
+    _add_hit(kap_path, first_phrase, shared, 2)
+    _add_hit(kap_path, second_phrase, shared, 4)
+
+    payload = client.get(
+        "/api/workspace/row-tops/phrases",
+        params={
+            "kind": "group",
+            "id": group_id,
+            "engine": "google",
+            "url": "https://expand.example/",
+        },
+    ).json()
+    positions = {row["phrase"]: row["position"] for row in payload["phrases"]}
+    assert positions == {"crm for agency": 2, "best crm for agencies": 4}, payload
+
+    missing = client.get(
+        "/api/workspace/row-tops/phrases",
+        params={"kind": "phrase", "id": first_phrase, "url": "https://expand.example/"},
+    )
+    assert missing.status_code == 400
+    empty = client.get(
+        "/api/workspace/row-tops/phrases",
+        params={"kind": "group", "id": group_id, "url": ""},
+    )
+    assert empty.status_code == 400
 
 
 def test_cluster_aggregate_includes_descendant_clusters(client, kap_path: Path) -> None:
@@ -254,7 +290,9 @@ def test_popup_markup_and_row_icon_wiring() -> None:
     assert '"/api/workspace/row-tops?"' in script
     assert "'[data-action=\"topics\"]'" in script
     assert "navigator.clipboard.writeText" in script
-    # Оракул: в группе только URL и «Кол-во фраз», счётчик слева от URL.
-    assert 'metricLabel = grouped ? "Кол-во фраз" : "Позиция"' in script
-    assert '[metricLabel, "URL"]' in script
+    # frmTop оракула: №, URL, «Кол-во фраз», «Сред. позиц.».
+    assert '["URL", "Кол-во фраз", "Сред. позиц."]' in script
+    assert '["URL", "Позиция"]' in script
+    assert '"/api/workspace/row-tops/phrases?"' in script
+    assert "ka-row-tops-toggle" in script
     assert "ka-row-tops-table" in script

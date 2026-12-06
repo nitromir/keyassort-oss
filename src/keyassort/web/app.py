@@ -6497,6 +6497,81 @@ def create_app(
             "rows": rows,
         }
 
+    @app.get("/api/workspace/row-tops/phrases")
+    def workspace_row_tops_phrases(
+        request: Request,
+        kind: str = "group",
+        id: int = 0,
+        engine: str = "google",
+        url: str = "",
+    ):
+        """Phrases behind one URL row of the group/cluster tops window.
+
+        The vendor ``frmTop`` is a tree: a URL row expands to the phrases it
+        ranks for and their best position, shown as ``фраза (позиция)``.
+        Children are loaded lazily so a 60k-URL group stays cheap.
+        """
+        normalized = _normalize_engine(engine)
+        engine_id = _engine_code(normalized)
+        scope = str(kind or "").strip().lower()
+        if scope not in ("group", "cluster"):
+            raise WebError("Фразы есть только у группы или кластера", 400)
+        target = str(url or "").strip()
+        if not target:
+            raise WebError("Не указан URL", 400)
+        scope_id = int(id)
+        if scope == "group" and scope_id <= 0:
+            raise WebError("Не указана группа", 400)
+        rows: list[dict[str, Any]] = []
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            conn = project.connection
+            if not db.table_exists(conn, "SprUrls") or not db.table_exists(conn, "UrlsAll"):
+                return {"url": target, "phrases": rows}
+            if scope == "group" and db.table_exists(conn, "ResTable"):
+                sql = (
+                    "WITH RECURSIVE subtree(id) AS ("
+                    "  SELECT id FROM ResTable WHERE id = ? AND isGroup = 1"
+                    "  UNION ALL"
+                    "  SELECT r.id FROM ResTable r JOIN subtree s ON r.parentID = s.id"
+                    "  WHERE r.isGroup = 1"
+                    ") "
+                    "SELECT COALESCE(NULLIF(r.Phrase, ''), p.Phrase) AS cipher, "
+                    "MIN(s.npp) AS npp "
+                    "FROM SprUrls s "
+                    "JOIN UrlsAll u ON u.id = s.id_url "
+                    "JOIN ResTable r ON r.PhraseID = s.id_phrase AND r.isGroup = 0 "
+                    "JOIN subtree ON subtree.id = r.parentID "
+                    "LEFT JOIN Phrases p ON p.Id = r.PhraseID "
+                    "WHERE s.SearchSystem = ? AND s.Disabled = 0 "
+                    "AND u.url = ? AND u.url <> '' "
+                    "GROUP BY r.PhraseID ORDER BY npp, r.PhraseID"
+                )
+                rows = [
+                    {"phrase": _decrypt(row["cipher"]), "position": int(row["npp"])}
+                    for row in conn.execute(sql, (scope_id, engine_id, target))
+                ]
+            elif scope == "cluster" and db.table_exists(conn, "Phrases"):
+                sql = (
+                    "WITH RECURSIVE tree(id) AS ("
+                    "  SELECT Id FROM Clusters WHERE Id = ?"
+                    "  UNION ALL"
+                    "  SELECT c.Id FROM Clusters c JOIN tree t ON c.ParentID = t.id"
+                    ") "
+                    "SELECT p.Phrase AS cipher, MIN(s.npp) AS npp "
+                    "FROM SprUrls s "
+                    "JOIN UrlsAll u ON u.id = s.id_url "
+                    "JOIN Phrases p ON p.Id = s.id_phrase "
+                    "WHERE p.Cluster IN (SELECT id FROM tree) "
+                    "AND s.SearchSystem = ? AND s.Disabled = 0 "
+                    "AND u.url = ? AND u.url <> '' "
+                    "GROUP BY p.Id ORDER BY npp, p.Id"
+                )
+                rows = [
+                    {"phrase": _decrypt(row["cipher"]), "position": int(row["npp"])}
+                    for row in conn.execute(sql, (scope_id, engine_id, target))
+                ]
+        return {"url": target, "phrases": rows}
+
     # -- settings ------------------------------------------------------------
 
     @app.get("/api/workspace/settings")

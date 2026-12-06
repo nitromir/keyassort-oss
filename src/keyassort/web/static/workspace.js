@@ -152,6 +152,13 @@
     if (!isFinite(num)) return String(value);
     return num.toLocaleString("ru-RU", { maximumFractionDigits: 2 });
   }
+  // frmTop оракула печатает счётчики и среднюю позицию целыми без разрядов.
+  function fmtOracleInt(value) {
+    if (value === null || value === undefined || value === "") return "";
+    var num = Number(value);
+    if (!isFinite(num)) return String(value);
+    return String(Math.round(num));
+  }
   function geoValue(value) {
     if (value === null || value === undefined || value === "") return "";
     var num = Number(value);
@@ -2038,7 +2045,7 @@
 
   /* --- row tops popup -------------------------------------------------- */
 
-  var rowTops = { context: null, engine: "google", rows: [] };
+  var rowTops = { context: null, engine: "google", rows: [], childCache: {} };
 
   function rowTopsContext(tab, kind, payload) {
     if (kind === "group") {
@@ -2105,6 +2112,7 @@
     rowTops.context = context;
     rowTops.engine = state.engine === "yandex" ? "yandex" : "google";
     rowTops.rows = [];
+    rowTops.childCache = {};
     updateRowTopsEngines();
     openModal("row-tops");
     loadRowTops();
@@ -2117,6 +2125,7 @@
     if (!context || !host) return;
     host.textContent = "Загрузка…";
     summary.textContent = "";
+    rowTops.childCache = {};
     var params = new URLSearchParams();
     params.set("kind", context.kind);
     params.set("id", String(context.id));
@@ -2147,50 +2156,150 @@
     var table = el("table", "ka-row-tops-table");
     var head = el("thead", "");
     var headRow = el("tr", "");
-    var checkHead = el("th", "");
-    var all = document.createElement("input");
-    all.type = "checkbox";
-    all.title = "Отметить все";
-    all.addEventListener("change", function () {
-      qsa("[data-row-tops-check]", host).forEach(function (box) { box.checked = all.checked; });
-    });
-    checkHead.appendChild(all);
-    headRow.appendChild(checkHead);
-    // Оракул: в окне группы URL и «Кол-во фраз», позиции — по раскрытию.
-    // Счётчик слева от URL, чтобы длинный адрес не выталкивал его из виду.
-    var metricLabel = grouped ? "Кол-во фраз" : "Позиция";
-    [metricLabel, "URL"].forEach(function (label) {
+    headRow.appendChild(el("th", "", "№"));
+    // frmTop оракула: №, URL, «Кол-во фраз», «Сред. позиц.».
+    var labels = grouped
+      ? ["URL", "Кол-во фраз", "Сред. позиц."]
+      : ["URL", "Позиция"];
+    labels.forEach(function (label) {
       var th = el("th", "", label);
-      if (label !== "URL") th.style.textAlign = "right";
+      if (label !== "URL") th.classList.add("ka-topics-num");
       headRow.appendChild(th);
     });
     head.appendChild(headRow);
     table.appendChild(head);
     var body = el("tbody", "");
     rows.forEach(function (row, index) {
-      var tr = el("tr", "");
-      var checkCell = el("td", "");
+      var tr = el("tr", "ka-row-tops-url");
+      tr.dataset.url = row.url || "";
+      var indexCell = el("td", "ka-row-tops-index");
+      if (grouped) {
+        var toggle = el("button", "ka-row-tops-toggle", "+");
+        toggle.type = "button";
+        toggle.title = "Показать фразы";
+        toggle.addEventListener("click", function () { toggleRowTops(tr, row); });
+        indexCell.appendChild(toggle);
+      } else {
+        indexCell.appendChild(el("span", "ka-row-tops-spacer", ""));
+      }
       var box = document.createElement("input");
       box.type = "checkbox";
       box.dataset.rowTopsCheck = "1";
       box.value = row.url || "";
-      checkCell.appendChild(box);
-      tr.appendChild(checkCell);
-      var metric = grouped
-        ? (row.phrases != null ? row.phrases : 1)
-        : (row.position != null ? row.position : row.npp);
-      tr.appendChild(el("td", "ka-topics-num", fmtNumber(metric)));
+      box.addEventListener("change", function () {
+        qsa("[data-row-tops-child-check]", tr).forEach(function (child) {
+          child.checked = box.checked;
+        });
+      });
+      indexCell.appendChild(box);
+      indexCell.appendChild(el("span", "ka-row-tops-num", String(index + 1)));
+      tr.appendChild(indexCell);
       var urlCell = el("td", "");
       var link = el("a", "", row.url || "");
       link.href = row.url || "#";
       link.target = "_blank";
       link.rel = "noopener";
+      link.title = row.url || "";
       urlCell.appendChild(link);
       tr.appendChild(urlCell);
+      if (grouped) {
+        tr.appendChild(el("td", "ka-topics-num", fmtOracleInt(row.phrases != null ? row.phrases : 1)));
+        tr.appendChild(el("td", "ka-topics-num", fmtOracleInt(row.avg_position != null ? row.avg_position : row.position)));
+      } else {
+        tr.appendChild(el("td", "ka-topics-num", fmtOracleInt(row.position != null ? row.position : row.npp)));
+      }
       body.appendChild(tr);
     });
     table.appendChild(body);
     host.appendChild(table);
+  }
+
+  function removeRowTopsChildren(tr) {
+    var next = tr.nextElementSibling;
+    while (next && next.dataset.rowTopsChild === "1") {
+      var victim = next;
+      next = next.nextElementSibling;
+      victim.remove();
+    }
+  }
+
+  function insertRowTopsChildren(tr, phrases) {
+    removeRowTopsChildren(tr);
+    var grouped = rowTops.context && rowTops.context.kind !== "phrase";
+    var anchor = tr;
+    if (!phrases.length) {
+      var empty = el("tr", "ka-row-tops-child");
+      empty.dataset.rowTopsChild = "1";
+      var cell = el("td", "ka-hint", "Нет фраз.");
+      cell.colSpan = grouped ? 4 : 3;
+      empty.appendChild(cell);
+      anchor.after(empty);
+      return;
+    }
+    phrases.forEach(function (item) {
+      var child = el("tr", "ka-row-tops-child");
+      child.dataset.rowTopsChild = "1";
+      var first = el("td", "ka-row-tops-index");
+      first.appendChild(el("span", "ka-row-tops-spacer", ""));
+      var box = document.createElement("input");
+      box.type = "checkbox";
+      box.dataset.rowTopsCheck = "1";
+      box.dataset.rowTopsChildCheck = "1";
+      box.value = item.phrase || "";
+      first.appendChild(box);
+      child.appendChild(first);
+      var phraseCell = el("td", "");
+      phraseCell.appendChild(document.createTextNode(
+        (item.phrase || "") + " (" + fmtOracleInt(item.position) + ")"
+      ));
+      phraseCell.title = item.phrase || "";
+      child.appendChild(phraseCell);
+      child.appendChild(el("td", "ka-topics-num", ""));
+      if (grouped) child.appendChild(el("td", "ka-topics-num", ""));
+      anchor.after(child);
+      anchor = child;
+    });
+  }
+
+  async function toggleRowTops(tr, row) {
+    if (tr.dataset.open === "1") {
+      tr.dataset.open = "0";
+      tr.querySelector(".ka-row-tops-toggle").textContent = "+";
+      removeRowTopsChildren(tr);
+      return;
+    }
+    if (tr.dataset.loading === "1") return;
+    tr.dataset.open = "1";
+    tr.querySelector(".ka-row-tops-toggle").textContent = "−";
+    var cached = rowTops.childCache[row.url];
+    if (cached) {
+      insertRowTopsChildren(tr, cached);
+      return;
+    }
+    tr.dataset.loading = "1";
+    var loading = el("tr", "ka-row-tops-child");
+    loading.dataset.rowTopsChild = "1";
+    var cell = el("td", "ka-hint", "Загрузка…");
+    cell.colSpan = 4;
+    loading.appendChild(cell);
+    tr.after(loading);
+    var context = rowTops.context;
+    var params = new URLSearchParams();
+    params.set("kind", context.kind);
+    params.set("id", String(context.id));
+    params.set("engine", rowTops.engine);
+    params.set("url", row.url || "");
+    try {
+      var payload = await api("/api/workspace/row-tops/phrases?" + params.toString());
+      var phrases = payload.phrases || [];
+      rowTops.childCache[row.url] = phrases;
+      loading.remove();
+      if (tr.dataset.open === "1") insertRowTopsChildren(tr, phrases);
+    } catch (err) {
+      loading.firstChild.textContent = "Ошибка: " + err.message;
+    } finally {
+      tr.dataset.loading = "0";
+    }
   }
 
   function copyRowTops() {

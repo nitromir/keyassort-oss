@@ -33,6 +33,7 @@ import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -53,7 +54,7 @@ from keyassort.collect import (
 )
 from keyassort.kap import KapProject
 from keyassort.niche import NicheAnalysis
-from keyassort.positions import PositionStore
+from keyassort.positions import PositionColumn, PositionStore
 from keyassort.serp import SerpRepository
 
 __all__ = ["create_app", "main"]
@@ -727,6 +728,7 @@ COLUMN_KEYS = (
     "P_S2",
     "P_S3",
     "P_S4",
+    "P_S5",
 )
 COLUMN_LABELS = {
     "CountItems": "кол-во",
@@ -734,7 +736,7 @@ COLUMN_LABELS = {
     "GeoMatchesGoogle": "G - Geo",
     "CntMainPage": "Гл-х Страниц Яндекс",
     "RelevantPage": "Релевантная страница",
-    "Comment": "Комментарий",
+    "Comment": "URL",
     "P_N1": "Min search volume",
     "P_N2": "Max search volume",
     "P_S1": "Competition",
@@ -743,9 +745,59 @@ COLUMN_LABELS = {
     "P_S2": "Market",
     "P_S3": "Language",
     "P_S4": "Vertical",
+    "P_S5": "URL",
 }
 DEFAULT_COLUMNS = ("CountItems", "P_N1", "P_S3", "P_S4")
 PALETTE_SIZE = 8
+
+
+def _position_column_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Rows of ``PositionColumnsSettings`` as plain dictionaries."""
+    if not db.table_exists(conn, "PositionColumnsSettings"):
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT NameIn, ParsingType, URL, Subdomain, TOP, GoogleDomain, "
+            "RegionId, Language, Device FROM PositionColumnsSettings ORDER BY NameIn"
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [dict(row) for row in rows]
+
+
+def _position_column_label(row: Mapping[str, Any]) -> str:
+    """The oracle's compact profile caption shown in the column manager."""
+    parsing = int(row.get("ParsingType") or 0)
+    engine = {0: "Google", 1: "Yandex", 2: "Yandex XML"}.get(parsing, "Google")
+    provider = "Yandex XML" if parsing == 2 else "XMLRiver.com"
+    domain = str(row.get("GoogleDomain") or "").lstrip(".")
+    domain_label = f"*.{domain}" if domain else ""
+    device = {0: "desktop", 1: "tablet", 2: "mobile"}.get(
+        int(row.get("Device") or 0), ""
+    )
+    return (
+        f"{engine}({row.get('URL') or ''}, {provider}, "
+        f"TOP {int(row.get('TOP') or 0)}, {domain_label}, , "
+        f"{int(row.get('RegionId') or 0)}, {device})"
+    )
+
+
+def _managed_column_keys(conn: sqlite3.Connection) -> list[str]:
+    """Fixed catalogue plus every configured position column."""
+    keys = list(COLUMN_KEYS)
+    for row in _position_column_rows(conn):
+        name = str(row.get("NameIn") or "")
+        if name and name not in keys:
+            keys.append(name)
+    return keys
+
+
+def _next_position_column_name(conn: sqlite3.Connection) -> str:
+    used = {str(row.get("NameIn") or "") for row in _position_column_rows(conn)}
+    index = 1
+    while f"CPS_{index}" in used:
+        index += 1
+    return f"CPS_{index}"
 
 #: Group operations offered by the per-column Σ dialog of the reference
 #: (``frmColumnGroupOperations``: Сумма / Среднее / Минимум / Максимум).
@@ -1661,6 +1713,88 @@ def _workspace_stats(
     }
 
 
+def _workspace_position_stats(
+    project: KapProject, tab_id: int | None, column_name: str
+) -> dict[str, Any]:
+    """Range and movement counters of one position profile.
+
+    Scope: every phrase row of the active right tab (the same scope as the
+    pane's own counters).  The reference scope is not established yet
+    (STAT-03/U), so the UI labels the active profile explicitly instead of
+    pretending the numbers are global.
+    """
+    empty = {
+        "column": column_name,
+        "measured": 0,
+        "top1_3": 0,
+        "top4_10": 0,
+        "top11_30": 0,
+        "up": 0,
+        "down": 0,
+        "phrases": 0,
+    }
+    conn = project.connection
+    if not column_name or not db.table_exists(conn, "Positions"):
+        return empty
+    scope, params = _tab_sql("r", tab_id)
+    try:
+        rows = conn.execute(
+            "SELECT p.PhraseId, substr(p.Date, 1, 10), p.Value "
+            "FROM Positions p JOIN ResTable r ON r.PhraseID = p.PhraseId "
+            "WHERE r.isGroup = 0 AND r.Disabled = 0 AND p.NameIn = ?" + scope +
+            " ORDER BY p.PhraseId, p.Date, p.id",
+            [column_name, *params],
+        ).fetchall()
+        phrases = int(
+            conn.execute(
+                "SELECT count(*) FROM ResTable r WHERE r.isGroup = 0 "
+                "AND r.Disabled = 0" + scope,
+                params,
+            ).fetchone()[0]
+        )
+    except sqlite3.Error:
+        return empty
+    # Same date is one measurement; a later row replaces it.
+    history: dict[int, list[tuple[str, int]]] = {}
+    for phrase_id, date, value in rows:
+        bucket = history.setdefault(int(phrase_id or 0), [])
+        item = (str(date or ""), int(value or 0))
+        if bucket and bucket[-1][0] == item[0]:
+            bucket[-1] = item
+        else:
+            bucket.append(item)
+    top1_3 = top4_10 = top11_30 = measured = up = down = 0
+    for bucket in history.values():
+        latest = bucket[-1]
+        value = latest[1]
+        measured += 1
+        if 1 <= value <= 3:
+            top1_3 += 1
+        elif 4 <= value <= 10:
+            top4_10 += 1
+        elif 11 <= value <= 30:
+            top11_30 += 1
+        if len(bucket) < 2:
+            continue
+        previous = bucket[-2][1]
+        # Entry/exit are counted separately by the oracle (STAT-02/U).
+        if previous > 0 and value > 0:
+            if value < previous:
+                up += 1
+            elif value > previous:
+                down += 1
+    return {
+        "column": column_name,
+        "measured": measured,
+        "top1_3": top1_3,
+        "top4_10": top4_10,
+        "top11_30": top11_30,
+        "up": up,
+        "down": down,
+        "phrases": phrases,
+    }
+
+
 _PHRASE_FIELDS = (
     "P_N1",
     "P_N2",
@@ -1670,7 +1804,102 @@ _PHRASE_FIELDS = (
     "P_S2",
     "P_S3",
     "P_S4",
+    "P_S5",
 )
+
+
+def _workspace_position_values(
+    conn: sqlite3.Connection, phrase_ids: Sequence[int]
+) -> dict[int, dict[str, dict[str, Any]]]:
+    """Latest and previous position per phrase/column for the right-pane table."""
+    if not phrase_ids or not db.table_exists(conn, "Positions"):
+        return {}
+    marks = ",".join("?" for _ in phrase_ids)
+    try:
+        rows = conn.execute(
+            "SELECT p.PhraseId, p.NameIn, p.Date, p.Value, COALESCE(u.url, '') "
+            "FROM Positions p LEFT JOIN UrlsAll u ON u.id = p.URLID "
+            f"WHERE p.PhraseId IN ({marks}) "
+            "ORDER BY p.PhraseId, p.NameIn, p.Date, p.id",
+            [int(value) for value in phrase_ids],
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    histories: dict[int, dict[str, list[dict[str, Any]]]] = {}
+    for row in rows:
+        phrase_id = int(row[0] or 0)
+        name = str(row[1] or "")
+        histories.setdefault(phrase_id, {}).setdefault(name, []).append(
+            {
+                "date": str(row[2] or "")[:10],
+                "value": int(row[3] or 0),
+                "url": str(row[4] or ""),
+            }
+        )
+    result: dict[int, dict[str, dict[str, Any]]] = {}
+    for phrase_id, columns in histories.items():
+        result[phrase_id] = {}
+        for name, history in columns.items():
+            latest = history[-1]
+            previous = history[-2]["value"] if len(history) > 1 else None
+            result[phrase_id][name] = {
+                "date": latest["date"],
+                "value": latest["value"],
+                "previous": previous,
+                "url": latest["url"],
+            }
+    return result
+
+
+def _workspace_position_history_values(
+    conn: sqlite3.Connection, phrase_ids: Sequence[int], column: str
+) -> dict[int, list[dict[str, Any]]]:
+    """All dated measurements of one profile for the advanced table."""
+    if not phrase_ids or not column or not db.table_exists(conn, "Positions"):
+        return {}
+    marks = ",".join("?" for _ in phrase_ids)
+    try:
+        rows = conn.execute(
+            "SELECT p.PhraseId, substr(p.Date, 1, 10), p.Value, COALESCE(u.url, '') "
+            "FROM Positions p LEFT JOIN UrlsAll u ON u.id = p.URLID "
+            f"WHERE p.NameIn = ? AND p.PhraseId IN ({marks}) "
+            "ORDER BY p.PhraseId, p.Date, p.id",
+            [column, *[int(value) for value in phrase_ids]],
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    result: dict[int, list[dict[str, Any]]] = {}
+    index: dict[tuple[int, str], int] = {}
+    for phrase_id, date, value, url in rows:
+        key = (int(phrase_id or 0), str(date or ""))
+        item = {"date": str(date or ""), "value": int(value or 0), "url": str(url or "")}
+        history = result.setdefault(key[0], [])
+        if key in index:
+            history[index[key]] = item
+        else:
+            index[key] = len(history)
+            history.append(item)
+    return result
+
+
+def _workspace_position_dates(
+    project: KapProject, tab_id: int | None, column: str, limit: int = 20
+) -> list[str]:
+    """Distinct measurement dates of one profile, newest first."""
+    if not column or not db.table_exists(project.connection, "Positions"):
+        return []
+    scope, params = _tab_sql("r", tab_id)
+    try:
+        rows = project.connection.execute(
+            "SELECT DISTINCT substr(p.Date, 1, 10) FROM Positions p "
+            "JOIN ResTable r ON r.PhraseID = p.PhraseId "
+            "WHERE r.isGroup = 0 AND r.Disabled = 0 AND p.NameIn = ?" + scope +
+            " ORDER BY substr(p.Date, 1, 10) DESC LIMIT ?",
+            [column, *params, int(limit)],
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [str(row[0]) for row in rows if row[0]]
 
 
 def _workspace_phrase_rows(
@@ -1685,6 +1914,7 @@ def _workspace_phrase_rows(
     engine: str = "google",
     search_op: str = "contains",
     min_words: int = 0,
+    history_column: str = "",
 ) -> tuple[list[dict[str, Any]], int | None]:
     """Return one page of phrase rows plus the unpaged total.
 
@@ -1733,9 +1963,11 @@ def _workspace_phrase_rows(
             "r.SortOrder, r.BackColor, r.Disabled, p.GeoMatchesYandex, p.GeoMatchesGoogle, "
             + cnt_column + ", COALESCE(ru.url, ''), r.Comment, "
             + ", ".join(f"v.{name}" for name in _PHRASE_FIELDS)
+            + ", COALESCE(tu.url, '')"
             + " FROM ResTable r LEFT JOIN Phrases p ON p.Id = r.PhraseID "
             f"LEFT JOIN RelevantURL rel ON rel.id = {relevant_column} "
             "LEFT JOIN UrlsAll ru ON ru.id = rel.URLID "
+            "LEFT JOIN UrlsAll tu ON tu.id = p.TargetURLId "
             "LEFT JOIN ParValueImp v ON v.ID = r.PhraseID "
             "WHERE r.isGroup = 0" + disabled_sql + scope + " AND r.parentID = ? "
             "ORDER BY r.SortOrder, r.id"
@@ -1776,10 +2008,20 @@ def _workspace_phrase_rows(
                 "market": params_map.get("P_S2"),
                 "language": params_map.get("P_S3") or "",
                 "vertical": params_map.get("P_S4") or "",
+                "url": params_map.get("P_S5") or "",
+                "target_url": (row[-1] or "") if tab == "results" else "",
                 "marker": False,
             }
         )
     ids = [phrase["phrase_id"] for phrase in phrases if phrase["phrase_id"]]
+    if ids:
+        position_values = _workspace_position_values(conn, ids)
+        for phrase in phrases:
+            phrase["positions"] = position_values.get(phrase["phrase_id"], {})
+    if ids and history_column:
+        histories = _workspace_position_history_values(conn, ids, history_column)
+        for phrase in phrases:
+            phrase["history"] = histories.get(phrase["phrase_id"], [])
     if ids:
         marks = ",".join("?" for _ in ids)
         markers = {
@@ -1839,7 +2081,7 @@ def _width_property_key(tab: str, key: str) -> str:
 def _workspace_widths(conn: sqlite3.Connection, tab: str) -> dict[str, int]:
     """Read the persisted column widths of one pane (vendor ``Properties``)."""
     keys = {"name": None, "strength": None}
-    keys.update({key: None for key in COLUMN_KEYS})
+    keys.update({key: None for key in _managed_column_keys(conn)})
     names = {key: _width_property_key(tab, key) for key in keys}
     marks = ",".join("?" for _ in names)
     try:
@@ -1907,7 +2149,27 @@ def _workspace_columns(conn: sqlite3.Connection, tab_id: int | None) -> list[dic
                 "param_type": meta.get("param_type", ""),
             }
         )
-    columns.sort(key=lambda item: (item["position"], COLUMN_KEYS.index(item["key"])))
+    for index, row in enumerate(_position_column_rows(conn)):
+        key = str(row.get("NameIn") or "")
+        if not key or key in COLUMN_KEYS:
+            continue
+        visible, position = stored.get(key, (True, len(COLUMN_KEYS) + index))
+        columns.append(
+            {
+                "key": key,
+                "label": _position_column_label(row),
+                "visible": bool(visible),
+                "position": int(position),
+                "aggregate": False,
+                "filterable": False,
+                "operation": "",
+                "param_type": "числовое",
+                "position_column": True,
+                "target_url": str(row.get("URL") or ""),
+            }
+        )
+    order = {key: index for index, key in enumerate(_managed_column_keys(conn))}
+    columns.sort(key=lambda item: (item["position"], order.get(item["key"], 10**6)))
     return columns
 
 
@@ -1915,7 +2177,8 @@ def _write_workspace_columns(
     conn: sqlite3.Connection, tab_id: int, visible: Sequence[str]
 ) -> None:
     """Persist the visible column set of one tab (the column manager «Применить»)."""
-    wanted = {key for key in visible if key in COLUMN_KEYS}
+    managed = _managed_column_keys(conn)
+    wanted = {key for key in visible if key in managed}
     existing = {
         str(row[0]): int(row[1] or 0)
         for row in conn.execute(
@@ -1923,7 +2186,7 @@ def _write_workspace_columns(
             (int(tab_id),),
         )
     }
-    for index, key in enumerate(COLUMN_KEYS):
+    for index, key in enumerate(managed):
         flag = 1 if key in wanted else 0
         if key in existing:
             conn.execute(
@@ -1931,10 +2194,11 @@ def _write_workspace_columns(
                 (flag, int(tab_id), key),
             )
         else:
+            position = index if key in COLUMN_KEYS else len(COLUMN_KEYS) + index
             conn.execute(
                 "INSERT INTO ColumnsSettingsByTabs (IdTab, NameIn, Visible, Position, "
                 "AdvancedColumnMode) VALUES (?, ?, ?, ?, 0)",
-                (int(tab_id), key, flag, index),
+                (int(tab_id), key, flag, position),
             )
     conn.commit()
 
@@ -1948,7 +2212,7 @@ def _write_workspace_column_order(
     missing from it keep their current relative order after the moved ones,
     so hidden columns do not jump around when the strip is reordered.
     """
-    wanted = [key for key in order if key in COLUMN_KEYS]
+    wanted = [key for key in order if key in set(_managed_column_keys(conn))]
     # dedupe, keep first occurrence
     seen: set[str] = set()
     ordered: list[str] = []
@@ -1956,6 +2220,7 @@ def _write_workspace_column_order(
         if key not in seen:
             seen.add(key)
             ordered.append(key)
+    managed = _managed_column_keys(conn)
     rows = {
         str(row[0]): int(row[1] or 0)
         for row in conn.execute(
@@ -1963,8 +2228,8 @@ def _write_workspace_column_order(
             (int(tab_id),),
         )
     }
-    remaining = [key for key in COLUMN_KEYS if key not in seen]
-    remaining.sort(key=lambda key: (rows.get(key, COLUMN_KEYS.index(key)), COLUMN_KEYS.index(key)))
+    remaining = [key for key in managed if key not in seen]
+    remaining.sort(key=lambda key: (rows.get(key, 10**6), managed.index(key)))
     final = ordered + remaining
     for index, key in enumerate(final):
         if key in rows:
@@ -2751,6 +3016,7 @@ def create_app(
         op: str = "contains",
         words: int = 0,
         groups: int = 1,
+        history_column: str = "",
     ):
         if tab not in TABS:
             raise WebError(f"Неизвестная вкладка: {tab}", 400)
@@ -2780,6 +3046,11 @@ def create_app(
             )
             stats = _workspace_stats(project, tab, resolved, engine_name)
             tabs = _pane_tabs(project)
+            position_dates = (
+                _workspace_position_dates(project, resolved, history_column)
+                if tab == "results" and history_column
+                else []
+            )
         stats["groups"] = sum(1 for _node, _depth in _walk(nodes))
         return {
             "tab": tab,
@@ -2789,6 +3060,7 @@ def create_app(
             "stats": stats,
             "tabs": tabs,
             "filtered": matcher is not None,
+            "position_dates": position_dates,
         }
 
     @app.get("/api/workspace/phrases")
@@ -2805,6 +3077,7 @@ def create_app(
         filter: str = "",
         op: str = "contains",
         words: int = 0,
+        history_column: str = "",
     ):
         if tab not in TABS:
             raise WebError(f"Неизвестная вкладка: {tab}", 400)
@@ -2817,7 +3090,7 @@ def create_app(
             phrases, total = _workspace_phrase_rows(
                 project, tab, resolved, int(group_id), needle.strip(), limit, offset,
                 include_hidden=bool(hidden), engine=engine_name,
-                search_op=op, min_words=words,
+                search_op=op, min_words=words, history_column=history_column,
             )
         return {
             "tab": tab,
@@ -2921,10 +3194,10 @@ def create_app(
         """Persist a resized column width in the vendor ``Properties`` keys."""
         if tab not in TABS:
             raise WebError(f"Неизвестная вкладка: {tab}", 400)
-        if key not in set(COLUMN_KEYS) | {"name", "strength"}:
-            raise WebError(f"Неизвестный столбец: {key}", 400)
         width = max(30, min(2000, int(width)))
         with _open(request.app.state.kap_path, readonly=False) as project:
+            if key not in set(_managed_column_keys(project.connection)) | {"name", "strength"}:
+                raise WebError(f"Неизвестный столбец: {key}", 400)
             property_name = _write_workspace_width(
                 project.connection, tab, key, width
             )
@@ -2947,11 +3220,11 @@ def create_app(
         if tab not in TABS:
             raise WebError(f"Неизвестная вкладка: {tab}", 400)
         keys = [item.strip() for item in visible.split(",") if item.strip()]
-        unknown = [key for key in keys if key not in COLUMN_KEYS]
-        if unknown:
-            raise WebError(f"Неизвестный столбец: {', '.join(unknown)}", 400)
         with _open(request.app.state.kap_path, readonly=False) as project:
             conn = project.connection
+            unknown = [key for key in keys if key not in set(_managed_column_keys(conn))]
+            if unknown:
+                raise WebError(f"Неизвестный столбец: {', '.join(unknown)}", 400)
             if conn.execute("SELECT 1 FROM Tabs WHERE id = ?", (int(tab_id),)).fetchone() is None:
                 raise WebError(f"Вкладка {tab_id} не найдена", 404)
             _call(_write_workspace_columns, conn, int(tab_id), keys)
@@ -2972,11 +3245,11 @@ def create_app(
         if tab not in TABS:
             raise WebError(f"Неизвестная вкладка: {tab}", 400)
         keys = [item.strip() for item in order.split(",") if item.strip()]
-        unknown = [key for key in keys if key not in COLUMN_KEYS]
-        if unknown:
-            raise WebError(f"Неизвестный столбец: {', '.join(unknown)}", 400)
         with _open(request.app.state.kap_path, readonly=False) as project:
             conn = project.connection
+            unknown = [key for key in keys if key not in set(_managed_column_keys(conn))]
+            if unknown:
+                raise WebError(f"Неизвестный столбец: {', '.join(unknown)}", 400)
             if conn.execute("SELECT 1 FROM Tabs WHERE id = ?", (int(tab_id),)).fetchone() is None:
                 raise WebError(f"Вкладка {tab_id} не найдена", 404)
             _write_workspace_column_order(conn, int(tab_id), keys)
@@ -4046,6 +4319,108 @@ def create_app(
             filename=f"{stem}-compare.xlsx",
             background=BackgroundTask(_cleanup, tmp_path),
         )
+
+    @app.post("/api/workspace/positions/columns", dependencies=writable)
+    def workspace_create_position_column(
+        request: Request,
+        source: str = Form("google"),
+        url: str = Form(""),
+        subdomain: int = Form(0),
+        top: int = Form(20),
+        google_domain: str = Form(".com"),
+        region_id: int = Form(0),
+        language: str = Form("-"),
+        device: int = Form(0),
+    ):
+        """Create a configured position column (the manager's «Добавить» flow)."""
+        clean_url = url.strip()
+        if not clean_url:
+            raise WebError("Укажите URL сайта", 400)
+        if "://" not in clean_url:
+            clean_url = "https://" + clean_url
+        if not urlsplit(clean_url).hostname:
+            raise WebError("Некорректный URL сайта", 400)
+        engine = source.strip().lower()
+        if engine not in ("google", "yandex", "yandex_xml"):
+            raise WebError("Неизвестный источник позиций", 400)
+        if int(device) not in (0, 1, 2):
+            raise WebError("Неизвестное устройство", 400)
+        if int(top) < 1 or int(top) > 1000:
+            raise WebError("Некорректная глубина сбора", 400)
+        if int(region_id) < 0:
+            raise WebError("Некорректный ID региона", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            name = _next_position_column_name(project.connection)
+            column = PositionColumn(
+                name=name,
+                url=clean_url,
+                subdomain=1 if int(subdomain) else 0,
+                top=int(top),
+                google_domain=google_domain.strip(),
+                region_id=int(region_id),
+                language=(language.strip() or "-"),
+                device=int(device),
+            )
+            _call(PositionStore(project).add_column, column, engine=engine)
+            row = next(
+                (
+                    item
+                    for item in _position_column_rows(project.connection)
+                    if str(item.get("NameIn")) == name
+                ),
+                {},
+            )
+        return {
+            "ok": True,
+            "name": name,
+            "label": _position_column_label(row),
+            "column": {
+                "key": name,
+                "label": _position_column_label(row),
+                "source": engine,
+            },
+        }
+
+    @app.get("/api/workspace/position-stats")
+    def workspace_position_stats(
+        request: Request, column: str = "", tab_id: int | None = None
+    ):
+        """Bottom-right counters for one configured position profile."""
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _workspace_position_stats(project, tab_id, column)
+
+    @app.get("/api/workspace/positions/history")
+    def workspace_position_history(
+        request: Request, phrase_id: int, column: str = ""
+    ):
+        """Per-date measurements of one phrase/profile (history dialog)."""
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            conn = project.connection
+            try:
+                rows = conn.execute(
+                    "SELECT p.Date, p.Value, COALESCE(u.url, '') "
+                    "FROM Positions p LEFT JOIN UrlsAll u ON u.id = p.URLID "
+                    "WHERE p.PhraseId = ? AND p.NameIn = ? "
+                    "ORDER BY p.Date, p.id",
+                    (int(phrase_id), column),
+                ).fetchall()
+            except sqlite3.Error:
+                rows = []
+        history = []
+        seen: dict[str, dict[str, Any]] = {}
+        for date, value, url in rows:
+            day = str(date or "")[:10]
+            item = {"date": day, "value": int(value or 0), "url": str(url or "")}
+            if day in seen:
+                history[history.index(seen[day])] = item
+            else:
+                history.append(item)
+            seen[day] = item
+        return {
+            "phrase_id": int(phrase_id),
+            "column": column,
+            "history": history,
+        }
 
     @app.get("/api/workspace/positions")
     def workspace_positions(request: Request):
@@ -5929,11 +6304,13 @@ def create_app(
         entries: str = Form("[]"),
         target: str = Form("clusters"),
         target_id: int = Form(0),
+        url: str = Form(""),
     ):
         """Групповые операции контекстных меню (батч 4).
 
         ``action``: ``move-left`` (отметки в левое дерево), ``transfer``
-        (cut/paste в ``target``/``target_id``), ``reset-url`` (обнулить
+        (cut/paste в ``target``/``target_id``), ``target-url`` (записать
+        ``TargetURLId`` и ``P_S5``), ``reset-url`` (обнулить
         ``TargetURLId``), ``reset-clusters`` (сброс кластеризации поддерева).
         """
         try:
@@ -5951,8 +6328,10 @@ def create_app(
             raise WebError("Не отмечено ни одной строки", 400)
         kind = str(action or "").strip().lower()
         undo = _UndoAction(
-            "move" if kind in ("move-left", "transfer") else "cluster",
-            "Перемещение узлов" if kind in ("move-left", "transfer") else "Сброс кластеров",
+            "target" if kind == "target-url"
+            else ("move" if kind in ("move-left", "transfer") else "cluster"),
+            "Целевой URL" if kind == "target-url"
+            else ("Перемещение узлов" if kind in ("move-left", "transfer") else "Сброс кластеров"),
         )
         with _open(request.app.state.kap_path, readonly=False) as project:
             conn = project.connection
@@ -5985,6 +6364,39 @@ def create_app(
                 if target not in TABS:
                     raise WebError(f"Неизвестная вкладка: {target}", 400)
                 result = _call(project.transfer_nodes, clean, target, int(target_id or 0))
+            elif kind == "target-url":
+                phrase_ids: set[int] = set()
+                for item in clean:
+                    if str(item.get("kind") or "phrase") == "phrase":
+                        phrase_ids.add(int(item.get("phrase_id") or item.get("id") or 0))
+                        continue
+                    group_id = int(item.get("id") or 0)
+                    if group_id <= 0:
+                        continue
+                    phrase_ids.update(
+                        int(row[0])
+                        for row in conn.execute(
+                            "WITH RECURSIVE sub(id) AS ("
+                            "SELECT ? UNION SELECT r.id FROM ResTable r "
+                            "JOIN sub ON r.parentID = sub.id WHERE r.isGroup = 1) "
+                            "SELECT PhraseID FROM ResTable "
+                            "WHERE isGroup = 0 AND parentID IN (SELECT id FROM sub)",
+                            (group_id,),
+                        )
+                        if int(row[0] or 0) > 0
+                    )
+                ids = sorted(phrase_ids)
+                if ids:
+                    marks = ",".join("?" for _ in ids)
+                    undo.capture(
+                        conn, "Phrases", f"Id IN ({marks})", ids,
+                        key="Id", columns=("TargetURLId",),
+                    )
+                    undo.capture(
+                        conn, "ParValueImp", f"ID IN ({marks})", ids,
+                        key="ID", columns=("P_S5",),
+                    )
+                result = {"updated": _call(project.set_target_urls, ids, url)}
             elif kind == "reset-url":
                 ids = [
                     int(item.get("phrase_id") or item.get("id") or 0)

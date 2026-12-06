@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
+from urllib.parse import urlsplit
 
 from . import crypto, db, exporter, importer, languages, project_seed
 from .db import (
@@ -1914,6 +1915,61 @@ class KapProject:
                             (value, *chunk),
                         ).rowcount
                         or 0
+                    )
+            return updated
+
+    def set_target_urls(self, phrase_ids: Iterable[int], url: str) -> int:
+        """Set the oracle target URL (``Phrases.TargetURLId`` and ``P_S5``).
+
+        ``UrlsAll`` is shared by all phrases, so an existing row with the same
+        URL is reused; the vendor keeps the URL text in ``ParValueImp.P_S5``
+        in sync with the reference id.
+        """
+        clean = (url or "").strip()
+        if not clean:
+            raise KapError("target URL must not be empty")
+        if "://" not in clean:
+            clean = "https://" + clean
+        parsed = urlsplit(clean)
+        if not parsed.hostname:
+            raise KapError("invalid target URL")
+        with self._lock:
+            conn = self._require_write()
+            ids = sorted({int(value) for value in phrase_ids if int(value or 0)})
+            if not ids:
+                return 0
+            updated = 0
+            with transaction(conn):
+                row = conn.execute(
+                    "SELECT id FROM UrlsAll WHERE url = ? ORDER BY id LIMIT 1",
+                    (clean,),
+                ).fetchone()
+                url_id = int(row[0]) if row else int(
+                    conn.execute(
+                        "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) "
+                        "VALUES (?, ?, ?, ?)",
+                        (
+                            clean,
+                            parsed.hostname,
+                            parsed.path or "",
+                            parsed.scheme,
+                        ),
+                    ).lastrowid
+                    or 0
+                )
+                for start in range(0, len(ids), 500):
+                    chunk = ids[start : start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    updated += int(
+                        conn.execute(
+                            f"UPDATE Phrases SET TargetURLId = ? WHERE Id IN ({marks})",
+                            (url_id, *chunk),
+                        ).rowcount
+                        or 0
+                    )
+                    conn.execute(
+                        f"UPDATE ParValueImp SET P_S5 = ? WHERE ID IN ({marks})",
+                        (clean, *chunk),
                     )
             return updated
 

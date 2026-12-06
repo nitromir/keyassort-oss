@@ -144,7 +144,12 @@
       <button type="button" class="ka-menu-btn" aria-haspopup="true" aria-expanded="false">Вид</button>
       <div class="ka-menu-list" role="menu">
         <button type="button" role="menuitem" data-action="columns">Управление столбцами</button>
-        <button type="button" role="menuitem" disabled data-tip="В проекте нет столбцов позиций">Расширенный режим столбцов позиций</button>
+        <div class="ka-menu-sub">
+          <button type="button" role="menuitem" aria-haspopup="true">Расширенный режим столбцов позиций</button>
+          <div class="ka-menu-list" role="menu" data-advanced-positions>
+            <button type="button" role="menuitem" data-position-mode="all">Все</button>
+          </div>
+        </div>
         <span class="ka-menu-sep"></span>
         <button type="button" role="menuitem" data-action="toggle-hidden">Показывать скрытые</button>
         <button type="button" role="menuitem" data-action="expand-all">Развернуть всё</button>
@@ -403,6 +408,14 @@
         <span data-status="results">Фраз/групп: —</span>
         <span data-collected="results">Собрано данных: —</span>
         <span data-progress="results">—</span>
+        <span class="ka-position-stats" data-position-stats title="Активный столбец позиций">
+          <span data-pos-stat="top1_3">В топ1-3: 0</span>
+          <span data-pos-stat="top4_10">В топ4-10: 0</span>
+          <span data-pos-stat="top11_30">В топ11-30: 0</span>
+          <span class="ka-pos-arrow up" data-pos-stat="up">↑ 0</span>
+          <span class="ka-pos-arrow down" data-pos-stat="down">↓ 0</span>
+          <button type="button" class="ka-round-btn" data-position-legend title="Легенда позиций">i</button>
+        </span>
         <span class="ka-spacer"></span>
         <button type="button" class="ka-round-btn" data-action="refresh" data-pane="results" data-tip="Обновить">⟳</button>
         <button type="button" class="ka-round-btn" data-action="stop" data-pane="results" data-tip="Остановить загрузку">■</button>
@@ -689,26 +702,158 @@
   </div>
 
   <div class="ka-overlay" data-modal="columns" hidden>
-    <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-columns-title">
+    <div class="ka-dialog ka-dialog-columns" role="dialog" aria-modal="true" aria-labelledby="ka-columns-title">
       <div class="ka-dialog-head"><span id="ka-columns-title">Управление столбцами</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-dialog-body">
-        <div class="ka-row-inline">
+        <div class="ka-columns-top">
+          <select data-columns-action>
+            <option value="toggle" selected>Скрыть/показать столбец</option>
+            <option value="add-position">Добавить столбец для сбора позиций</option>
+          </select>
           <button type="button" class="ka-btn ka-btn-primary" data-confirm="columns">Применить</button>
         </div>
-        <div class="ka-row-inline">
-          <label class="ka-check"><input type="radio" name="columns-pane" value="clusters" checked> Левые вкладки</label>
-          <label class="ka-check"><input type="radio" name="columns-pane" value="results"> Правые вкладки</label>
-          <label>Вкладка
+        <div class="ka-columns-head">
+          <div class="ka-columns-sides">
+            <label class="ka-check"><input type="radio" name="columns-pane" value="clusters" checked> Левые вкладки</label>
+            <label class="ka-check"><input type="radio" name="columns-pane" value="results"> Правые вкладки</label>
+          </div>
+          <label class="ka-columns-tab-label">Вкладка
             <select data-columns-tab></select>
           </label>
         </div>
         <div class="ka-columns-list" data-columns-list></div>
-        <p class="ka-hint">Список и порядок столбцов хранятся в проекте (ColumnsSettingsByTabs).</p>
-        <p class="ka-hint">Тип данных параметра (data-type override, ColumnsSettings.ParamType):</p>
-        <div class="ka-columns-params" data-params-settings-list></div>
       </div>
       <div class="ka-dialog-foot">
         <button type="button" class="ka-btn" data-close>Отмена</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="position-column" hidden>
+    <div class="ka-dialog ka-dialog-position" role="dialog" aria-modal="true" aria-labelledby="ka-position-column-title">
+      <div class="ka-dialog-head"><span id="ka-position-column-title">Создание колонки сбора позиций</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <div class="ka-position-sources">
+          <label class="ka-check"><input type="radio" name="position-source" value="google" checked> Google (XMLRiver)</label>
+          <label class="ka-check"><input type="radio" name="position-source" value="yandex"> Yandex (Живая выдача XMLRiver)</label>
+          <label class="ka-check"><input type="radio" name="position-source" value="yandex_xml"> Yandex XML</label>
+        </div>
+        <div class="ka-position-row">
+          <label>URL сайта <input type="text" data-position-url placeholder="example.com"></label>
+          <label class="ka-check"><input type="checkbox" data-position-subdomain> Учитывать поддомены</label>
+          <label>Область URL
+            <select data-position-scope><option value="domain">Только домен</option></select>
+          </label>
+        </div>
+        <div class="ka-position-row">
+          <label>Собирать
+            <select data-position-top>
+              <option value="10">TOP 10</option>
+              <option value="20" selected>TOP 20</option>
+              <option value="30">TOP 30</option>
+              <option value="50">TOP 50</option>
+              <option value="100">TOP 100</option>
+            </select>
+          </label>
+          <label>Домен www.Google
+            <select data-position-domain>
+              <option value=".com" selected>.com</option>
+              <option value=".ru">.ru</option>
+              <option value=".by">.by</option>
+              <option value=".kz">.kz</option>
+              <option value=".com.ua">.com.ua</option>
+              <option value=".de">.de</option>
+              <option value=".fr">.fr</option>
+              <option value=".es">.es</option>
+              <option value=".it">.it</option>
+              <option value=".co.uk">.co.uk</option>
+            </select>
+          </label>
+        </div>
+        <div class="ka-position-row">
+          <label>ID региона <input type="number" data-position-region-id value="0" min="0"></label>
+          <button type="button" class="ka-btn" data-position-choose-region>Выбрать</button>
+          <label>Язык
+            <select data-position-language>
+              <option value="-" selected>-</option>
+              <option value="Russian">Russian</option>
+              <option value="English">English</option>
+              <option value="Arabic">Arabic</option>
+              <option value="Spanish">Spanish</option>
+              <option value="German">German</option>
+              <option value="French">French</option>
+              <option value="Japanese">Japanese</option>
+              <option value="Korean">Korean</option>
+              <option value="Chinese">Chinese</option>
+            </select>
+          </label>
+        </div>
+        <div class="ka-position-row">
+          <label>Регион <span class="ka-position-region" data-position-region-name></span></label>
+          <label>Устройство
+            <select data-position-device>
+              <option value="0" selected>desktop</option>
+              <option value="1">tablet</option>
+              <option value="2">mobile</option>
+            </select>
+          </label>
+        </div>
+        <p class="ka-hint" data-position-result></p>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Отмена</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="position-column">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="regions" hidden>
+    <div class="ka-dialog ka-dialog-regions" role="dialog" aria-modal="true" aria-labelledby="ka-regions-title">
+      <div class="ka-dialog-head"><span id="ka-regions-title">Регионы</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <label class="ka-regions-search">Поиск <input type="text" data-region-search autocomplete="off"></label>
+        <div class="ka-region-table">
+          <div class="ka-region-head"><span>Регион</span><span>Код</span></div>
+          <div class="ka-region-rows" data-region-list></div>
+        </div>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-close>Cancel</button>
+        <button type="button" class="ka-btn ka-btn-primary" data-confirm="region">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="position-history" hidden>
+    <div class="ka-dialog ka-dialog-position-history" role="dialog" aria-modal="true" aria-labelledby="ka-position-history-title">
+      <div class="ka-dialog-head"><span id="ka-position-history-title">История позиций</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <div class="ka-position-history-profile" data-position-history-profile></div>
+        <div class="ka-position-history-table" data-position-history-table></div>
+        <div class="ka-position-history-chart" data-position-history-chart></div>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn ka-btn-primary" data-close>OK</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="position-legend" hidden>
+    <div class="ka-dialog ka-dialog-position-legend" role="dialog" aria-modal="true" aria-labelledby="ka-position-legend-title">
+      <div class="ka-dialog-head"><span id="ka-position-legend-title">Легенда позиций</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <div class="ka-position-legend">
+          <div><span class="ka-position-legend-value">29</span><span>позиция сайта осталась неизменной</span></div>
+          <div><span class="ka-position-legend-value">-</span><span>сайт не найден</span></div>
+          <div><span class="ka-position-legend-value">12 <span class="ka-pos-arrow up">↑ 5</span></span><span>позиция сайта улучшилась на 5 пунктов</span></div>
+          <div><span class="ka-position-legend-value">25 <span class="ka-pos-arrow down">↓ 7</span></span><span>позиция сайта ухудшилась на 7 пунктов</span></div>
+          <div><span class="ka-position-legend-value">12 <span class="ka-pos-arrow up">↑</span></span><span>сайт попал в исследуемый ТОП</span></div>
+          <div><span class="ka-position-legend-value">- <span class="ka-pos-arrow down">↓</span></span><span>сайт выпал из исследуемого ТОП</span></div>
+          <div><span class="ka-position-legend-value ka-pos-mismatch">12</span><span>целевой URL не совпадает с найденным</span></div>
+        </div>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn ka-btn-primary" data-close>OK</button>
       </div>
     </div>
   </div>
@@ -1623,8 +1768,11 @@
           <label>Дата для столбцов без даты <input type="date" data-positions-default-date></label>
           <p class="ka-hint">Отметьте хотя бы один столбец позиций. Если в заголовке столбца нет даты, укажите дату импорта.</p>
         </div>
-        <label>Столбец позиций <select data-positions-column-select></select></label>
-        <p class="ka-hint">Импорт пишет только строки Positions в существующий столбец CPS_*. Столбцы создаются в настройках позиций.</p>
+        <div class="ka-row-inline">
+          <label>Столбец позиций <select data-positions-column-select></select></label>
+          <button type="button" class="ka-btn" data-positions-create-column>Создать столбец…</button>
+        </div>
+        <p class="ka-hint">Импорт пишет только строки Positions в существующий столбец CPS_*. Столбец можно создать мастером.</p>
         <p class="ka-hint" data-positions-result></p>
       </div>
       <div class="ka-dialog-foot">

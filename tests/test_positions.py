@@ -1149,16 +1149,43 @@ def test_check_engine_comes_from_parsing_type(project: KapProject) -> None:
     class Recorder:
         def __init__(self) -> None:
             self.engines: list[str] = []
+            self.delayed: list[bool] = []
 
         def collect_serp(self, phrases, engine, top_n, **kwargs):  # type: ignore[no-untyped-def]
             self.engines.append(engine)
+            self.delayed.append(bool(kwargs.get("delayed")))
             return {}
 
     collector = Recorder()
     store.check(collector, ["CPS_GOOGLE", "CPS_YANDEX"], [phrase.text])
     assert collector.engines == ["google", "yandex"]
+    assert collector.delayed == [False, False]
     # ParsingServicesEnum оракула: YandexXML=2, а не Google (spec-опечатка)
     store.update_column("CPS_YANDEX", parsing_type=2)
     collector.engines.clear()
+    collector.delayed.clear()
     store.check(collector, "CPS_YANDEX", [phrase.text])
     assert collector.engines == ["yandex"]
+    assert collector.delayed == [True]
+
+
+def test_target_url_subdomain_matching() -> None:
+    """CFG-06: subdomains match only when the option is on; hosts stay exact."""
+    assert PositionStore._url_matches(
+        "https://shop.example.com/page", "https://example.com", 0, True
+    )
+    assert not PositionStore._url_matches(
+        "https://shop.example.com/page", "https://example.com", 0, False
+    )
+    assert not PositionStore._url_matches(
+        "https://notexample.com/page", "https://example.com", 0, True
+    )
+    assert not PositionStore._url_matches(
+        "https://example.com.evil.test/", "https://example.com", 0, True
+    )
+    assert PositionStore._url_matches(
+        "https://example.com/other/", "https://example.com", 1, False
+    )
+    assert not PositionStore._url_matches(
+        "https://example.com/other/", "https://example.com", 2, False
+    )

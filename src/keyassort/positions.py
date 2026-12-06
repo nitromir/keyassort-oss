@@ -598,6 +598,9 @@ class PositionStore:
             domain=domain,
             language=language,
             device=device,
+            # ParsingServicesEnum.YandexXML (2) uses the delayed Search API;
+            # live XMLRiver Yandex (1) does not.
+            delayed=int(column.parsing_type) == 2,
         )
         phrase_ids: dict[str, int] = {}
         for row in conn.execute("SELECT Id, Phrase FROM Phrases"):
@@ -727,7 +730,7 @@ class PositionStore:
         """
         if not db.table_exists(conn, "ColumnsSettings"):
             return
-        param = "Y()" if str(engine).lower() == "yandex" else "G()"
+        param = "Y()" if str(engine).lower() in ("yandex", "yandex_xml") else "G()"
         position = int(
             conn.execute(
                 "SELECT COALESCE(MAX(Position), 0) + 1 FROM ColumnsSettings"
@@ -766,9 +769,11 @@ class PositionStore:
         name = (column.name or "").strip()
         if not name:
             raise KapError("position column name must not be empty")
-        engine = "yandex" if str(engine).strip().lower() == "yandex" else "google"
+        engine_key = str(engine).strip().lower()
+        if engine_key not in ("google", "yandex", "yandex_xml"):
+            engine_key = "google"
         # ParsingType = код движка; check() читает только его
-        column.parsing_type = 1 if engine == "yandex" else 0
+        column.parsing_type = {"google": 0, "yandex": 1, "yandex_xml": 2}[engine_key]
         conn = self._require_write()
         with db.transaction(conn):
             self._ensure_schema(conn)

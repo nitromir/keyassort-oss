@@ -1848,6 +1848,369 @@ def test_workspace_columns_roundtrip(client: TestClient, project_path: Path) -> 
     assert bad.status_code == 400
 
 
+def test_workspace_create_position_column(client: TestClient, project_path: Path) -> None:
+    """The manager's «Добавить столбец» registers a configured position column."""
+    payload = client.get("/api/workspace/columns", params={"tab": "results"}).json()
+    assert not [item for item in payload["columns"] if item["key"].startswith("CPS_")]
+
+    created = client.post(
+        "/api/workspace/positions/columns",
+        data={
+            "source": "google",
+            "url": "bozz.one",
+            "top": "20",
+            "google_domain": ".com",
+            "region_id": "213",
+            "language": "Russian",
+            "device": "0",
+        },
+    )
+    assert created.status_code == 200, created.text
+    body = created.json()
+    assert body["name"] == "CPS_1"
+    assert body["label"] == (
+        "Google(https://bozz.one, XMLRiver.com, TOP 20, *.com, , 213, desktop)"
+    )
+
+    with KapProject(str(project_path), readonly=True) as project:
+        row = project.connection.execute(
+            "SELECT ParsingType, URL, Subdomain, TOP, GoogleDomain, RegionId, "
+            "Language, Device FROM PositionColumnsSettings WHERE NameIn = 'CPS_1'"
+        ).fetchone()
+        assert tuple(row) == (0, "https://bozz.one", 0, 20, ".com", 213, "Russian", 0)
+        columns = project.connection.execute(
+            "SELECT ColumnType, ParamName FROM ColumnsSettings WHERE NameIn = 'CPS_1'"
+        ).fetchone()
+        assert tuple(columns) == (3, "G()")
+        tabs = project.connection.execute(
+            "SELECT count(*) FROM ColumnsSettingsByTabs WHERE NameIn = 'CPS_1'"
+        ).fetchone()[0]
+        assert tabs >= 1
+
+    updated = client.get("/api/workspace/columns", params={"tab": "results"}).json()
+    dynamic = next(item for item in updated["columns"] if item["key"] == "CPS_1")
+    assert dynamic["visible"] is True
+    assert dynamic["label"] == body["label"]
+    assert dynamic["position_column"] is True
+    assert dynamic["target_url"] == "https://bozz.one"
+
+    saved = client.post(
+        "/api/workspace/columns",
+        data={
+            "tab": "results",
+            "tab_id": str(updated["tab_id"]),
+            "visible": "CPS_1",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    visible = [
+        item["key"]
+        for item in client.get(
+            "/api/workspace/columns",
+            params={"tab": "results", "tab_id": updated["tab_id"]},
+        ).json()["columns"]
+        if item["visible"]
+    ]
+    assert visible == ["CPS_1"]
+
+    second = client.post(
+        "/api/workspace/positions/columns",
+        data={
+            "source": "yandex_xml",
+            "url": "https://example.com",
+            "top": "10",
+            "google_domain": ".ru",
+            "region_id": "2",
+            "language": "-",
+            "device": "2",
+        },
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["name"] == "CPS_2"
+    with KapProject(str(project_path), readonly=True) as project:
+        assert tuple(
+            project.connection.execute(
+                "SELECT ParsingType, ParamName FROM PositionColumnsSettings "
+                "JOIN ColumnsSettings USING (NameIn) WHERE NameIn = 'CPS_2'"
+            ).fetchone()
+        ) == (2, "Y()")
+
+    # COL-06: same engine, different profile = separate column/history.
+    third = client.post(
+        "/api/workspace/positions/columns",
+        data={
+            "source": "google",
+            "url": "bozz.one",
+            "top": "50",
+            "google_domain": ".com",
+            "region_id": "1011969",
+            "language": "Russian",
+            "device": "0",
+        },
+    )
+    assert third.status_code == 200, third.text
+    assert third.json()["name"] == "CPS_3"
+    profiles = [
+        item for item in client.get(
+            "/api/workspace/columns", params={"tab": "results"}
+        ).json()["columns"] if item["key"].startswith("CPS_")
+    ]
+    assert [item["key"] for item in profiles] == ["CPS_1", "CPS_2", "CPS_3"]
+    assert len({item["label"] for item in profiles}) == 3
+    left_profiles = [
+        item for item in client.get(
+            "/api/workspace/columns", params={"tab": "clusters"}
+        ).json()["columns"] if item["key"].startswith("CPS_")
+    ]
+    assert [item["key"] for item in left_profiles] == ["CPS_1", "CPS_2", "CPS_3"]
+
+    for bad in (
+        {"source": "google", "url": ""},
+        {"source": "google", "url": "https://"},
+        {"source": "bing", "url": "example.com"},
+        {"source": "google", "url": "example.com", "device": "9"},
+        {"source": "google", "url": "example.com", "top": "0"},
+        {"source": "google", "url": "example.com", "region_id": "-1"},
+    ):
+        response = client.post("/api/workspace/positions/columns", data=bad)
+        assert response.status_code == 400, (bad, response.text)
+
+
+def test_workspace_position_history_payload(
+    client: TestClient, project_path: Path
+) -> None:
+    """Position cells get the latest value, previous value and found URL."""
+    group_id, _name = _group_with_phrases(project_path)
+    phrases = _phrases(project_path, group_id)
+    assert phrases
+    phrase_id = int(phrases[0].phrase_id)
+    assert client.post(
+        "/api/workspace/positions/columns",
+        data={
+            "source": "google",
+            "url": "example.org",
+            "top": "10",
+            "region_id": "213",
+        },
+    ).status_code == 200
+    with KapProject(str(project_path), readonly=False) as project:
+        conn = project.connection
+        cursor = conn.execute(
+            "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) VALUES (?, ?, '', '')",
+            ("https://other.example/page", "other.example"),
+        )
+        url_id = int(cursor.lastrowid or 0)
+        conn.executemany(
+            "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+            "VALUES (?, 'CPS_1', ?, ?, 2, ?)",
+            [
+                (phrase_id, "2026-12-01 00:00:00", 25, url_id),
+                (phrase_id, "2026-12-02 00:00:00", 12, url_id),
+            ],
+        )
+        conn.commit()
+
+    payload = client.get(
+        "/api/workspace/phrases",
+        params={"tab": "results", "group_id": group_id, "limit": 50},
+    ).json()
+    row = next(item for item in payload["phrases"] if int(item["phrase_id"]) == phrase_id)
+    assert row["positions"]["CPS_1"] == {
+        "date": "2026-12-02",
+        "value": 12,
+        "previous": 25,
+        "url": "https://other.example/page",
+    }
+
+    tree = client.get(
+        "/api/workspace/tree",
+        params={"tab": "results", "history_column": "CPS_1"},
+    ).json()
+    assert tree["position_dates"] == ["2026-12-02", "2026-12-01"]
+    advanced = client.get(
+        "/api/workspace/phrases",
+        params={
+            "tab": "results", "group_id": group_id, "limit": 50,
+            "history_column": "CPS_1",
+        },
+    ).json()
+    advanced_row = next(
+        item for item in advanced["phrases"] if int(item["phrase_id"]) == phrase_id
+    )
+    assert advanced_row["history"] == [
+        {"date": "2026-12-01", "value": 25, "url": "https://other.example/page"},
+        {"date": "2026-12-02", "value": 12, "url": "https://other.example/page"},
+    ]
+
+    history = client.get(
+        "/api/workspace/positions/history",
+        params={"phrase_id": phrase_id, "column": "CPS_1"},
+    ).json()["history"]
+    assert [item["date"] for item in history] == ["2026-12-01", "2026-12-02"]
+    assert [item["value"] for item in history] == [25, 12]
+    assert history[-1]["url"] == "https://other.example/page"
+    assert 'data-modal="position-history"' in client.get("/").text
+    assert "function openPositionHistory" in (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.js"
+    ).read_text(encoding="utf-8")
+
+
+def test_workspace_position_stats_ranges_and_moves(
+    client: TestClient, project_path: Path
+) -> None:
+    """STAT-01 ranges are disjoint; STAT-02 counts rank-to-rank moves."""
+    group_id, _name = _group_with_phrases(project_path)
+    phrases = _phrases(project_path, group_id)
+    for index in range(len(phrases), 8):
+        assert client.post(
+            "/api/workspace/phrases",
+            data={"group_id": str(group_id), "text": f"stats-extra-{index}"},
+        ).status_code == 200
+    phrases = _phrases(project_path, group_id)[:8]
+    assert len(phrases) == 8
+    assert client.post(
+        "/api/workspace/positions/columns",
+        data={"source": "google", "url": "example.org", "top": "30"},
+    ).status_code == 200
+    current = [1, 3, 4, 10, 11, 30, 31, 0]
+    previous = [3, 2, 0, 0, 0, 0, 0, 0]
+    with KapProject(str(project_path), readonly=False) as project:
+        conn = project.connection
+        rows = []
+        for phrase, old, new in zip(phrases, previous, current):
+            rows.append((int(phrase.phrase_id), "2026-11-01 00:00:00", old, -1))
+            rows.append((int(phrase.phrase_id), "2026-11-02 00:00:00", new, -1))
+        conn.executemany(
+            "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+            "VALUES (?, 'CPS_1', ?, ?, 2, ?)",
+            rows,
+        )
+        conn.commit()
+
+    payload = client.get(
+        "/api/workspace/position-stats", params={"column": "CPS_1"}
+    ).json()
+    assert payload["top1_3"] == 2
+    assert payload["top4_10"] == 2
+    assert payload["top11_30"] == 2
+    assert payload["up"] == 1
+    assert payload["down"] == 1
+    assert payload["measured"] == 8
+
+    empty = client.get(
+        "/api/workspace/position-stats", params={"column": "CPS_404"}
+    ).json()
+    assert empty["measured"] == 0
+    assert empty["top1_3"] == empty["top4_10"] == empty["top11_30"] == 0
+
+
+def test_workspace_target_url_phrase_and_group(
+    client: TestClient, project_path: Path
+) -> None:
+    """URL-02/03: the per-phrase oracle target is written to TargetURLId+P_S5."""
+    group_id, _name = _group_with_phrases(project_path)
+    phrase = _phrases(project_path, group_id)[0]
+    phrase_id = int(phrase.phrase_id)
+    target = "https://bozz.one/solutions/cleaning/"
+
+    saved = client.post(
+        "/api/workspace/group-ops",
+        data={
+            "action": "target-url",
+            "entries": __import__("json").dumps([
+                {"tab": "results", "kind": "phrase", "id": phrase_id,
+                 "phrase_id": phrase_id}
+            ]),
+            "url": target,
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["updated"] == 1
+    with KapProject(str(project_path), readonly=True) as project:
+        row = project.connection.execute(
+            "SELECT p.TargetURLId, u.url, v.P_S5 FROM Phrases p "
+            "LEFT JOIN UrlsAll u ON u.id = p.TargetURLId "
+            "LEFT JOIN ParValueImp v ON v.ID = p.Id WHERE p.Id = ?",
+            (phrase_id,),
+        ).fetchone()
+        assert int(row[0]) > 0
+        assert row[1] == target
+        assert row[2] == target
+
+    payload = client.get(
+        "/api/workspace/phrases",
+        params={"tab": "results", "group_id": group_id, "limit": 50},
+    ).json()
+    row = next(item for item in payload["phrases"] if int(item["phrase_id"]) == phrase_id)
+    assert row["target_url"] == target
+
+    # A group target expands to all leaf phrases of the subtree.
+    saved_group = client.post(
+        "/api/workspace/group-ops",
+        data={
+            "action": "target-url",
+            "entries": __import__("json").dumps([
+                {"tab": "results", "kind": "group", "id": group_id}
+            ]),
+            "url": "https://bozz.one/group-target/",
+        },
+    )
+    assert saved_group.status_code == 200, saved_group.text
+    assert saved_group.json()["updated"] >= 2
+
+
+def test_workspace_position_legend_markup(client: TestClient) -> None:
+    """The legend keeps arrows for deltas and pink for target mismatches."""
+    script = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.js"
+    ).read_text(encoding="utf-8")
+    assert 'el("span", "ka-pos-missing", "-")' in script
+    assert 'up ? "↑" : "↓"' in script
+    assert "delta ? \" \" + delta : \"\"" in script
+    assert 'cell.classList.add("ka-pos-mismatch")' in script
+    css = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.css"
+    ).read_text(encoding="utf-8")
+    assert ".ka-pos-mismatch" in css
+    assert "background" in css.split(".ka-pos-mismatch", 1)[1].split("}", 1)[0]
+
+    body = client.get("/").text
+    assert 'data-modal="position-legend"' in body
+    assert "позиция сайта осталась неизменной" in body
+    assert "позиция сайта улучшилась на 5 пунктов" in body
+    assert "позиция сайта ухудшилась на 7 пунктов" in body
+    assert "сайт попал в исследуемый ТОП" in body
+    assert "сайт выпал из исследуемого ТОП" in body
+    assert "целевой URL не совпадает с найденным" in body
+    assert "12 <span class=\"ka-pos-arrow up\">↑ 5</span>" in body
+    assert "25 <span class=\"ka-pos-arrow down\">↓ 7</span>" in body
+    assert 'data-pos-stat="top1_3"' in body
+    assert 'data-pos-stat="top4_10"' in body
+    assert 'data-pos-stat="top11_30"' in body
+    assert 'data-position-legend' in body
+
+
+def test_workspace_region_catalog_separates_google_and_yandex() -> None:
+    """S4 control values and Google Moscow must not use Yandex region ids."""
+    tools = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace-tools.js"
+    ).read_text(encoding="utf-8")
+    for marker in (
+        '{ id: 2004, name: "Afghanistan" }',
+        '{ id: 2008, name: "Albania" }',
+        '{ id: 2036, name: "Australia" }',
+        '{ id: 2040, name: "Austria" }',
+        '{ id: 2050, name: "Bangladesh" }',
+        '{ id: 2112, name: "Belarus" }',
+        '{ id: 2056, name: "Belgium" }',
+        '{ id: 2072, name: "Botswana" }',
+        '{ id: 1011969, name: "Moscow" }',
+        "var yandexRegions = [",
+        "function regionCatalog()",
+    ):
+        assert marker in tools
+
+
 def test_workspace_column_width_roundtrip(
     client: TestClient, project_path: Path
 ) -> None:
@@ -2525,6 +2888,60 @@ def test_workspace_columns_manager_css_is_compact() -> None:
         encoding="utf-8"
     )
     assert ".ka-columns-list label { display: flex; flex-direction: row;" in css
+
+
+def test_workspace_columns_manager_matches_oracle_layout(client: TestClient) -> None:
+    """The manager has the oracle's action row, side tabs and position dialog."""
+    body = client.get("/").text
+    for marker in (
+        'data-columns-action',
+        "Скрыть/показать столбец",
+        "Добавить столбец для сбора позиций",
+        'name="columns-pane" value="clusters"',
+        'name="columns-pane" value="results"',
+        "data-columns-tab",
+        "data-columns-list",
+        'data-modal="position-column"',
+        "Создание колонки сбора позиций",
+        'name="position-source" value="google"',
+        'name="position-source" value="yandex"',
+        'name="position-source" value="yandex_xml"',
+        "data-position-url",
+        "data-position-subdomain",
+        "data-position-scope",
+        "data-position-top",
+        "data-position-domain",
+        "data-position-region-id",
+        "data-position-choose-region",
+        "data-position-language",
+        "data-position-region-name",
+        "data-position-device",
+        'data-confirm="position-column"',
+        "data-positions-create-column",
+        'data-modal="regions"',
+        "data-region-search",
+        "data-region-list",
+        'data-confirm="region"',
+    ):
+        assert marker in body
+
+    tools = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace-tools.js"
+    ).read_text(encoding="utf-8")
+    assert 'action.value === "add-position"' in tools
+    assert '"/api/workspace/positions/columns"' in tools
+    assert "function savePositionColumn" in tools
+    assert "function applyPickedRegion" in tools
+    assert "создайте столбец через «Вид → Управление столбцами»" in tools
+
+    assert "data-advanced-positions" in body
+    assert "Расширенный режим столбцов позиций" in body
+    workspace_js = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.js"
+    ).read_text(encoding="utf-8")
+    assert "function applyAdvancedPositionMode" in workspace_js
+    assert "function historyPositionCell" in workspace_js
+    assert "position_dates" in workspace_js
 
 
 def test_workspace_save_as_downloads_project_copy(

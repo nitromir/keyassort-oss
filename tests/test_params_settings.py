@@ -157,4 +157,7 @@ def test_file_dialog_filters() -> None:
     assert "data-import-clear-append" in script
     assert "data-import-type" in script
     tools = (STATIC / "workspace-tools.js").read_text(encoding="utf-8")
-    assert "data-param-type" in tools
+    # S1/S2: the column manager is the oracle's action/side/tab/list dialog;
+    # the old data-type override controls are not part of it.
+    assert "data-columns-action" in html
+    assert "data-param-type" not in tools

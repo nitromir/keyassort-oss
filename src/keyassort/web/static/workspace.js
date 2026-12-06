@@ -107,6 +107,8 @@
     zoom: Number(localStorage.getItem("ka.zoom")) || 100,
     selected: null,
     multi: [],
+    activePosition: "",
+    advancedPosition: "",
     anchorKey: null,
     range: [],
     rangeKeys: [],
@@ -350,6 +352,7 @@
   /* --- columns --------------------------------------------------------- */
 
   function widthFor(key) {
+    if (/^HIST_/.test(key)) return "96px";
     switch (key) {
       case "select": return "26px";
       case "CountItems": return "62px";
@@ -367,6 +370,7 @@
     }
   }
   function isNumericColumn(key) {
+    if (/^HIST_/.test(key)) return true;
     // Data-type override из диалога параметров сильнее дефолтного списка.
     var override = null;
     ["clusters", "results"].some(function (tab) {
@@ -399,7 +403,12 @@
         label: col.label,
         aggregate: !!col.aggregate,
         filterable: !!col.filterable,
-        operation: col.operation || ""
+        operation: col.operation || "",
+        target_url: col.target_url || "",
+        history: !!col.history,
+        date: col.date || "",
+        profile_key: col.profile_key || "",
+        position_column: !!col.position_column
       });
     });
     var widths = data.widths || {};
@@ -414,6 +423,7 @@
 
   function isColumnMovable(key) {
     // Служебные ячейки (галочка, имя/дерево, «Сила») остаются на месте.
+    if (/^HIST_/.test(key)) return false;
     return key !== "select" && key !== "name" && key !== "strength";
   }
 
@@ -607,17 +617,85 @@
         "/api/workspace/columns?tab=" + encodeURIComponent(tab) +
         (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "")
       );
-      data.columns = payload.columns || [];
-        data.widths = {};
+      data.allColumns = payload.columns || [];
+      data.columns = data.allColumns;
+      data.widths = {};
       Object.keys(payload.widths || {}).forEach(function (key) {
         data.widths[key] = String(payload.widths[key]) + "px";
       });
       if (payload.tab_id) data.tabId = payload.tab_id;
     } catch (err) {
+      data.allColumns = [];
       data.columns = [];
       data.widths = {};
     }
+    if (tab === "results") applyAdvancedPositionMode(tab);
     renderHead(tab);
+  }
+
+  function applyAdvancedPositionMode(tab) {
+    var data = state.tabs[tab];
+    var profile = (data.allColumns || []).filter(function (column) {
+      return column.position_column && column.key === state.advancedPosition;
+    })[0];
+    if (!state.advancedPosition || !profile) {
+      state.advancedPosition = "";
+      renderAdvancedPositionMenu();
+      return;
+    }
+    var dates = data.positionDates || [];
+    data.columns = dates.map(function (date, index) {
+      var parts = String(date).split("-");
+      var label = parts.length === 3 ? parts[2] + "-" + parts[1] + "-" + parts[0] : date;
+      return {
+        key: "HIST_" + date,
+        label: label,
+        visible: true,
+        position: index,
+        aggregate: false,
+        filterable: false,
+        history: true,
+        date: date,
+        profile_key: profile.key,
+        target_url: profile.target_url || ""
+      };
+    });
+    data.widths = {};
+    state.activePosition = profile.key;
+    renderAdvancedPositionMenu();
+  }
+
+  function renderAdvancedPositionMenu() {
+    var host = qs("[data-advanced-positions]");
+    if (!host) return;
+    host.textContent = "";
+    var all = el("button", "", (state.advancedPosition ? "" : "✓ ") + "Все");
+    all.type = "button";
+    all.setAttribute("role", "menuitem");
+    all.dataset.positionMode = "all";
+    all.addEventListener("click", function () { setAdvancedPosition(""); });
+    host.appendChild(all);
+    var columns = (state.tabs.results.allColumns || []).filter(function (column) {
+      return column.position_column;
+    });
+    columns.forEach(function (column) {
+      var button = el("button", "", (state.advancedPosition === column.key ? "✓ " : "") + column.label);
+      button.type = "button";
+      button.setAttribute("role", "menuitem");
+      button.dataset.positionMode = column.key;
+      button.title = column.label;
+      button.addEventListener("click", function () { setAdvancedPosition(column.key); });
+      host.appendChild(button);
+    });
+  }
+
+  function setAdvancedPosition(key) {
+    state.advancedPosition = key || "";
+    state.activePosition = state.advancedPosition || state.activePosition;
+    // Loaded phrase buckets belong to the previous column mode.
+    state.tabs.results.phrases = new Map();
+    qsa(".ka-menu").forEach(function (menu) { menu.classList.remove("open"); });
+    loadTree("results", { keepSelection: true });
   }
   /* --- per-column Σ / funnel popups ------------------------------------ */
 
@@ -631,6 +709,10 @@
     var columns = state.tabs[tab].columns || [];
     for (var i = 0; i < columns.length; i += 1) {
       if (columns[i].key === key) return columns[i];
+    }
+    var all = state.tabs[tab].allColumns || [];
+    for (var j = 0; j < all.length; j += 1) {
+      if (all[j].key === key) return all[j];
     }
     return null;
   }
@@ -802,12 +884,213 @@
       case "P_S2": return row.market || "";
       case "P_S3": return row.language || "";
       case "P_S4": return row.vertical || "";
+      case "P_S5": return row.url || "";
       case "GeoMatchesYandex": return geoValue(row.geo_y);
       case "GeoMatchesGoogle": return geoValue(row.geo_g);
       case "CntMainPage": return fmtNumber(row.cnt_main_page);
       case "RelevantPage": return row.relevant_page || "";
       case "Comment": return row.comment || "";
       default: return "";
+    }
+  }
+
+  function normalizedUrl(value) {
+    return String(value || "").trim().toLowerCase()
+      .replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\/+$/, "");
+  }
+  function positionCell(phrase, col) {
+    var cell = el("span", "ka-pos-cell");
+    cell.title = col.label || col.key;
+    cell.dataset.posColumn = col.key;
+    cell.dataset.phraseId = String(phrase.phrase_id || "");
+    var data = (phrase.positions || {})[col.key];
+    if (!data) return cell;
+    var value = Number(data.value) || 0;
+    var previous = data.previous;
+    if (value > 0) cell.appendChild(document.createTextNode(String(value)));
+    else cell.appendChild(el("span", "ka-pos-missing", "-"));
+    var up = false;
+    var delta = 0;
+    var showArrow = false;
+    if (previous !== null && previous !== undefined) {
+      var prev = Number(previous) || 0;
+      if (value > 0 && prev === 0) {
+        up = true;
+        showArrow = true;
+      } else if (value === 0 && prev > 0) {
+        showArrow = true;
+      } else if (value > 0 && prev > 0) {
+        delta = Math.abs(prev - value);
+        if (delta !== 0) {
+          up = value < prev;
+          showArrow = true;
+        }
+      }
+      if (showArrow) {
+        var arrow = el("span", "ka-pos-arrow " + (up ? "up" : "down"),
+          (up ? "↑" : "↓") + (delta ? " " + delta : ""));
+        cell.appendChild(arrow);
+      }
+    }
+    var target = phrase.target_url || phrase.url || col.target_url;
+    if (data.url && target && normalizedUrl(data.url) !== normalizedUrl(target)) {
+      cell.classList.add("ka-pos-mismatch");
+    }
+    return cell;
+  }
+
+  function historyPositionCell(phrase, col) {
+    var cell = el("span", "ka-pos-cell");
+    var history = phrase.history || [];
+    var index = -1;
+    for (var i = 0; i < history.length; i += 1) {
+      if (history[i].date === col.date) { index = i; break; }
+    }
+    cell.dataset.posColumn = col.profile_key || "";
+    cell.dataset.phraseId = String(phrase.phrase_id || "");
+    cell.title = (col.profile_key || "") + " · " + col.date;
+    if (index < 0) return cell;
+    var item = history[index];
+    var value = Number(item.value) || 0;
+    if (value > 0) cell.appendChild(document.createTextNode(String(value)));
+    else cell.appendChild(el("span", "ka-pos-missing", "-"));
+    if (index > 0) {
+      var previous = Number(history[index - 1].value) || 0;
+      var up = false;
+      var delta = 0;
+      var show = false;
+      if (value > 0 && previous === 0) {
+        up = true;
+        show = true;
+      } else if (value === 0 && previous > 0) {
+        show = true;
+      } else if (value > 0 && previous > 0) {
+        delta = Math.abs(previous - value);
+        if (delta !== 0) {
+          up = value < previous;
+          show = true;
+        }
+      }
+      if (show) {
+        cell.appendChild(el("span", "ka-pos-arrow " + (up ? "up" : "down"),
+          (up ? "↑" : "↓") + (delta ? " " + delta : "")));
+      }
+    }
+    var target = phrase.target_url || phrase.url || col.target_url;
+    if (item.url && target && normalizedUrl(item.url) !== normalizedUrl(target)) {
+      cell.classList.add("ka-pos-mismatch");
+    }
+    return cell;
+  }
+
+  function renderPositionHistoryTable(history) {
+    var host = qs("[data-position-history-table]");
+    if (!host) return;
+    host.textContent = "";
+    if (!history.length) {
+      host.appendChild(el("p", "ka-hint", "Измерений пока нет."));
+      return;
+    }
+    var table = document.createElement("table");
+    var head = document.createElement("tr");
+    ["Дата", "Позиция", "Найденный URL"].forEach(function (label) {
+      head.appendChild(el("th", "", label));
+    });
+    table.appendChild(head);
+    history.forEach(function (item) {
+      var row = document.createElement("tr");
+      row.appendChild(el("td", "", item.date || "—"));
+      row.appendChild(el("td", "num", item.value > 0 ? String(item.value) : "-"));
+      row.appendChild(el("td", "", item.url || ""));
+      table.appendChild(row);
+    });
+    host.appendChild(table);
+  }
+
+  function renderPositionHistoryChart(history) {
+    var host = qs("[data-position-history-chart]");
+    if (!host) return;
+    host.textContent = "";
+    if (!history.length) return;
+    var ns = "http://www.w3.org/2000/svg";
+    var width = 680;
+    var height = 190;
+    var pad = 30;
+    var svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "График истории позиций");
+    var maxRank = 1;
+    history.forEach(function (item) {
+      if (item.value > maxRank) maxRank = item.value;
+    });
+    var step = history.length > 1 ? (width - pad * 2) / (history.length - 1) : 0;
+    function point(item, index) {
+      var x = pad + step * index;
+      var y = pad + (height - pad * 2) * (item.value - 1) / Math.max(1, maxRank - 1);
+      return { x: x, y: y };
+    }
+    var axis = document.createElementNS(ns, "path");
+    axis.setAttribute("d", "M" + pad + " " + pad + "V" + (height - pad) +
+      "H" + (width - pad));
+    axis.setAttribute("fill", "none");
+    axis.setAttribute("stroke", "#d2d2d2");
+    svg.appendChild(axis);
+    var segment = [];
+    function flush() {
+      if (segment.length < 2) {
+        segment = [];
+        return;
+      }
+      var line = document.createElementNS(ns, "polyline");
+      line.setAttribute("points", segment.map(function (item) {
+        return item.x + "," + item.y;
+      }).join(" "));
+      line.setAttribute("fill", "none");
+      line.setAttribute("stroke", "#1a8a3c");
+      line.setAttribute("stroke-width", "2");
+      svg.appendChild(line);
+      segment = [];
+    }
+    history.forEach(function (item, index) {
+      if (item.value <= 0) {
+        flush();
+        return;
+      }
+      var coord = point(item, index);
+      segment.push(coord);
+      var dot = document.createElementNS(ns, "circle");
+      dot.setAttribute("cx", String(coord.x));
+      dot.setAttribute("cy", String(coord.y));
+      dot.setAttribute("r", "3");
+      dot.setAttribute("fill", "#1a8a3c");
+      var title = document.createElementNS(ns, "title");
+      title.textContent = item.date + ": " + item.value + (item.url ? " — " + item.url : "");
+      dot.appendChild(title);
+      svg.appendChild(dot);
+    });
+    flush();
+    host.appendChild(svg);
+  }
+
+  async function openPositionHistory(phraseId, columnKey) {
+    var meta = columnMeta("results", columnKey);
+    var overlay = qs('[data-modal="position-history"]');
+    if (!meta || !overlay) return;
+    qs("[data-position-history-profile]", overlay).textContent = meta.label || columnKey;
+    qs("[data-position-history-table]", overlay).textContent = "";
+    qs("[data-position-history-chart]", overlay).textContent = "";
+    openModal("position-history");
+    try {
+      var payload = await api(
+        "/api/workspace/positions/history?phrase_id=" + encodeURIComponent(phraseId) +
+        "&column=" + encodeURIComponent(columnKey)
+      );
+      renderPositionHistoryTable(payload.history || []);
+      renderPositionHistoryChart(payload.history || []);
+    } catch (err) {
+      var host = qs("[data-position-history-table]", overlay);
+      host.textContent = "Ошибка: " + err.message;
     }
   }
 
@@ -842,6 +1125,58 @@
       progress.textContent = percent + "%";
     }
   }
+  var positionStatsToken = 0;
+
+  function positionColumns() {
+    return (state.tabs.results.allColumns || state.tabs.results.columns || [])
+      .filter(function (column) { return column.position_column; });
+  }
+
+  function activePositionColumn() {
+    var columns = positionColumns();
+    if (!columns.length) return null;
+    var active = columns.filter(function (column) {
+      return column.key === state.activePosition;
+    })[0];
+    if (!active) active = columns.filter(function (column) { return column.visible; })[0] || columns[0];
+    state.activePosition = active.key;
+    return active;
+  }
+
+  function setPositionStat(name, value) {
+    var node = qs('[data-pos-stat="' + name + '"]');
+    if (!node) return;
+    var prefix = name === "up" ? "↑ " : (name === "down" ? "↓ " : "");
+    var labels = {
+      top1_3: "В топ1-3: ", top4_10: "В топ4-10: ",
+      top11_30: "В топ11-30: ", up: "", down: ""
+    };
+    node.textContent = (labels[name] || "") + prefix + fmt(value || 0);
+  }
+
+  async function refreshPositionStats() {
+    var host = qs("[data-position-stats]");
+    if (!host) return;
+    var column = activePositionColumn();
+    host.hidden = !column;
+    if (!column) return;
+    host.title = "Активный столбец позиций: " + column.label;
+    var token = ++positionStatsToken;
+    var data = state.tabs.results;
+    try {
+      var payload = await api(
+        "/api/workspace/position-stats?column=" + encodeURIComponent(column.key) +
+        (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "")
+      );
+      if (token !== positionStatsToken) return;
+      ["top1_3", "top4_10", "top11_30", "up", "down"].forEach(function (name) {
+        setPositionStat(name, payload[name]);
+      });
+    } catch (err) {
+      /* counters stay at their previous values */
+    }
+  }
+
   function updateTotals() {
     var stats = state.tabs.clusters.stats || {};
     var total = qs("[data-total-collected]");
@@ -888,6 +1223,9 @@
       var query = "/api/workspace/tree?tab=" + encodeURIComponent(tab) +
         (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "") +
         "&engine=" + encodeURIComponent(state.engine) +
+        (tab === "results" && state.advancedPosition
+          ? "&history_column=" + encodeURIComponent(state.advancedPosition)
+          : "") +
         (state.hidden ? "&hidden=1" : "") +
         (textFilter
           ? "&filter=" + encodeURIComponent(data.filter || "") +
@@ -899,6 +1237,7 @@
       data.nodes = payload.nodes || [];
       data.serverFilter = !!payload.filtered;
       data.stats = payload.stats || {};
+      data.positionDates = payload.position_dates || [];
       if (payload.tab_id) data.tabId = payload.tab_id;
       if (payload.tabs) data.tabs = payload.tabs[tab] || [];
       data.loading = false;
@@ -906,6 +1245,7 @@
       await loadColumns(tab);
       renderTab(tab);
       updateStats(tab);
+      if (tab === "results") refreshPositionStats();
       if (tab === "clusters") updateTotals();
       return payload;
     } catch (err) {
@@ -1265,6 +1605,11 @@
         return;
       }
       if (col.key === "name") { row.appendChild(name); return; }
+      if (col.history) { row.appendChild(historyPositionCell(phrase, col)); return; }
+      if (col.position_column || /^CPS_/.test(col.key)) {
+        row.appendChild(positionCell(phrase, col));
+        return;
+      }
       row.appendChild(el("span", isNumericColumn(col.key) ? "ka-num" : (col.key === "P_S3" ? "ka-lang" : (col.key === "P_S4" ? "ka-vert" : "")), cellText(tab, "phrase", phrase, col.key)));
     });
 
@@ -1369,6 +1714,9 @@
         "&group_id=" + encodeURIComponent(groupId) +
         (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "") +
         "&engine=" + encodeURIComponent(state.engine) +
+        (tab === "results" && state.advancedPosition
+          ? "&history_column=" + encodeURIComponent(state.advancedPosition)
+          : "") +
         (state.hidden ? "&hidden=1" : "") +
         ((data.filter || "").trim() || data.words
           ? "&filter=" + encodeURIComponent(data.filter || "") +
@@ -1809,6 +2157,48 @@
     }
   }
 
+  function openTargetUrlPrompt(node) {
+    var entries = operationEntries().filter(function (entry) {
+      return entry.tab === "results";
+    });
+    if (!entries.length) {
+      var phraseId = Number((node && (node.phrase_id || node.id)) || 0);
+      entries = [{
+        tab: "results", kind: "phrase", id: phraseId,
+        phraseId: phraseId, payload: node
+      }];
+    }
+    var serialized = entries.map(function (entry) {
+      if (entry.kind === "group") {
+        return { tab: "results", kind: "group", id: Number(entry.id || 0) };
+      }
+      var phraseId = entryPhraseId(entry) || Number(entry.id || 0);
+      return {
+        tab: "results", kind: "phrase", id: phraseId, phrase_id: phraseId
+      };
+    }).filter(function (entry) { return entry.id > 0; });
+    openPrompt({
+      title: "Целевой URL",
+      label: "Целевой URL",
+      value: (node && (node.target_url || node.url)) || "",
+      hint: "Enter сохранит цель для отмеченных строк правой панели.",
+      onConfirm: async function (value) {
+        var url = String(value || "").trim();
+        if (!url) throw new Error("Укажите целевой URL");
+        var payload = await api("/api/workspace/group-ops", {
+          method: "POST",
+          body: formData({
+            action: "target-url",
+            entries: JSON.stringify(serialized),
+            url: url
+          })
+        });
+        setStatus("Целевой URL сохранён: " + Number(payload.updated || 0));
+        await loadTree("results", { keepSelection: true });
+      }
+    });
+  }
+
   async function resetTargetUrls() {
     var ids = operationEntries("phrase").filter(function (entry) {
       return entry.tab === "results";
@@ -2134,6 +2524,10 @@
     var targetId = isGroup ? Number(node.id) : Number(node.group_id || 0);
     var parentId = isGroup ? Number(node.id) : Number(node.group_id || 0);
     var phraseText = isGroup ? (node.name || "") : (node.text || "");
+    var activeProfile = activePositionColumn();
+    var foundUrl = !isGroup && activeProfile && node.positions
+      ? ((node.positions[activeProfile.key] || {}).url || "")
+      : "";
     var items = [
       { label: "Создать группу/подкатегорию", disabled: readonly || (isGroup && Number(node.id) === -1),
         run: function () { openNewGroup(tab, parentId); } },
@@ -2149,6 +2543,10 @@
       { label: "Инвертировать отметку", run: function () { invertMarks(tab); } },
       { label: "Снять отметку по всем фразам", run: clearSelection },
       { label: "Искать фразу в Google", run: function () { searchGoogle(phraseText); } },
+      { label: "Копировать найденный URL", disabled: !foundUrl,
+        run: function () { copyText(foundUrl); } },
+      { label: "Задать целевой URL…", disabled: readonly,
+        run: function () { openTargetUrlPrompt(node); } },
       { label: "Сбросить целевой URL", disabled: readonly, run: resetTargetUrls },
       { sep: true },
       { label: "Добавить фразу (в левую панель)…", disabled: readonly,
@@ -3413,6 +3811,21 @@
       if (!event.target.closest(".ka-flyout-host")) {
         qsa(".ka-flyout-host").forEach(function (item) { item.classList.remove("open"); });
       }
+      var positionCellNode = event.target.closest("[data-pos-column]");
+      var positionHead = event.target.closest('[data-grid-head="results"] [data-col-key]');
+      var positionKey = positionCellNode ? positionCellNode.dataset.posColumn
+        : (positionHead ? positionHead.dataset.colKey : "");
+      var positionMeta = positionKey ? columnMeta("results", positionKey) : null;
+      if (positionMeta && positionMeta.position_column && positionKey !== state.activePosition) {
+        state.activePosition = positionKey;
+        refreshPositionStats();
+      }
+    });
+
+    document.addEventListener("dblclick", function (event) {
+      var cell = event.target.closest("[data-pos-column][data-phrase-id]");
+      if (!cell) return;
+      openPositionHistory(cell.dataset.phraseId, cell.dataset.posColumn);
     });
 
     qsa("[data-filter], [data-words], [data-filter-op]").forEach(function (input) {

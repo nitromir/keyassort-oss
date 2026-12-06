@@ -66,6 +66,9 @@ def test_positions_check_dialog_markup(client: TestClient) -> None:
     assert "openPositionsPlace" not in script
     assert "data-positions-check-column" in script
     assert 'scope: "pane"' in script
+    # UI-02: the dialog always targets the right pane, never the active left tab.
+    assert 'tab: "results"' in script
+    assert "Текущая вкладка: справа." in script
 
 
 def test_positions_check_instruction_markup(client: TestClient) -> None:

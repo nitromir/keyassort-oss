@@ -258,49 +258,258 @@
     } catch (err) {
       list.appendChild(el("div", "ka-empty", "Не удалось загрузить столбцы: " + err.message));
     }
-    loadParamsSettings();
   }
 
-  /* --- параметры: data-type override ---------------------------------- */
+  /* --- создание колонки сбора позиций --------------------------------- */
 
-  async function loadParamsSettings() {
-    var host = qs("[data-params-settings-list]");
-    if (!host) return;
-    host.textContent = "";
-    try {
-      var payload = await api("/api/workspace/params-settings");
-      (payload.columns || []).forEach(function (column) {
-        var label = el("label", "");
-        label.appendChild(document.createTextNode(column.label + " (" + column.name + ") "));
-        var select = document.createElement("select");
-        select.dataset.paramType = column.name;
-        [["строковое", "строковый"], ["числовое", "числовой"]].forEach(function (pair) {
-          var option = el("option", "", pair[1]);
-          option.value = pair[0];
-          if (String(column.type) === pair[0]) option.selected = true;
-          select.appendChild(option);
-        });
-        label.appendChild(select);
-        host.appendChild(label);
-      });
-      if (!host.children.length) {
-        host.appendChild(el("span", "ka-hint", "В проекте нет параметрических столбцов."));
-      }
-    } catch (err) {
-      host.appendChild(el("span", "ka-hint", "Не удалось загрузить параметры: " + err.message));
+  // Google geotarget ids are not Yandex region ids.  The control values from
+  // S4 (Afghanistan 2004 … Botswana 2072) and Moscow 1011969 from S6 are
+  // confirmed; the rest of the directory is deliberately not invented.
+  var googleRegions = [
+    { id: 2004, name: "Afghanistan" },
+    { id: 2008, name: "Albania" },
+    { id: 2012, name: "Algeria" },
+    { id: 2016, name: "American Samoa" },
+    { id: 2020, name: "Andorra" },
+    { id: 2036, name: "Australia" },
+    { id: 2040, name: "Austria" },
+    { id: 2050, name: "Bangladesh" },
+    { id: 2112, name: "Belarus" },
+    { id: 2056, name: "Belgium" },
+    { id: 2072, name: "Botswana" },
+    {
+      id: 2643,
+      name: "Russia",
+      children: [{ id: 1011969, name: "Moscow" }]
     }
+  ];
+  var yandexRegions = [
+    { id: 213, name: "Москва" },
+    { id: 2, name: "Санкт-Петербург" },
+    { id: 65, name: "Новосибирск" },
+    { id: 54, name: "Екатеринбург" },
+    { id: 47, name: "Казань" },
+    { id: 172, name: "Уфа" },
+    { id: 56, name: "Челябинск" },
+    { id: 66, name: "Нижний Новгород" },
+    { id: 61, name: "Ростов-на-Дону" },
+    { id: 62, name: "Красноярск" },
+    { id: 55, name: "Омск" },
+    { id: 63, name: "Самара" },
+    { id: 51, name: "Пермь" },
+    { id: 39, name: "Воронеж" },
+    { id: 21, name: "Волгоград" },
+    { id: 4, name: "Краснодар" },
+    { id: 193, name: "Саратов" },
+    { id: 38, name: "Иркутск" },
+    { id: 64, name: "Тюмень" },
+    { id: 67, name: "Барнаул" },
+    { id: 68, name: "Ульяновск" },
+    { id: 22, name: "Владивосток" },
+    { id: 46, name: "Хабаровск" },
+    { id: 43, name: "Ярославль" },
+    { id: 42, name: "Томск" },
+    { id: 45, name: "Оренбург" },
+    { id: 53, name: "Кемерово" },
+    { id: 48, name: "Ижевск" },
+    { id: 49, name: "Киров" },
+    { id: 50, name: "Чебоксары" },
+    { id: 59, name: "Тула" },
+    { id: 60, name: "Калининград" },
+    { id: 35, name: "Сочи" },
+    { id: 36, name: "Ставрополь" },
+    { id: 37, name: "Белгород" },
+    { id: 41, name: "Рязань" },
+    { id: 195, name: "Мурманск" },
+    { id: 196, name: "Архангельск" },
+    { id: 197, name: "Вологда" },
+    { id: 198, name: "Смоленск" },
+    { id: 199, name: "Калуга" },
+    { id: 200, name: "Орёл" },
+    { id: 201, name: "Брянск" },
+    { id: 202, name: "Иваново" },
+    { id: 203, name: "Тверь" },
+    { id: 204, name: "Кострома" },
+    { id: 205, name: "Тамбов" },
+    { id: 206, name: "Петрозаводск" },
+    { id: 207, name: "Нальчик" },
+    { id: 208, name: "Петропавловск-Камчатский" },
+    { id: 209, name: "Южно-Сахалинск" },
+    { id: 210, name: "Якутск" },
+    { id: 211, name: "Чита" },
+    { id: 212, name: "Благовещенск" },
+    { id: 214, name: "Магадан" },
+    { id: 215, name: "Курган" },
+    { id: 216, name: "Псков" },
+    { id: 217, name: "Великий Новгород" },
+    { id: 218, name: "Нижний Тагил" },
+    { id: 219, name: "Сургут" },
+    { id: 220, name: "Владикавказ" }
+  ];
+  var pickedRegion = { id: 0, name: "" };
+  var expandedRegionCountries = {};
+
+  function positionSource() {
+    var source = qs('[data-modal="position-column"] input[name="position-source"]:checked');
+    return source ? source.value : "google";
   }
 
-  async function saveParamsSettings() {
-    var settings = {};
-    qsa("[data-param-type]").forEach(function (select) {
-      settings[select.dataset.paramType] = select.value;
+  function regionCatalog() {
+    return positionSource() === "google" ? googleRegions : yandexRegions;
+  }
+
+  function findRegion(regions, id) {
+    for (var i = 0; i < regions.length; i += 1) {
+      if (Number(regions[i].id) === Number(id)) return regions[i];
+      if (regions[i].children) {
+        var child = findRegion(regions[i].children, id);
+        if (child) return child;
+      }
+    }
+    return null;
+  }
+
+  function regionName(id) {
+    var found = findRegion(regionCatalog(), id) || findRegion(googleRegions, id) ||
+      findRegion(yandexRegions, id);
+    return found ? found.name : (Number(id) ? "ID " + id : "—");
+  }
+
+  function resetRegionSelection() {
+    qs("[data-position-region-id]").value = "0";
+    qs("[data-position-region-name]").textContent = "—";
+    pickedRegion = { id: 0, name: "" };
+  }
+
+  function resetPositionColumnDialog() {
+    qs('[data-modal="position-column"] input[name="position-source"][value="google"]').checked = true;
+    qs("[data-position-url]").value = "";
+    qs("[data-position-subdomain]").checked = false;
+    qs("[data-position-scope]").value = "domain";
+    qs("[data-position-top]").value = "20";
+    qs("[data-position-domain]").value = ".com";
+    qs("[data-position-language]").value = "-";
+    qs("[data-position-device]").value = "0";
+    qs("[data-position-result]").textContent = "";
+    expandedRegionCountries = {};
+    resetRegionSelection();
+  }
+
+  function openPositionColumnDialog() {
+    resetPositionColumnDialog();
+    KA.openModal("position-column");
+  }
+
+  function regionRow(region, depth) {
+    var row = el("div", "ka-region-row");
+    row.dataset.regionId = String(region.id);
+    var name = el("span", "ka-region-name");
+    name.style.paddingLeft = (depth * 18) + "px";
+    var children = region.children || [];
+    if (children.length) {
+      var toggle = el("button", "ka-region-toggle",
+        expandedRegionCountries[region.id] ? "−" : "+");
+      toggle.type = "button";
+      toggle.setAttribute("aria-label", expandedRegionCountries[region.id] ? "Свернуть" : "Раскрыть");
+      toggle.addEventListener("click", function (event) {
+        event.stopPropagation();
+        expandedRegionCountries[region.id] = !expandedRegionCountries[region.id];
+        renderRegionRows();
+      });
+      name.appendChild(toggle);
+    } else {
+      name.appendChild(el("span", "ka-region-toggle-space", ""));
+    }
+    name.appendChild(el("span", "", region.name));
+    row.appendChild(name);
+    row.appendChild(el("span", "", String(region.id)));
+    if (region.id === pickedRegion.id) row.classList.add("active");
+    row.addEventListener("click", function () {
+      pickedRegion = { id: region.id, name: region.name };
+      qsa(".ka-region-row").forEach(function (item) {
+        item.classList.toggle("active", item === row);
+      });
     });
-    if (!Object.keys(settings).length) return;
-    await api("/api/workspace/params-settings", {
-      method: "POST",
-      body: formData({ settings: JSON.stringify(settings) })
+    row.addEventListener("dblclick", function () {
+      pickedRegion = { id: region.id, name: region.name };
+      applyPickedRegion();
     });
+    return row;
+  }
+
+  function renderRegionRows() {
+    var list = qs("[data-region-list]");
+    var search = (qs("[data-region-search]").value || "").trim().toLowerCase();
+    list.textContent = "";
+    var regions = regionCatalog();
+    regions.forEach(function (region) {
+      var children = region.children || [];
+      var selfMatches = !search || String(region.id).indexOf(search) !== -1 ||
+        region.name.toLowerCase().indexOf(search) !== -1;
+      var matchingChildren = children.filter(function (child) {
+        return String(child.id).indexOf(search) !== -1 ||
+          child.name.toLowerCase().indexOf(search) !== -1;
+      });
+      if (!selfMatches && !matchingChildren.length) return;
+      list.appendChild(regionRow(region, 0));
+      var showChildren = search ? matchingChildren.length > 0
+        : !!expandedRegionCountries[region.id];
+      if (showChildren) {
+        children.forEach(function (child) {
+          if (search && !selfMatches && matchingChildren.indexOf(child) === -1) return;
+          list.appendChild(regionRow(child, 1));
+        });
+      }
+    });
+    if (!list.children.length) list.appendChild(el("div", "ka-empty", "Регионы не найдены."));
+  }
+
+  function openRegionsDialog() {
+    var current = Number(qs("[data-position-region-id]").value) || 0;
+    var found = findRegion(regionCatalog(), current);
+    pickedRegion = { id: current, name: found ? found.name : "" };
+    qs("[data-region-search]").value = "";
+    renderRegionRows();
+    KA.openModal("regions");
+  }
+
+  function applyPickedRegion() {
+    qs("[data-position-region-id]").value = String(pickedRegion.id);
+    qs("[data-position-region-name]").textContent = pickedRegion.name || regionName(pickedRegion.id);
+    qs('[data-modal="regions"]').hidden = true;
+  }
+
+  async function savePositionColumn() {
+    var source = qs('[data-modal="position-column"] input[name="position-source"]:checked');
+    var url = qs("[data-position-url]").value.trim();
+    var hint = qs("[data-position-result]");
+    if (!url) {
+      hint.textContent = "Укажите URL сайта";
+      qs("[data-position-url]").focus();
+      return;
+    }
+    try {
+      var payload = await api("/api/workspace/positions/columns", {
+        method: "POST",
+        body: formData({
+          source: source ? source.value : "google",
+          url: url,
+          subdomain: qs("[data-position-subdomain]").checked ? "1" : "0",
+          top: qs("[data-position-top]").value,
+          google_domain: qs("[data-position-domain]").value,
+          region_id: qs("[data-position-region-id]").value || "0",
+          language: qs("[data-position-language]").value,
+          device: qs("[data-position-device]").value
+        })
+      });
+      qs('[data-modal="position-column"]').hidden = true;
+      qs('[data-modal="columns"]').hidden = true;
+      setStatus("Создан столбец позиций: " + (payload.label || payload.name || ""));
+      document.dispatchEvent(new CustomEvent("ka:position-column-created"));
+      await KA.reloadBothTabs();
+    } catch (err) {
+      hint.textContent = err.message;
+    }
   }
 
   function openColumnsDialog() {
@@ -308,12 +517,19 @@
     qsa('input[name="columns-pane"]').forEach(function (input) {
       input.checked = input.value === columnsPane;
     });
+    var action = qs("[data-columns-action]");
+    if (action) action.value = "toggle";
     fillColumnTabs();
     loadColumnChecklist();
     KA.openModal("columns");
   }
 
   async function saveColumnsDialog() {
+    var action = qs("[data-columns-action]");
+    if (action && action.value === "add-position") {
+      openPositionColumnDialog();
+      return;
+    }
     var select = qs("[data-columns-tab]");
     var tabId = select && select.value ? Number(select.value) : state.tabs[columnsPane].tabId;
     var keys = qsa("[data-columns-list] input:checked").map(function (input) { return input.value; });
@@ -322,7 +538,6 @@
         method: "POST",
         body: formData({ tab: columnsPane, tab_id: tabId || "", visible: keys.join(",") })
       });
-      await saveParamsSettings();
       qs('[data-modal="columns"]').hidden = true;
       setStatus("Столбцы применены");
       await KA.loadTree(columnsPane, { keepSelection: true });
@@ -1795,18 +2010,18 @@
   }
 
   function positionsScopeText() {
-    return "Текущая вкладка: " +
-      (positionsContext.tab === "clusters" ? "слева" : "справа") + ".";
+    return "Текущая вкладка: справа.";
   }
 
   async function openPositionsCheck() {
     var overlay = qs('[data-modal="positions-check"]');
     var run = qs("[data-positions-check-run]", overlay);
     var instruction = qs("[data-positions-instruction]", overlay);
-    var tab = KA.currentTab();
+    // UI-02: position collection is a right-pane action.  The active left
+    // cluster tab must never become an implicit collection target.
     positionsContext = {
-      tab: tab,
-      tabId: (state.tabs[tab] || {}).tabId || 0
+      tab: "results",
+      tabId: (state.tabs.results || {}).tabId || 0
     };
     var scopeHint = qs("[data-positions-check-scope]", overlay);
     if (scopeHint) scopeHint.textContent = positionsScopeText();
@@ -1818,7 +2033,7 @@
       if (instruction) instruction.hidden = hasColumns;
       if (run) run.disabled = !hasColumns;
       positionsMessage(overlay, hasColumns ? "" :
-        "В проекте нет столбцов позиций — создайте столбец с типом «Способ → Сбор позиций».");
+        "В проекте нет столбцов позиций — создайте столбец через «Вид → Управление столбцами».");
     } catch (err) {
       positionsMessage(overlay, "Ошибка: " + err.message);
     }
@@ -2559,6 +2774,34 @@
     qsa('[data-confirm="columns"]').forEach(function (button) {
       button.addEventListener("click", saveColumnsDialog);
     });
+    qsa('input[name="position-source"]').forEach(function (input) {
+      input.addEventListener("change", function () {
+        if (!input.checked) return;
+        // Google geotarget ids and Yandex region ids share no code space.
+        resetRegionSelection();
+        expandedRegionCountries = {};
+      });
+    });
+    qsa("[data-position-legend]").forEach(function (button) {
+      button.addEventListener("click", function () { KA.openModal("position-legend"); });
+    });
+    qsa("[data-position-choose-region]").forEach(function (button) {
+      button.addEventListener("click", openRegionsDialog);
+    });
+    var regionSearch = qs("[data-region-search]");
+    if (regionSearch) regionSearch.addEventListener("input", renderRegionRows);
+    qsa('[data-confirm="region"]').forEach(function (button) {
+      button.addEventListener("click", applyPickedRegion);
+    });
+    qsa('[data-confirm="position-column"]').forEach(function (button) {
+      button.addEventListener("click", savePositionColumn);
+    });
+    var regionId = qs("[data-position-region-id]");
+    if (regionId) {
+      regionId.addEventListener("input", function () {
+        qs("[data-position-region-name]").textContent = regionName(regionId.value);
+      });
+    }
     qsa('[data-confirm="settings"]').forEach(function (button) {
       button.addEventListener("click", saveSettingsDialog);
     });
@@ -2717,6 +2960,13 @@
     });
     qsa("[data-positions-import-run]").forEach(function (button) {
       button.addEventListener("click", function () { runPositionsImport(button); });
+    });
+    qsa("[data-positions-create-column]").forEach(function (button) {
+      button.addEventListener("click", openPositionColumnDialog);
+    });
+    document.addEventListener("ka:position-column-created", function () {
+      var overlay = qs('[data-modal="positions-import"]');
+      if (overlay && !overlay.hidden) loadPositionColumns(overlay);
     });
     qsa("[data-positions-inspect]").forEach(function (button) {
       button.addEventListener("click", function () { inspectPositionsFile(button); });

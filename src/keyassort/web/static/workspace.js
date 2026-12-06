@@ -1158,14 +1158,17 @@
     var host = qs("[data-position-stats]");
     if (!host) return;
     var column = activePositionColumn();
-    host.hidden = !column;
-    if (!column) return;
-    host.title = "Активный столбец позиций: " + column.label;
+    // оракул 3.1.0: нижние счётчики суммируют все столбцы активной вкладки
+    var columns = positionColumns();
+    host.hidden = !columns.length;
+    if (!columns.length) return;
+    host.title = "Все столбцы позиций активной вкладки" +
+      (column ? " · активный: " + column.label : "");
     var token = ++positionStatsToken;
     var data = state.tabs.results;
     try {
       var payload = await api(
-        "/api/workspace/position-stats?column=" + encodeURIComponent(column.key) +
+        "/api/workspace/position-stats?column=" + encodeURIComponent(column ? column.key : "") +
         (data.tabId ? "&tab_id=" + encodeURIComponent(data.tabId) : "")
       );
       if (token !== positionStatsToken) return;

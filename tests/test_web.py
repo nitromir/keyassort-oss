@@ -2178,12 +2178,37 @@ def test_workspace_position_stats_ranges_and_moves(
     assert payload["up"] == 1
     assert payload["down"] == 1
     assert payload["measured"] == 8
+    assert payload["columns"] == ["CPS_1"]
 
-    empty = client.get(
+    # Второй столбец той же вкладки входит в те же счётчики: оракул 3.1.0
+    # суммирует все профили (3+25+6 и ↑18 при 15 фразах).
+    assert client.post(
+        "/api/workspace/positions/columns",
+        data={"source": "yandex", "url": "example.net", "top": "30"},
+    ).status_code == 200
+    with KapProject(str(project_path), readonly=False) as project:
+        project.connection.executemany(
+            "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+            "VALUES (?, 'CPS_2', ?, ?, 1, ?)",
+            [
+                (int(phrases[0].phrase_id), "2026-11-01 00:00:00", 9, -1),
+                (int(phrases[0].phrase_id), "2026-11-02 00:00:00", 2, -1),
+            ],
+        )
+        project.connection.commit()
+    both = client.get(
+        "/api/workspace/position-stats", params={"column": "CPS_1"}
+    ).json()
+    assert both["columns"] == ["CPS_1", "CPS_2"]
+    assert both["measured"] == 9
+    assert both["top1_3"] == 3
+    assert both["up"] == 2
+
+    # Неизвестный столбец не сужает область: счётчики вкладки те же.
+    tab = client.get(
         "/api/workspace/position-stats", params={"column": "CPS_404"}
     ).json()
-    assert empty["measured"] == 0
-    assert empty["top1_3"] == empty["top4_10"] == empty["top11_30"] == 0
+    assert tab["measured"] == 9
 
 
 def test_workspace_target_url_phrase_and_group(

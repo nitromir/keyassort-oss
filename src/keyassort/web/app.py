@@ -1716,15 +1716,20 @@ def _workspace_stats(
 def _workspace_position_stats(
     project: KapProject, tab_id: int | None, column_name: str
 ) -> dict[str, Any]:
-    """Range and movement counters of one position profile.
+    """Range and movement counters of the active right tab.
 
-    Scope: every phrase row of the active right tab (the same scope as the
-    pane's own counters).  The reference scope is not established yet
-    (STAT-03/U), so the UI labels the active profile explicitly instead of
-    pretending the numbers are global.
+    Scope: every phrase row of the active right tab **and every position
+    column**, not one profile.  Оракул 3.1.0 (04:26-04:37) на 15 фразах даёт
+    «В топ1-3: 3 · В топ4-10: 25 · В топ11-30: 6 · ↑ 18 · ↓ 8» — суммы больше
+    числа фраз, значит счётчики складывают все столбцы вкладки.  Проценты в
+    экспорте, наоборот, считаются по листу (одному столбцу).
+
+    ``column_name`` остаётся в ответе для совместимости и подписи, но на
+    числа не влияет; ``columns`` перечисляет вошедшие профили.
     """
     empty = {
         "column": column_name,
+        "columns": [],
         "measured": 0,
         "top1_3": 0,
         "top4_10": 0,
@@ -1734,16 +1739,16 @@ def _workspace_position_stats(
         "phrases": 0,
     }
     conn = project.connection
-    if not column_name or not db.table_exists(conn, "Positions"):
+    if not db.table_exists(conn, "Positions"):
         return empty
     scope, params = _tab_sql("r", tab_id)
     try:
         rows = conn.execute(
-            "SELECT p.PhraseId, substr(p.Date, 1, 10), p.Value "
+            "SELECT p.NameIn, p.PhraseId, substr(p.Date, 1, 10), p.Value "
             "FROM Positions p JOIN ResTable r ON r.PhraseID = p.PhraseId "
-            "WHERE r.isGroup = 0 AND r.Disabled = 0 AND p.NameIn = ?" + scope +
-            " ORDER BY p.PhraseId, p.Date, p.id",
-            [column_name, *params],
+            "WHERE r.isGroup = 0 AND r.Disabled = 0" + scope +
+            " ORDER BY p.NameIn, p.PhraseId, p.Date, p.id",
+            params,
         ).fetchall()
         phrases = int(
             conn.execute(
@@ -1754,10 +1759,15 @@ def _workspace_position_stats(
         )
     except sqlite3.Error:
         return empty
-    # Same date is one measurement; a later row replaces it.
-    history: dict[int, list[tuple[str, int]]] = {}
-    for phrase_id, date, value in rows:
-        bucket = history.setdefault(int(phrase_id or 0), [])
+    # Same date is one measurement; a later row replaces it.  Ключ включает
+    # столбец: у каждого профиля своя история той же фразы.
+    history: dict[tuple[str, int], list[tuple[str, int]]] = {}
+    columns: list[str] = []
+    for name, phrase_id, date, value in rows:
+        profile = str(name or "")
+        if profile and profile not in columns:
+            columns.append(profile)
+        bucket = history.setdefault((profile, int(phrase_id or 0)), [])
         item = (str(date or ""), int(value or 0))
         if bucket and bucket[-1][0] == item[0]:
             bucket[-1] = item
@@ -1777,7 +1787,8 @@ def _workspace_position_stats(
         if len(bucket) < 2:
             continue
         previous = bucket[-2][1]
-        # Entry/exit are counted separately by the oracle (STAT-02/U).
+        # Легенда оракула разделяет «улучшилась на N» и «попал в ТОП»;
+        # счётчики ↑/↓ считают только переходы между двумя рангами.
         if previous > 0 and value > 0:
             if value < previous:
                 up += 1
@@ -1785,6 +1796,7 @@ def _workspace_position_stats(
                 down += 1
     return {
         "column": column_name,
+        "columns": columns,
         "measured": measured,
         "top1_3": top1_3,
         "top4_10": top4_10,

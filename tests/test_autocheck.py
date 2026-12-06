@@ -100,6 +100,21 @@ def test_save_global_settings_encrypts_only_autocollect(project, tmp_path: Path)
     assert "Unrelated" not in rows
 
 
+def test_save_columns_keeps_other_tabs(project) -> None:
+    """AUTO-02: two right tabs keep independent AutoCollect column sets."""
+    store = PositionStore(project)
+    store.add_column(PositionColumn(name="CPS_1"))
+    store.add_column(PositionColumn(name="CPS_2"))
+    autocheck.save_columns(project.connection, 2, ["CPS_1"])
+    autocheck.save_columns(project.connection, 3, ["CPS_2"])
+    assert autocheck.columns_by_tab(project.connection) == {
+        2: ["CPS_1"],
+        3: ["CPS_2"],
+    }
+    autocheck.save_columns(project.connection, 2, [])
+    assert autocheck.columns_by_tab(project.connection) == {3: ["CPS_2"]}
+
+
 def test_run_autocheck_writes_positions_log_and_skips_same_day(project) -> None:
     store = PositionStore(project)
     store.add_column(

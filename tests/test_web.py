@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import html
 import io
+import json
 import os
 import re
 import shutil
@@ -1945,7 +1946,7 @@ def test_workspace_create_position_column(client: TestClient, project_path: Path
             "top": "20",
             "google_domain": ".com",
             "region_id": "213",
-            "language": "Russian",
+            "language": "ru",
             "device": "0",
             "url_match_mode": "2",
         },
@@ -1970,7 +1971,7 @@ def test_workspace_create_position_column(client: TestClient, project_path: Path
             20,
             ".com",
             213,
-            "Russian",
+            "ru",
             0,
             2,
         )
@@ -2044,7 +2045,7 @@ def test_workspace_create_position_column(client: TestClient, project_path: Path
             "top": "50",
             "google_domain": ".com",
             "region_id": "1011969",
-            "language": "Russian",
+            "language": "ru",
             "device": "0",
         },
     )
@@ -2158,7 +2159,11 @@ def test_workspace_position_history_payload(
 def test_workspace_position_stats_ranges_and_moves(
     client: TestClient, project_path: Path
 ) -> None:
-    """STAT-01 ranges are disjoint; STAT-02 counts rank-to-rank moves."""
+    """STAT-01 ranges are disjoint; STAT-02 counts entry/exit as moves.
+
+    Оракул 3.0, проект stat-movers (16 фраз, TOP10): вход 0→4/0→10 и выход
+    10→0/4→0 вошли в счётчики — ↑6/↓6, а не 4/4 по переходам между рангами.
+    """
     group_id, _name = _group_with_phrases(project_path)
     phrases = _phrases(project_path, group_id)
     for index in range(len(phrases), 8):
@@ -2193,7 +2198,7 @@ def test_workspace_position_stats_ranges_and_moves(
     assert payload["top1_3"] == 2
     assert payload["top4_10"] == 2
     assert payload["top11_30"] == 2
-    assert payload["up"] == 1
+    assert payload["up"] == 6
     assert payload["down"] == 1
     assert payload["measured"] == 8
     assert payload["columns"] == ["CPS_1"]
@@ -2220,7 +2225,7 @@ def test_workspace_position_stats_ranges_and_moves(
     assert both["columns"] == ["CPS_1", "CPS_2"]
     assert both["measured"] == 9
     assert both["top1_3"] == 3
-    assert both["up"] == 2
+    assert both["up"] == 7
 
     # Неизвестный столбец не сужает область: счётчики вкладки те же.
     tab = client.get(
@@ -2330,10 +2335,41 @@ def test_workspace_region_catalog_separates_google_and_yandex() -> None:
         '{ id: 2056, name: "Belgium" }',
         '{ id: 2072, name: "Botswana" }',
         '{ id: 1011969, name: "Moscow" }',
-        "var yandexRegions = [",
+        "var yandexRegions = window.KA_YANDEX_REGIONS",
         "function regionCatalog()",
     ):
         assert marker in tools
+    regions = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "regions.js"
+    ).read_text(encoding="utf-8")
+    yandex_match = re.search(r"window\.KA_YANDEX_REGIONS = (\[.*?\]);", regions)
+    assert yandex_match
+    yandex = json.loads(yandex_match.group(1))
+    assert len(yandex) == 505
+    assert [1095, "Абакан"] in yandex and [213, "Москва"] in yandex
+    # Полные списки диалога: 189 доменов и 44 языка из KeyAssort.exe.
+    domains_match = re.search(r"window\.KA_GOOGLE_DOMAINS = (\[.*?\]);", regions)
+    assert domains_match
+    domains = json.loads(domains_match.group(1))
+    assert len(domains) == 189 and ".com" in domains and ".co.uk" in domains
+    languages_match = re.search(r"window\.KA_LANGUAGES = (\[.*?\]);", regions)
+    assert languages_match
+    languages = json.loads(languages_match.group(1))
+    assert len(languages) == 45 and ["ru", "Russian"] in languages
+    assert "function fillPositionCatalogs" in tools
+    # Значение списка — код API (lr), подпись — имя; в БД пишется код.
+    assert "option.value = item[0]" in tools
+    assert "el(\"option\", \"\", item[1])" in tools
+    # Полный Google-каталог из KeyAssort.exe: 53 635 geotargets.
+    assert "function ensureGoogleRegions" in tools
+    google_regions = json.loads(
+        (
+            PROJECT_ROOT / "src" / "keyassort" / "web" / "static"
+            / "google-regions.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert len(google_regions) > 53000
+    assert [1011969, "Moscow,Moscow,Russia", 20950] in google_regions
 
 
 def test_workspace_column_width_roundtrip(
@@ -3047,6 +3083,7 @@ def test_workspace_columns_manager_matches_oracle_layout(client: TestClient) -> 
         "data-region-search",
         "data-region-list",
         'data-confirm="region"',
+        "/static/regions.js",
     ):
         assert marker in body
 

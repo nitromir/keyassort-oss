@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 import shutil
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -683,6 +683,88 @@ def test_check_writes_oracle_position_rows(project: KapProject) -> None:
     assert project.connection.execute(
         "SELECT count(*) FROM RelevantURL WHERE NameIn = 'CPS_1'"
     ).fetchone()[0] == 1
+
+
+def test_check_reports_progress_and_stops_on_cancel(project: KapProject) -> None:
+    """RUN-07: progress covers all columns; cancel stops between columns."""
+    phrases = list(project.phrases(limit=2))
+    texts = [phrase.text for phrase in phrases]
+    store = PositionStore(project)
+    store.add_column(PositionColumn(name="CPS_P1", top=10))
+    store.add_column(PositionColumn(name="CPS_P2", top=10))
+    calls: list[list[str]] = []
+    events: list[tuple[int, int]] = []
+    state = {"stop": False}
+
+    class Collector:
+        def collect_serp(self, phrases, engine, top_n, progress=None, **kwargs):  # type: ignore[no-untyped-def]
+            calls.append(list(phrases))
+            for index, text in enumerate(phrases, start=1):
+                if progress is not None:
+                    progress(index, len(list(phrases)), text)
+            return {text: [] for text in phrases}
+
+    def report(done: int, total: int, _phrase: str) -> None:
+        events.append((done, total))
+        if done >= len(texts):
+            state["stop"] = True
+
+    written = store.check(
+        Collector(),
+        ["CPS_P1", "CPS_P2"],
+        texts,
+        progress=report,
+        cancelled=lambda: state["stop"],
+    )
+    assert written == len(texts)
+    assert calls == [texts]
+    assert events == [
+        (1, len(texts) * 2),
+        (2, len(texts) * 2),
+    ]
+
+
+def test_check_cancel_does_not_zero_uncollected_phrases(
+    project: KapProject,
+) -> None:
+    """RUN-07: partial cancel keeps old ranks for phrases not yet collected."""
+    phrases = list(project.phrases(limit=2))
+    texts = [phrase.text for phrase in phrases]
+    store = PositionStore(project)
+    store.add_column(PositionColumn(name="CPS_P3", top=10))
+    now = datetime(2026, 12, 7, 12, 0)
+    project.connection.executemany(
+        "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+        "VALUES (?, 'CPS_P3', ?, 7, 2, -1)",
+        [(phrase.phrase_id, now.strftime("%Y-%m-%d %H:%M:%S")) for phrase in phrases],
+    )
+    project.connection.commit()
+
+    state = {"stop": False}
+
+    class PartialCollector:
+        def collect_serp(self, phrases, engine, top_n, progress=None, **kwargs):  # type: ignore[no-untyped-def]
+            first = list(phrases)[:1]
+            if progress is not None:
+                progress(1, 2, first[0])
+            state["stop"] = True
+            return {first[0]: []}
+
+    written = store.check(
+        PartialCollector(),
+        "CPS_P3",
+        texts,
+        now=now,
+        cancelled=lambda: state["stop"],
+    )
+    assert written == 1
+    values = [
+        int(row[0])
+        for row in project.connection.execute(
+            "SELECT Value FROM Positions WHERE NameIn = 'CPS_P3' ORDER BY PhraseId"
+        )
+    ]
+    assert values == [0, 7]
 
 
 def test_check_uses_column_settings_and_writes_missing_phrases(

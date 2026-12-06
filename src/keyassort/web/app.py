@@ -1726,6 +1726,9 @@ def _workspace_position_stats(
 
     ``column_name`` остаётся в ответе для совместимости и подписи, но на
     числа не влияет; ``columns`` перечисляет вошедшие профили.
+
+    STAT-03, оракул 3.0: выделение группы без позиций (``zzclean``, 15 фраз)
+    не меняет счётчики вкладки — область всегда вся активная вкладка.
     """
     empty = {
         "column": column_name,
@@ -1787,12 +1790,17 @@ def _workspace_position_stats(
         if len(bucket) < 2:
             continue
         previous = bucket[-2][1]
-        # Легенда оракула разделяет «улучшилась на N» и «попал в ТОП»;
-        # счётчики ↑/↓ считают только переходы между двумя рангами.
-        if previous > 0 and value > 0:
-            if value < previous:
+        # Оракул 3.0 на 16 фразах: вход 0→N и выход N→0 входят в ↑/↓.
+        # Проект stat-movers: 4 обычных роста + 2 входа = ↑6, 4 падения +
+        # 2 выхода = ↓6; при сравнении только двух ненулевых было бы 4/4.
+        if previous != value:
+            if previous == 0:
                 up += 1
-            elif value > previous:
+            elif value == 0:
+                down += 1
+            elif value < previous:
+                up += 1
+            else:
                 down += 1
     return {
         "column": column_name,
@@ -4704,6 +4712,7 @@ def create_app(
         scope: str = Form("pane"),
         tab: str = Form("clusters"),
         tab_id: int = Form(0),
+        status_id: str = Form(""),
     ):
         """Run a position check for the checked columns and phrase set.
 
@@ -4774,8 +4783,31 @@ def create_app(
                     store.engine_for(name) or "google", []
                 ).append(name)
             settings = CollectionSettings.from_settings_db()
+            slot = str(status_id or "").strip()
+            grand_total = len(texts) * len(names)
+            if slot:
+                with request.app.state.collect_status_lock:
+                    request.app.state.collect_cancelled.discard(slot)
+                _collect_status_set(
+                    request.app,
+                    slot,
+                    state="running",
+                    processed=0,
+                    total=grand_total,
+                    message="Проверка позиций",
+                )
+
+            def is_cancelled() -> bool:
+                if not slot:
+                    return False
+                with request.app.state.collect_status_lock:
+                    return slot in request.app.state.collect_cancelled
+
             written = 0
+            progress_base = 0
             for engine_name, group in by_engine.items():
+                if is_cancelled():
+                    break
                 url = shared_url or (
                     settings.yandex_url
                     if engine_name == "yandex"
@@ -4788,12 +4820,60 @@ def create_app(
                         400,
                     )
                 collector = XmlRiverCollector(url, user=user or None, key=key or None)
-                written += store.check(collector, group, texts)
+                if slot:
+                    with request.app.state.collect_status_lock:
+                        request.app.state.active_collectors[slot] = collector
+
+                def report_progress(
+                    done: int,
+                    _total: int,
+                    phrase: str,
+                    *,
+                    base: int = progress_base,
+                ) -> None:
+                    if slot:
+                        _collect_status_set(
+                            request.app,
+                            slot,
+                            state="running",
+                            processed=base + done,
+                            total=grand_total,
+                            phrase=phrase,
+                        )
+
+                try:
+                    written += store.check(
+                        collector,
+                        group,
+                        texts,
+                        progress=report_progress if slot else None,
+                        cancelled=is_cancelled,
+                    )
+                finally:
+                    if slot:
+                        with request.app.state.collect_status_lock:
+                            request.app.state.active_collectors.pop(slot, None)
+                progress_base += len(texts) * len(group)
+            cancelled = is_cancelled()
+            if slot:
+                _collect_status_set(
+                    request.app,
+                    slot,
+                    state="cancelled" if cancelled else "done",
+                    processed=progress_base,
+                    total=grand_total,
+                    message=(
+                        "Проверка отменена" if cancelled else "Проверка завершена"
+                    ),
+                )
+                with request.app.state.collect_status_lock:
+                    request.app.state.collect_cancelled.discard(slot)
         return {
             "ok": True,
             "written": int(written),
             "phrases": len(texts),
             "columns": names,
+            "cancelled": bool(cancelled),
         }
 
     @app.get("/api/workspace/log")
@@ -7148,6 +7228,11 @@ def create_app(
             auto_settings = autocheck.read_settings(project.connection)
             auto_state = autocheck.schedule_state(auto_settings)
             auto_columns = autocheck.available_columns(project)
+            auto_by_tab = autocheck.columns_by_tab(project.connection)
+            auto_tabs = [
+                {**row, "columns": auto_by_tab.get(row["id"], [])}
+                for row in _tab_rows(project.connection, "results")
+            ]
         return {
             "clustering": clustering,
             "properties": stored,
@@ -7155,6 +7240,7 @@ def create_app(
                 "settings": auto_settings.as_dict(),
                 "schedule": auto_state.as_dict(),
                 "available_columns": auto_columns,
+                "tabs": auto_tabs,
             },
             "proxy": settingsdb.proxy_summary(request.app.state.settings_db),
         }
@@ -7182,6 +7268,7 @@ def create_app(
         auto_time: str | None = Form(None),
         weekdays: str | None = Form(None),
         auto_columns: str | None = Form(None),
+        auto_tab_id: int = Form(0),
     ):
         """Save the workspace settings dialog (clustering + project properties).
 
@@ -7268,7 +7355,7 @@ def create_app(
                     request.app.state.settings_db, properties.items()
                 )
             if selected_columns is not None:
-                tab_id = _resolve_tab_id(conn, "results", None) or 0
+                tab_id = int(auto_tab_id) or _resolve_tab_id(conn, "results", None) or 0
                 autocheck.save_columns(conn, tab_id, selected_columns)
         return {
             "ok": True,

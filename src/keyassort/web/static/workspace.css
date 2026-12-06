@@ -1116,6 +1116,7 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
 }
 .ka-position-row input,
 .ka-position-row select { height: 24px; }
+.ka-position-row > .ka-position-scope { flex: 0 1 190px; align-self: flex-end; }
 .ka-position-region {
   min-height: 24px;
   padding: 4px 6px;

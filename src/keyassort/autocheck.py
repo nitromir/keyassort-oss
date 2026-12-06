@@ -277,19 +277,41 @@ def validate_columns(conn: sqlite3.Connection, names: Iterable[str]) -> list[str
     return selected
 
 
-def save_columns(conn: sqlite3.Connection, tab_id: int, names: Iterable[str]) -> list[str]:
-    """Replace the ``AutoCollect`` column list.
+def columns_by_tab(conn: sqlite3.Connection) -> dict[int, list[str]]:
+    """Selected position columns per project tab (``AutoCollect.TabId``)."""
+    result: dict[int, list[str]] = {}
+    if not db.table_exists(conn, "AutoCollect"):
+        return result
+    try:
+        rows = conn.execute(
+            "SELECT NameIn, TabId FROM AutoCollect ORDER BY rowid"
+        ).fetchall()
+    except sqlite3.Error:
+        return result
+    for row in rows:
+        name = str(row[0] or "").strip()
+        if not name:
+            continue
+        tab_id = int(row[1] or 0)
+        bucket = result.setdefault(tab_id, [])
+        if name not in bucket:
+            bucket.append(name)
+    return result
 
-    The settings dialog exposes one project-wide list, while the vendor table
-    can carry a ``TabId`` per row.  Rewriting the whole table keeps the UI
-    honest: deselecting a column must remove it even if an older row came
-    from another tab.  The selected rows keep the resolved right-tab id.
+
+def save_columns(conn: sqlite3.Connection, tab_id: int, names: Iterable[str]) -> list[str]:
+    """Replace the ``AutoCollect`` column list of one tab.
+
+    The vendor settings dialog keeps a page per project tab
+    (``tabControlAutoCollect``) and ``AutoCollectDAL`` stores ``NameIn`` +
+    ``TabId`` per row.  Other tabs' rows are preserved, so two right tabs can
+    keep their own column sets while the schedule stays project-wide.
     """
     selected = validate_columns(conn, names)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS AutoCollect (NameIn TEXT, TabId INTEGER)"
     )
-    conn.execute("DELETE FROM AutoCollect")
+    conn.execute("DELETE FROM AutoCollect WHERE TabId = ?", (int(tab_id),))
     conn.executemany(
         "INSERT INTO AutoCollect (NameIn, TabId) VALUES (?, ?)",
         [(name, int(tab_id)) for name in selected],

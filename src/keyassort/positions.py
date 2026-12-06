@@ -52,7 +52,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import SplitResult, urlsplit
 
 from . import crypto, db, exporter
@@ -522,6 +522,8 @@ class PositionStore:
         language: str | None = None,
         device: str | None = None,
         now: datetime | None = None,
+        progress: Callable[[int, int, str], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> int:
         """Run a position check for one or more columns.
 
@@ -533,6 +535,11 @@ class PositionStore:
         caller-side engine choice exists.  ``now`` sets the check day for
         scheduled runs and tests (default: real time).
 
+        ``progress(done, total, phrase)`` reports the whole run across all
+        columns; ``cancelled()`` stops between columns.  The collector itself
+        stops between phrases, so already collected phrases are still written
+        (partial result, like the oracle's cancel).
+
         Returns:
             The number of ``Positions`` rows written.
         """
@@ -542,8 +549,24 @@ class PositionStore:
             else [str(name) for name in column_name]
         )
         selected = list(dict.fromkeys(phrases))
+        unique_names = list(dict.fromkeys(names))
+        grand_total = len(selected) * len(unique_names)
         total = 0
-        for name in dict.fromkeys(names):
+        for index, name in enumerate(unique_names):
+            if cancelled is not None and cancelled():
+                break
+            offset = index * len(selected)
+
+            def column_progress(
+                done: int,
+                _total: int,
+                phrase: str,
+                *,
+                offset: int = offset,
+            ) -> None:
+                if progress is not None:
+                    progress(offset + done, grand_total, phrase)
+
             total += self._check_column(
                 collector,
                 name,
@@ -554,6 +577,8 @@ class PositionStore:
                 language=language,
                 device=device,
                 now=now,
+                progress=column_progress,
+                cancelled=cancelled,
             )
         return total
 
@@ -569,6 +594,8 @@ class PositionStore:
         language: str | None = None,
         device: str | None = None,
         now: datetime | None = None,
+        progress: Callable[[int, int, str], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> int:
         """Collect SERP data and write one ``Positions`` row per phrase.
 
@@ -608,6 +635,7 @@ class PositionStore:
             # ParsingServicesEnum.YandexXML (2) uses the delayed Search API;
             # live XMLRiver Yandex (1) does not.
             delayed=int(column.parsing_type) == 2,
+            progress=progress,
         )
         phrase_ids: dict[str, int] = {}
         for row in conn.execute("SELECT Id, Phrase FROM Phrases"):
@@ -618,10 +646,15 @@ class PositionStore:
         written = 0
         # дата-день проверки: дедуп (фраза, колонка, дата) — ровно одна строка
         day = (now or datetime.now()).strftime("%Y-%m-%d")
+        # Отмена оставляет частичный SERP: по несобранным фразам не пишем 0,
+        # иначе старые позиции затрутся выдуманными нулями.
+        partial = bool(cancelled is not None and cancelled())
         with db.transaction(conn):
             self._ensure_schema(conn)
             self._require_column(conn, column_name)
             for text in selected:
+                if partial and text not in data:
+                    continue
                 phrase_id = phrase_ids.get(text)
                 if phrase_id is None:
                     continue

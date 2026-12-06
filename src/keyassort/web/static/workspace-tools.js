@@ -310,68 +310,65 @@
       children: [{ id: 1011969, name: "Moscow" }]
     }
   ];
-  var yandexRegions = [
+  // Полный каталог Google geotargets из KeyAssort.exe (53635 строк
+  // id;name;parent).  Грузится лениво при первом открытии диалога регионов;
+  // статический список выше остаётся для коротких подписей и фолбэка.
+  var googleRegionsFull = null;
+  var googleRegionsLoading = null;
+  var googleRegionIndex = null;
+
+  function buildGoogleRegionTree(rows) {
+    var nodes = new Map();
+    rows.forEach(function (row) {
+      nodes.set(Number(row[0]), {
+        id: Number(row[0]), name: String(row[1]), children: []
+      });
+    });
+    googleRegionIndex = nodes;
+    var roots = [];
+    rows.forEach(function (row) {
+      var node = nodes.get(Number(row[0]));
+      var parent = nodes.get(Number(row[2]));
+      if (parent) parent.children.push(node);
+      else roots.push(node);
+    });
+    function sortTree(items) {
+      items.sort(function (a, b) {
+        return a.name.localeCompare(b.name, "en");
+      });
+      items.forEach(function (item) { sortTree(item.children); });
+    }
+    sortTree(roots);
+    return roots;
+  }
+
+  function ensureGoogleRegions() {
+    if (googleRegionsFull) return Promise.resolve(googleRegionsFull);
+    if (googleRegionsLoading) return googleRegionsLoading;
+    googleRegionsLoading = fetch("/static/google-regions.json")
+      .then(function (response) {
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        return response.json();
+      })
+      .then(function (rows) {
+        googleRegionsFull = buildGoogleRegionTree(rows || []);
+        // Шапки уже могли отрисоваться с `G()`: обновляем после каталога.
+        if (KA.renderHead) {
+          KA.renderHead("clusters");
+          KA.renderHead("results");
+        }
+        return googleRegionsFull;
+      })
+      .catch(function () {
+        // Файл не отдан — остаёмся на курируемом списке, не пустой диалог.
+        return googleRegions;
+      });
+    return googleRegionsLoading;
+  }
+
+  var yandexRegions = window.KA_YANDEX_REGIONS || [
     { id: 213, name: "Москва" },
-    { id: 2, name: "Санкт-Петербург" },
-    { id: 65, name: "Новосибирск" },
-    { id: 54, name: "Екатеринбург" },
-    { id: 47, name: "Казань" },
-    { id: 172, name: "Уфа" },
-    { id: 56, name: "Челябинск" },
-    { id: 66, name: "Нижний Новгород" },
-    { id: 61, name: "Ростов-на-Дону" },
-    { id: 62, name: "Красноярск" },
-    { id: 55, name: "Омск" },
-    { id: 63, name: "Самара" },
-    { id: 51, name: "Пермь" },
-    { id: 39, name: "Воронеж" },
-    { id: 21, name: "Волгоград" },
-    { id: 4, name: "Краснодар" },
-    { id: 193, name: "Саратов" },
-    { id: 38, name: "Иркутск" },
-    { id: 64, name: "Тюмень" },
-    { id: 67, name: "Барнаул" },
-    { id: 68, name: "Ульяновск" },
-    { id: 22, name: "Владивосток" },
-    { id: 46, name: "Хабаровск" },
-    { id: 43, name: "Ярославль" },
-    { id: 42, name: "Томск" },
-    { id: 45, name: "Оренбург" },
-    { id: 53, name: "Кемерово" },
-    { id: 48, name: "Ижевск" },
-    { id: 49, name: "Киров" },
-    { id: 50, name: "Чебоксары" },
-    { id: 59, name: "Тула" },
-    { id: 60, name: "Калининград" },
-    { id: 35, name: "Сочи" },
-    { id: 36, name: "Ставрополь" },
-    { id: 37, name: "Белгород" },
-    { id: 41, name: "Рязань" },
-    { id: 195, name: "Мурманск" },
-    { id: 196, name: "Архангельск" },
-    { id: 197, name: "Вологда" },
-    { id: 198, name: "Смоленск" },
-    { id: 199, name: "Калуга" },
-    { id: 200, name: "Орёл" },
-    { id: 201, name: "Брянск" },
-    { id: 202, name: "Иваново" },
-    { id: 203, name: "Тверь" },
-    { id: 204, name: "Кострома" },
-    { id: 205, name: "Тамбов" },
-    { id: 206, name: "Петрозаводск" },
-    { id: 207, name: "Нальчик" },
-    { id: 208, name: "Петропавловск-Камчатский" },
-    { id: 209, name: "Южно-Сахалинск" },
-    { id: 210, name: "Якутск" },
-    { id: 211, name: "Чита" },
-    { id: 212, name: "Благовещенск" },
-    { id: 214, name: "Магадан" },
-    { id: 215, name: "Курган" },
-    { id: 216, name: "Псков" },
-    { id: 217, name: "Великий Новгород" },
-    { id: 218, name: "Нижний Тагил" },
-    { id: 219, name: "Сургут" },
-    { id: 220, name: "Владикавказ" }
+    { id: 2, name: "Санкт-Петербург" }
   ];
   var pickedRegion = { id: 0, name: "" };
   var expandedRegionCountries = {};
@@ -382,6 +379,9 @@
   }
 
   function regionCatalog() {
+    if (positionSource() === "google" && googleRegionsFull) {
+      return googleRegionsFull;
+    }
     return positionSource() === "google" ? googleRegions : yandexRegions;
   }
 
@@ -396,9 +396,15 @@
     return null;
   }
 
+  function findRegionAnywhere(id) {
+    if (googleRegionIndex && googleRegionIndex.has(Number(id))) {
+      return googleRegionIndex.get(Number(id));
+    }
+    return findRegion(googleRegions, id) || findRegion(yandexRegions, id);
+  }
+
   function regionName(id) {
-    var found = findRegion(regionCatalog(), id) || findRegion(googleRegions, id) ||
-      findRegion(yandexRegions, id);
+    var found = findRegionAnywhere(id);
     return found ? found.name : (Number(id) ? "ID " + id : "—");
   }
 
@@ -408,9 +414,17 @@
   function positionShortLabel(column) {
     var parsing = Number(column && column.parsing_type);
     if (parsing !== 1 && parsing !== 2) parsing = 0;
-    var catalog = parsing === 0 ? googleRegions : yandexRegions;
-    var found = findRegion(catalog, column && column.region_id);
-    return (parsing === 0 ? "G" : "Y") + "(" + (found ? found.name : "") + ")";
+    var id = column && column.region_id;
+    var found;
+    if (parsing === 0) {
+      found = googleRegionIndex && googleRegionIndex.get(Number(id));
+      if (!found) found = findRegion(googleRegions, id);
+    } else {
+      found = findRegion(yandexRegions, id);
+    }
+    // Google хранит `Moscow,Moscow,Russia`; в шапке оракула только город.
+    var name = found ? String(found.name).split(",")[0].trim() : "";
+    return (parsing === 0 ? "G" : "Y") + "(" + name + ")";
   }
 
   KA.positionShortLabel = positionShortLabel;
@@ -423,7 +437,7 @@
 
   function resetRegionSelection() {
     qs("[data-position-region-id]").value = "0";
-    qs("[data-position-region-name]").textContent = "—";
+    qs("[data-position-region-name]").textContent = "";
     pickedRegion = { id: 0, name: "" };
   }
 
@@ -452,12 +466,42 @@
     }) ? current : "0";
   }
 
+  // Полные списки из KeyAssort.exe: 189 доменов и 44 языка (+ «-»).
+  function fillPositionCatalogs() {
+    var domain = qs("[data-position-domain]");
+    if (domain && window.KA_GOOGLE_DOMAINS) {
+      var current = domain.value;
+      domain.textContent = "";
+      window.KA_GOOGLE_DOMAINS.forEach(function (value) {
+        var option = el("option", "", value);
+        option.value = value;
+        domain.appendChild(option);
+      });
+      domain.value = window.KA_GOOGLE_DOMAINS.indexOf(current) !== -1
+        ? current : ".com";
+    }
+    var language = qs("[data-position-language]");
+    if (language && window.KA_LANGUAGES) {
+      var selected = language.value;
+      var selectedCode = "";
+      language.textContent = "";
+      window.KA_LANGUAGES.forEach(function (item) {
+        var option = el("option", "", item[1]);
+        option.value = item[0];
+        language.appendChild(option);
+        if (item[0] === selected || item[1] === selected) selectedCode = item[0];
+      });
+      language.value = selectedCode || "-";
+    }
+  }
+
   function resetPositionColumnDialog() {
     qs('[data-modal="position-column"] input[name="position-source"][value="google"]').checked = true;
     qs("[data-position-url]").value = "";
     qs("[data-position-subdomain]").checked = false;
     qs("[data-position-scope]").value = "0";
-    qs("[data-position-top]").value = "20";
+    qs("[data-position-top]").value = "10";
+    fillPositionCatalogs();
     qs("[data-position-domain]").value = ".com";
     qs("[data-position-language]").value = "-";
     syncPositionDevices();
@@ -509,34 +553,48 @@
     return row;
   }
 
+  function regionMatches(region, search) {
+    return String(region.id).indexOf(search) !== -1 ||
+      region.name.toLowerCase().indexOf(search) !== -1;
+  }
+
+  function appendRegionTree(list, region, depth) {
+    list.appendChild(regionRow(region, depth));
+    if (!expandedRegionCountries[region.id]) return;
+    (region.children || []).forEach(function (child) {
+      appendRegionTree(list, child, depth + 1);
+    });
+  }
+
+  function collectRegionMatches(regions, search, out, limit) {
+    for (var i = 0; i < regions.length && out.length < limit; i += 1) {
+      var region = regions[i];
+      if (regionMatches(region, search)) out.push(region);
+      if (region.children && region.children.length) {
+        collectRegionMatches(region.children, search, out, limit);
+      }
+    }
+  }
+
   function renderRegionRows() {
     var list = qs("[data-region-list]");
     var search = (qs("[data-region-search]").value || "").trim().toLowerCase();
     list.textContent = "";
     var regions = regionCatalog();
-    regions.forEach(function (region) {
-      var children = region.children || [];
-      var selfMatches = !search || String(region.id).indexOf(search) !== -1 ||
-        region.name.toLowerCase().indexOf(search) !== -1;
-      var matchingChildren = children.filter(function (child) {
-        return String(child.id).indexOf(search) !== -1 ||
-          child.name.toLowerCase().indexOf(search) !== -1;
-      });
-      if (!selfMatches && !matchingChildren.length) return;
-      list.appendChild(regionRow(region, 0));
-      var showChildren = search ? matchingChildren.length > 0
-        : !!expandedRegionCountries[region.id];
-      if (showChildren) {
-        children.forEach(function (child) {
-          if (search && !selfMatches && matchingChildren.indexOf(child) === -1) return;
-          list.appendChild(regionRow(child, 1));
-        });
-      }
-    });
+    if (search) {
+      // Поиск по полному каталогу: плоский срез совпадений, не дерево.
+      var matches = [];
+      collectRegionMatches(regions, search, matches, 300);
+      matches.forEach(function (region) { list.appendChild(regionRow(region, 0)); });
+    } else {
+      regions.forEach(function (region) { appendRegionTree(list, region, 0); });
+    }
     if (!list.children.length) list.appendChild(el("div", "ka-empty", "Регионы не найдены."));
   }
 
-  function openRegionsDialog() {
+  async function openRegionsDialog() {
+    // Google-каталог 53k строк не тянем на старте: только по открытию.
+    if (positionSource() === "google") await ensureGoogleRegions();
     var current = Number(qs("[data-position-region-id]").value) || 0;
     var found = findRegion(regionCatalog(), current);
     pickedRegion = { id: current, name: found ? found.name : "" };
@@ -660,7 +718,25 @@
           weekdays.appendChild(label);
         });
     }
+    fillAutoCheckTabSelect();
     fillAutoCheckColumns();
+  }
+
+  function fillAutoCheckTabSelect() {
+    var select = qs("[data-autocheck-tab]");
+    if (!select) return;
+    var tabs = state.settings.autoTabs || [];
+    var current = Number(state.settings.autoTabId || 0);
+    select.textContent = "";
+    tabs.forEach(function (tab) {
+      var option = el("option", "", tab.name || ("Вкладка " + tab.id));
+      option.value = String(tab.id);
+      select.appendChild(option);
+    });
+    if (!tabs.length) return;
+    var known = tabs.some(function (tab) { return Number(tab.id) === current; });
+    select.value = String(known ? current : tabs[0].id);
+    state.settings.autoTabId = Number(select.value);
   }
 
   function fillAutoCheckColumns() {
@@ -668,7 +744,9 @@
     if (!host) return;
     host.textContent = "";
     var available = state.settings.autoColumnsAvailable || [];
-    var selected = state.settings.autoColumns || [];
+    var selections = state.settings.autoTabSelections || {};
+    var tabId = Number(state.settings.autoTabId || 0);
+    var selected = selections[tabId] || state.settings.autoColumns || [];
     if (!available.length) {
       host.appendChild(el("span", "ka-hint", "В проекте нет столбцов позиций."));
       return;
@@ -737,8 +815,16 @@
       state.settings.weekdays = autoSettings.weekdays || state.settings.weekdays;
       state.settings.autoColumns = autoSettings.columns || [];
       state.settings.autoColumnsAvailable = auto.available_columns || [];
+      state.settings.autoTabs = auto.tabs || [];
+      state.settings.autoTabSelections = {};
+      state.settings.autoTabs.forEach(function (tab) {
+        state.settings.autoTabSelections[Number(tab.id)] = tab.columns || [];
+      });
+      state.settings.autoTabId = Number(autoSettings.tab_id || 0) ||
+        (state.settings.autoTabs[0] && Number(state.settings.autoTabs[0].id)) || 0;
       state.settings.autoCheckSchedule = auto.schedule || {};
       renderAutoCheckStatus(auto.schedule || {});
+      fillAutoCheckTabSelect();
       var proxy = payload.proxy || {};
       qsa("[data-proxy-count]").forEach(function (node) {
         node.textContent = String(proxy.count || 0);
@@ -793,9 +879,13 @@
     });
     var weekdays = qsa("[data-weekday]:checked").map(function (input) { return input.dataset.weekday; });
     values.weekdays = weekdays;
+    var autoTabId = Number(state.settings.autoTabId || 0);
     var autoColumns = qsa("[data-autocheck-column]:checked")
       .map(function (input) { return input.dataset.autocheckColumn; });
-    values.autoColumns = autoColumns;
+    state.settings.autoColumns = autoColumns;
+    if (autoTabId && state.settings.autoTabSelections) {
+      state.settings.autoTabSelections[autoTabId] = autoColumns;
+    }
     Object.assign(state.settings, values);
     KA.saveSettings();
     KA.applyTooltips();
@@ -824,7 +914,8 @@
           auto_collect: state.settings.autoCollect ? "1" : "0",
           auto_time: state.settings.autoCollectTime || "00:00",
           weekdays: weekdays.join(","),
-          auto_columns: autoColumns.join(",")
+          auto_columns: autoColumns.join(","),
+          auto_tab_id: String(autoTabId || "")
         })
       });
       qs('[data-modal="settings"]').hidden = true;
@@ -2133,22 +2224,56 @@
       return;
     }
     // Область фраз — текущая вкладка, как в frmCheckPositions.
+    var statusId = "positions-" + Date.now().toString(36) + "-" +
+      Math.random().toString(36).slice(2, 8);
     var payload = {
       columns: names.join(","),
       scope: "pane",
       tab: positionsContext.tab,
-      tab_id: positionsContext.tabId
+      tab_id: positionsContext.tabId,
+      status_id: statusId
     };
     positionsMessage(overlay, "Проверка…");
+    var cancel = qs("[data-positions-check-cancel]", overlay);
+    if (cancel) {
+      cancel.hidden = false;
+      cancel.onclick = function () {
+        cancel.disabled = true;
+        // Клиентский abort не останавливает серверный цикл — просим сервер.
+        api("/api/workspace/collect/cancel", {
+          method: "POST",
+          body: formData({ status_id: statusId })
+        }).catch(function () { /* прогон уже завершился */ });
+        positionsMessage(overlay, "Отмена…");
+      };
+    }
+    var timer = setInterval(function () {
+      api("/api/workspace/collect/status?status_id=" +
+        encodeURIComponent(statusId)).then(function (progress) {
+        if (progress && progress.total) {
+          positionsMessage(overlay,
+            "Проверка: " + (progress.processed || 0) + " из " + progress.total +
+            (progress.phrase ? " — " + progress.phrase : "") + "…");
+        }
+      }).catch(function () { /* статус недоступен */ });
+    }, 800);
     try {
       var result = await api("/api/workspace/positions/check", {
         method: "POST",
         body: formData(payload)
       });
-      positionsMessage(overlay,
-        "Записано строк: " + (result.written || 0) + " из " + (result.phrases || 0) + " фраз.");
+      positionsMessage(overlay, result.cancelled
+        ? "Проверка отменена, записано строк: " + (result.written || 0) + "."
+        : "Записано строк: " + (result.written || 0) + " из " + (result.phrases || 0) + " фраз.");
     } catch (err) {
       positionsMessage(overlay, "Ошибка: " + err.message);
+    } finally {
+      clearInterval(timer);
+      if (cancel) {
+        cancel.hidden = true;
+        cancel.disabled = false;
+        cancel.onclick = null;
+      }
     }
   }
 
@@ -2899,6 +3024,19 @@
         });
       });
     });
+    var autoTab = qs("[data-autocheck-tab]");
+    if (autoTab) {
+      autoTab.addEventListener("change", function () {
+        var previous = Number(state.settings.autoTabId || 0);
+        if (previous && state.settings.autoTabSelections) {
+          state.settings.autoTabSelections[previous] = qsa(
+            "[data-autocheck-column]:checked"
+          ).map(function (input) { return input.dataset.autocheckColumn; });
+        }
+        state.settings.autoTabId = Number(autoTab.value || 0);
+        fillAutoCheckColumns();
+      });
+    }
     qsa("[data-collect-settings-tab]").forEach(function (button) {
       button.addEventListener("click", function () {
         qsa("[data-collect-settings-tab]").forEach(function (item) {
@@ -3098,6 +3236,12 @@
       if (state.tabs.clusters.columns.length && state.tabs.results.columns.length) {
         buildColumnDropdown("clusters");
         buildColumnDropdown("results");
+        var googleColumns = state.tabs.clusters.columns
+          .concat(state.tabs.results.columns)
+          .some(function (column) {
+            return column.position_column && Number(column.parsing_type) === 0;
+          });
+        if (googleColumns) ensureGoogleRegions();
         clearInterval(timer);
       }
     }, 300);

@@ -776,6 +776,76 @@ def test_workspace_positions_import_requires_mapped_column(
     )
 
 
+def test_workspace_positions_import_options(
+    client: TestClient, project_path: Path
+) -> None:
+    """The wizard's replace/remove-old checkboxes move real DB rows."""
+    from keyassort.positions import PositionColumn, PositionStore
+
+    with KapProject(str(project_path)) as project:
+        store = PositionStore(project)
+        store.add_column(PositionColumn(name="CPS_OPT_A", top=10))
+        store.add_column(PositionColumn(name="CPS_OPT_B", top=10))
+    first = "Фраза;05.05.2023\nкупить слона;5\n".encode("utf-8")
+    changed = "Фраза;05.05.2023\nкупить слона;9\n".encode("utf-8")
+    for column in ("CPS_OPT_A", "CPS_OPT_B"):
+        response = client.post(
+            "/api/workspace/positions/import",
+            files={"file": ("first.csv", first, "text/csv")},
+            data={
+                "column": column,
+                "mapping": "1",
+                "phrase_column": "0",
+                "position_columns": "1",
+            },
+        )
+        assert response.status_code == 200, response.text
+    # «замена при совпадении» off: existing value stays.
+    response = client.post(
+        "/api/workspace/positions/import",
+        files={"file": ("changed.csv", changed, "text/csv")},
+        data={
+            "column": "CPS_OPT_A",
+            "mapping": "1",
+            "phrase_column": "0",
+            "position_columns": "1",
+            "replace": "0",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["imported"] == 0
+    with KapProject(str(project_path)) as project:
+        values = [
+            int(row[0])
+            for row in project.connection.execute(
+                "SELECT Value FROM Positions WHERE NameIn = 'CPS_OPT_A'"
+            )
+        ]
+        assert values == [5]
+        # «удалить все позиции по всем столбцам»: CPS_OPT_B disappears.
+        response = client.post(
+            "/api/workspace/positions/import",
+            files={"file": ("changed.csv", changed, "text/csv")},
+            data={
+                "column": "CPS_OPT_A",
+                "mapping": "1",
+                "phrase_column": "0",
+                "position_columns": "1",
+                "remove_old": "1",
+            },
+        )
+        assert response.status_code == 200, response.text
+        # охват оракула — все фразы выбранного столбца, CPS_OPT_B цел
+        assert response.json()["removed"] == 1
+        rows = project.connection.execute(
+            "SELECT NameIn, Value FROM Positions ORDER BY NameIn"
+        ).fetchall()
+        assert [(str(row[0]), int(row[1])) for row in rows] == [
+            ("CPS_OPT_A", 9),
+            ("CPS_OPT_B", 5),
+        ]
+
+
 def test_workspace_topics_api(client: TestClient, project_path: Path) -> None:
     """The popup API is project-wide by default and scoped on request."""
     conn = sqlite3.connect(str(project_path))

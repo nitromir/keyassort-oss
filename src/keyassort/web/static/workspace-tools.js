@@ -1872,6 +1872,11 @@
     var overlay = qs('[data-modal="positions-import"]');
     resetPositionsMapping(overlay);
     qs("[data-positions-file]", overlay).value = "";
+    var replace = qs("[data-positions-replace]", overlay);
+    var removeOld = qs("[data-positions-remove-old]", overlay);
+    // оракул 3.1.0: обе настройки по умолчанию сняты
+    if (replace) replace.checked = false;
+    if (removeOld) removeOld.checked = false;
     positionsMessage(overlay, "Загрузка столбцов…");
     try {
       var columns = await loadPositionColumns(overlay);
@@ -1899,6 +1904,10 @@
       return;
     }
     data.append("column", column);
+    var replaceBox = qs("[data-positions-replace]", overlay);
+    var removeOldBox = qs("[data-positions-remove-old]", overlay);
+    data.append("replace", replaceBox && replaceBox.checked ? "1" : "0");
+    data.append("remove_old", removeOldBox && removeOldBox.checked ? "1" : "0");
     if (overlay.dataset.positionsInspected === "1") {
       var phrase = qs('input[name="positions-phrase-column"]:checked', overlay);
       if (phrase) data.append("phrase_column", phrase.value);
@@ -1918,7 +1927,9 @@
     positionsMessage(overlay, "Импорт…");
     try {
       var payload = await api("/api/workspace/positions/import", { method: "POST", body: data });
-      positionsMessage(overlay, "Импортировано строк: " + (payload.imported || 0));
+      var message = "Импортировано строк: " + (payload.imported || 0);
+      if (payload.removed) message += "; удалено старых: " + payload.removed;
+      positionsMessage(overlay, message);
     } catch (err) {
       positionsMessage(overlay, "Ошибка: " + err.message);
     }

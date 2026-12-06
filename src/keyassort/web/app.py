@@ -4497,6 +4497,8 @@ def create_app(
         phrase_column: str = Form(""),
         position_columns: list[str] | None = Form(default=None),
         default_date: str = Form(""),
+        remove_old: int = Form(0),
+        replace: int = Form(0),
     ):
         """Import a vendor position-history XLSX/CSV into one existing column.
 
@@ -4519,6 +4521,8 @@ def create_app(
         selected = _form_text(column)
         system = int(search_system) if int(search_system or 0) in (1, 2) else None
         mapped = bool(int(mapping or 0))
+        drop_old = bool(int(remove_old or 0))
+        replace_existing = bool(int(replace or 0))
         phrase_spec = _form_text(phrase_column) or None
         import_date = _form_text(default_date) or None
         position_specs = [
@@ -4550,6 +4554,14 @@ def create_app(
                         + (", ".join(existing) or "нет"),
                         400,
                     )
+                removed = 0
+                if drop_old and db.table_exists(project.connection, "Positions"):
+                    removed = int(
+                        project.connection.execute(
+                            "SELECT COUNT(*) FROM Positions WHERE NameIn = ?",
+                            (selected,),
+                        ).fetchone()[0]
+                    )
                 try:
                     imported = formats.import_positions(
                         project,
@@ -4559,6 +4571,8 @@ def create_app(
                         phrase_column=phrase_spec if mapped else None,
                         position_columns=position_specs if mapped else None,
                         default_date=import_date if mapped else None,
+                        replace=replace_existing,
+                        remove_old=drop_old,
                     )
                 except (KapError, formats.FormatError) as exc:
                     raise WebError(str(exc), 400) from exc
@@ -4568,7 +4582,12 @@ def create_app(
             raise
         with contextlib.suppress(OSError):
             tmp_path.unlink()
-        return {"ok": True, "imported": int(imported), "column": selected}
+        return {
+            "ok": True,
+            "imported": int(imported),
+            "removed": removed,
+            "column": selected,
+        }
 
     @app.get("/api/workspace/positions/export.xlsx")
     def workspace_positions_export(request: Request):

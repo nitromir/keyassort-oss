@@ -1772,11 +1772,17 @@
           <label>Столбец позиций <select data-positions-column-select></select></label>
           <button type="button" class="ka-btn" data-positions-create-column>Создать столбец…</button>
         </div>
+        <fieldset class="ka-import-fields">
+          <legend>Настройки импорта</legend>
+          <label><input type="checkbox" data-positions-replace> Заменить позиции при совпадении фразы и даты</label>
+          <label><input type="checkbox" data-positions-remove-old> Удалить перед импортом все позиции по всем фразам по столбцу, если они были.</label>
+          <p class="ka-hint">Удаляются строки Positions выбранного столбца; другие столбцы, RelevantURL и цели фраз не меняются.</p>
+        </fieldset>
         <p class="ka-hint">Импорт пишет только строки Positions в существующий столбец CPS_*. Столбец можно создать мастером.</p>
         <p class="ka-hint" data-positions-result></p>
       </div>
       <div class="ka-dialog-foot">
-        <button type="button" class="ka-btn" data-positions-import-run>Импортировать</button>
+        <button type="button" class="ka-btn" data-positions-import-run>Импорт</button>
         <button type="button" class="ka-btn" data-close>Закрыть</button>
       </div>
     </div>

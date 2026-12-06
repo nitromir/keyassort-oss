@@ -88,7 +88,7 @@ def test_positions_repeat_updates_value_and_keeps_urlid(tmp_path, project):
     second.write_text(
         "Ключевое слово;05.05.2023\nкупить слона;2\n", encoding="utf-8"
     )
-    assert import_positions(project, second) == 1
+    assert import_positions(project, second, replace=True) == 1
     row = project.connection.execute(
         "SELECT Value, URLID FROM Positions WHERE id = ?", (row_id,)
     ).fetchone()

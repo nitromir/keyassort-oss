@@ -1053,6 +1053,8 @@ class PositionStore:
         new_column_name: str = "Импорт позиций",
         new_top: int = 10,
         new_url: str = "",
+        replace: bool = False,
+        remove_old: bool = False,
     ) -> int:
         """Import a position-history file into one configured column.
 
@@ -1082,6 +1084,8 @@ class PositionStore:
             new_column_name: Имя создаваемой колонки.
             new_top: ``TOP`` создаваемой колонки.
             new_url: ``URL`` создаваемой колонки.
+            replace: Флажок «Заменить позиции при совпадении фразы и даты».
+            remove_old: Флажок «Удалить ... все позиции ... по столбцу».
 
         Raises:
             KapError: If the file has no usable position columns or the
@@ -1115,6 +1119,8 @@ class PositionStore:
             new_column_name=new_column_name,
             new_top=new_top,
             new_url=new_url,
+            replace=replace,
+            remove_old=remove_old,
         )
 
     def count_history(self, before: str | date) -> int:
@@ -1406,15 +1412,21 @@ class PositionStore:
         least one ``Positions`` row for ``column_name``.
         """
         positions: dict[int, dict[str, int]] = {}
+        urls: dict[int, dict[str, str]] = {}
         if db.table_exists(conn, "Positions"):
             for row in conn.execute(
-                "SELECT PhraseId, Date, Value FROM Positions "
-                "WHERE NameIn = ? ORDER BY Date, id",
+                "SELECT pos.PhraseId AS phrase_id, pos.Date AS date, "
+                "pos.Value AS value, u.url AS url "
+                "FROM Positions pos LEFT JOIN UrlsAll u ON u.id = pos.URLID "
+                "WHERE pos.NameIn = ? ORDER BY pos.Date, pos.id",
                 (column_name,),
             ):
-                positions.setdefault(int(row["PhraseId"]), {})[_iso_date(row["Date"])] = (
-                    _int(row["Value"])
-                )
+                phrase_id = int(row["phrase_id"])
+                day = _iso_date(row["date"])
+                positions.setdefault(phrase_id, {})[day] = _int(row["value"])
+                if row["url"]:
+                    # найденная страница этой даты: вторая ячейка пары
+                    urls.setdefault(phrase_id, {})[day] = str(row["url"])
         dates = sorted(
             {day for values in positions.values() for day in values}, reverse=True
         )
@@ -1474,6 +1486,7 @@ class PositionStore:
                     _site_text(row["p_s4"]),
                 ),
                 "values": positions[phrase_id],
+                "urls": urls.get(phrase_id, {}),
             }
 
         def walk(parent_id: int) -> None:
@@ -1589,6 +1602,11 @@ class PositionStore:
           (banker's rounding; ``0`` when nothing is positive);
         * a position cell is the raw ``Value``; ``Value == 0`` renders ``'-'``
           and a missing row leaves the cell empty;
+        * the cell right after every position is the found URL of that date
+          (``Positions.URLID`` → ``UrlsAll.url``), blank when the URL was not
+          found; видео 3.1.0, 07:40-07:52, показывает отдельный URL у каждой
+          даты и разные URL у листов Google/Yandex.  Захваченный XLSX 3.2.5
+          без найденных URL оставлял эту ячейку пустой;
         * ``present`` is the number of phrases that have a ``Positions`` row
           for that date, so missing rows are excluded from the denominator.
 
@@ -1689,7 +1707,15 @@ class PositionStore:
                     value = item["values"][day]
                     rendered: Any = value if value > 0 else "-"
                     worksheet.cell(row=row_index, column=column, value=rendered)
-                    if rendered == "-":
+                    found_url = item["urls"].get(day)
+                    if found_url:
+                        # вторая ячейка пары — найденный URL этой даты
+                        worksheet.cell(
+                            row=row_index,
+                            column=column + 1,
+                            value=_excel_text(found_url),
+                        )
+                    elif rendered == "-":
                         # The oracle puts a space in the spacer cell after a
                         # '-' position (all-zero export: every row has it).
                         worksheet.cell(row=row_index, column=column + 1, value=" ")

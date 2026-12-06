@@ -162,7 +162,7 @@ def test_import_history_xlsx_vendor_shape(project: KapProject, tmp_path: Path) -
     assert project.connection.execute("SELECT count(*) FROM RelevantURL").fetchone()[0] == 0
 
     # Re-import refreshes the same points instead of duplicating them.
-    assert store.import_history(source) == 5
+    assert store.import_history(source, replace=True) == 5
     assert len(store.history(phrase_id, "CPS_1")) == 2
 
 
@@ -984,6 +984,77 @@ def test_site_report_matches_oracle_two_columns(tmp_path: Path) -> None:
     oracle = fixture / "oracle-file-menu-export-two-columns.xlsx"
     assert _xlsx_rows(output, "G()") == _xlsx_rows(oracle, "G()")
     assert _xlsx_rows(output, "G() 1") == _xlsx_rows(oracle, "G() 1")
+
+
+def test_site_report_writes_found_url_per_profile(tmp_path: Path) -> None:
+    """The cell after each rank is this column's found URL, not the target.
+
+    Video 3.1.0, 07:40-07:52 shows a URL pair for every date and different
+    URLs on the Google and Yandex sheets.  ``Positions.URLID`` is per column,
+    so the same phrase keeps two independent pages.
+    """
+    openpyxl = pytest.importorskip("openpyxl")
+    fixture = Path(__file__).parent / "fixtures" / "positions"
+    kap_path = tmp_path / "urls.kap"
+    shutil.copy2(fixture / "pos-oracle.kap", kap_path)
+    first_day = {
+        3931: 12,
+        3922: 15,
+        3921: 1,
+        3923: 14,
+        3929: 4,
+        3917: 6,
+        3916: 5,
+        3918: 9,
+        3920: 7,
+        3928: 3,
+        3925: 2,
+        3927: 8,
+        3924: 11,
+        3926: 13,
+        3930: 16,
+        3919: 10,
+    }
+    google_url = "https://google.example/movers"
+    yandex_url = "https://yandex.example/movers"
+    with KapProject(kap_path) as project:
+        _set_first_day(project, first_day)
+        connection = project.connection
+        ids = {}
+        for engine, url in (("google", google_url), ("yandex", yandex_url)):
+            cursor = connection.execute(
+                "INSERT INTO UrlsAll (url, host, LocalPath, Protocol) VALUES (?, ?, ?, ?)",
+                (url, url.split("/")[2], "/movers", "https"),
+            )
+            ids[engine] = int(cursor.lastrowid)
+        connection.execute(
+            "UPDATE Positions SET URLID = ? WHERE PhraseId = 3921 "
+            "AND NameIn = 'CPS_1' AND substr(Date, 1, 10) = '2026-12-03'",
+            (ids["google"],),
+        )
+        PositionStore(project).add_column(
+            PositionColumn(name="CPS_Y", top=10), engine="yandex"
+        )
+        connection.execute(
+            "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+            "VALUES (3921, 'CPS_Y', '2026-12-03 00:00:00', 6, 1, ?)",
+            (ids["yandex"],),
+        )
+        output = tmp_path / "urls.xlsx"
+        assert PositionStore(project).site_report(output) == 17
+
+    workbook = openpyxl.load_workbook(output)
+
+    def url_by_value(sheet: str, value: int) -> object:
+        worksheet = workbook[sheet]
+        for row in range(10, worksheet.max_row + 1):
+            for column in range(11, worksheet.max_column + 1, 2):
+                if worksheet.cell(row=row, column=column).value == value:
+                    return worksheet.cell(row=row, column=column + 1).value
+        raise AssertionError(f"position {value} not found on {sheet}")
+
+    assert url_by_value("G()", 1) == google_url
+    assert url_by_value("Y()", 6) == yandex_url
 
 
 def test_site_report_sheet_names_follow_engine(tmp_path: Path) -> None:

@@ -2362,6 +2362,8 @@ def import_positions(
     new_column_name: str = "Импорт позиций",
     new_top: int = 10,
     new_url: str = "",
+    replace: bool = False,
+    remove_old: bool = False,
 ) -> int:
     """Import a position-history table (XLSX or CSV) into one column.
 
@@ -2407,6 +2409,13 @@ def import_positions(
         new_column_name: Имя создаваемой колонки (``Импорт позиций``).
         new_top: ``PositionColumnsSettings.TOP`` новой колонки.
         new_url: ``PositionColumnsSettings.URL`` новой колонки.
+        replace: ``Заменить позиции при совпадении фразы и даты``: обновлять
+            ``Value`` существующей строки
+            ``(PhraseId, NameIn, Date, SearchSystems)``.  По умолчанию снято,
+            как в мастере; совпавшая строка тогда остаётся нетронутой.
+        remove_old: ``Удалить перед импортом все позиции по всем фразам по
+            столбцу``: очистить ``Positions`` выбранного ``NameIn`` в той же
+            транзакции до вставки; другие столбцы не затрагиваются.
 
     Returns:
         Number of ``Positions`` rows inserted or updated.
@@ -2420,8 +2429,10 @@ def import_positions(
     Note:
         Re-importing the same file updates matching
         ``(PhraseId, NameIn, Date, SearchSystems)`` rows instead of duplicating
-        them; only ``Value`` is refreshed, so an imported ``URLID`` stays
-        ``NULL`` and a pre-existing check row keeps its ``-1``.  ``Date`` is
+        them (unless ``replace=False``); only ``Value`` is refreshed, so an
+        imported ``URLID`` stays ``NULL`` and a pre-existing check row keeps
+        its ``-1``.  ``remove_old=True`` clears every ``Positions`` row of the
+        selected column before the insert.  ``Date`` is
         stored as ``YYYY-MM-DD`` without the midnight time (oracle B-import).
         ``Теги``, ``Частотность``, ``Целевой URL`` и ``Релевантный URL`` are
         ignored, matching the reference wizard.  Phrases that do not exist in
@@ -2528,6 +2539,9 @@ def import_positions(
         conn.execute(_POSITIONS_TABLE_DDL)
         conn.execute(_POSITIONS_DDL)
         conn.execute(_RELEVANT_URL_DDL)
+        if remove_old:
+            # точный охват оракула: все фразы выбранного столбца
+            conn.execute("DELETE FROM Positions WHERE NameIn = ?", (column_name,))
         for row in rows[1:]:
             if not row:
                 continue
@@ -2552,12 +2566,13 @@ def import_positions(
                         "VALUES (?, ?, ?, ?, ?, NULL)",
                         (phrase_id, column_name, date, value, system),
                     )
-                else:
+                    written += 1
+                elif replace:
                     conn.execute(
                         "UPDATE Positions SET Value = ? WHERE id = ?",
                         (value, int(existing[0])),
                     )
-                written += 1
+                    written += 1
     return written
 
 

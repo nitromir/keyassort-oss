@@ -351,7 +351,7 @@ def test_positions_import_vendor_csv(project, kap_path):
     # written by the check path (URLID=-1) keeps its URLID; only Value moves.
     checked_id = int(conn.execute("SELECT id FROM Positions LIMIT 1").fetchone()[0])
     conn.execute("UPDATE Positions SET URLID = -1 WHERE id = ?", (checked_id,))
-    assert import_positions(project, SAMPLES / "1.csv") == 1556
+    assert import_positions(project, SAMPLES / "1.csv", replace=True) == 1556
     assert conn.execute("SELECT count(*) FROM Positions").fetchone()[0] == 1556
     assert conn.execute(
         "SELECT URLID FROM Positions WHERE id = ?", (checked_id,)
@@ -368,6 +368,56 @@ def test_positions_import_vendor_xlsx(tmp_path):
         count = import_positions(project, SAMPLES / "2.xlsx")
         assert count == 1556
         assert project.connection.execute("SELECT count(*) FROM Positions").fetchone()[0] == 1556
+
+
+def test_positions_import_replace_and_remove_old_options(tmp_path):
+    """Wizard settings: replace on match and clear every column first."""
+    first = tmp_path / "first.csv"
+    first.write_text(
+        "Фраза;05.05.2023\n"
+        "купить слона;5\n",
+        encoding="utf-8",
+    )
+    changed = tmp_path / "changed.csv"
+    changed.write_text(
+        "Фраза;05.05.2023\n"
+        "купить слона;9\n",
+        encoding="utf-8",
+    )
+    kap = build_project(tmp_path / "import-options.kap")
+    with KapProject(kap) as project:
+        store = PositionStore(project)
+        store.add_column(PositionColumn(name="CPS_1", top=100))
+        store.add_column(PositionColumn(name="CPS_2", top=100))
+        assert import_positions(project, first, column_name="CPS_1") == 1
+        assert import_positions(project, first, column_name="CPS_2") == 1
+        assert project.connection.execute("SELECT count(*) FROM Positions").fetchone()[0] == 2
+
+        # «замена позиций при совпадении» off: the existing rank is kept.
+        assert (
+            import_positions(
+                project, changed, column_name="CPS_1", replace=False
+            )
+            == 0
+        )
+        assert project.connection.execute(
+            "SELECT Value FROM Positions WHERE NameIn = 'CPS_1'"
+        ).fetchone()[0] == 5
+
+        # «удалить ... по всем фразам по столбцу»: только CPS_1, CPS_2 цел.
+        assert (
+            import_positions(
+                project, changed, column_name="CPS_1", remove_old=True
+            )
+            == 1
+        )
+        rows = project.connection.execute(
+            "SELECT NameIn, Value FROM Positions ORDER BY NameIn"
+        ).fetchall()
+        assert [(str(row[0]), int(row[1])) for row in rows] == [
+            ("CPS_1", 9),
+            ("CPS_2", 5),
+        ]
 
 
 def test_positions_import_manual_mapping_non_date_headers(tmp_path):
@@ -408,13 +458,14 @@ def test_positions_import_manual_mapping_non_date_headers(tmp_path):
             ("купить слона", "2026-12-04", 5),
             ("слон цена", "2026-12-04", 3),
         }
-        # Re-import updates instead of duplicating.
+        # Re-import updates instead of duplicating (checkbox on).
         assert import_positions(
             project,
             source,
             phrase_column=0,
             position_columns=[1],
             default_date="2026-12-04",
+            replace=True,
         ) == 2
         assert project.connection.execute("SELECT count(*) FROM Positions").fetchone()[0] == 2
 

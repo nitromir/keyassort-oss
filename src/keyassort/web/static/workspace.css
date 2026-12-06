@@ -513,6 +513,55 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
 .ka-bottom-sep { width: 1px; height: 16px; background: #cfcfcf; }
 .ka-ready { color: #2b6f47; }
 
+/* Сбор выдачи: заметный прогресс поверх рабочего места. */
+.ka-collect-progress {
+  position: fixed;
+  right: 12px;
+  bottom: 36px;
+  z-index: 80;
+  width: min(420px, 92vw);
+  padding: 8px 10px 9px;
+  background: #fff;
+  border: 1px solid #9fbfae;
+  border-left: 4px solid #2e8b57;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  color: #222;
+  font-size: 12px;
+}
+.ka-collect-progress[hidden] { display: none; }
+.ka-collect-progress-head { display: flex; align-items: center; gap: 8px; }
+.ka-collect-progress-head > span:first-child { flex: 1; font-weight: 600; }
+.ka-collect-progress-pct { color: #2b6f47; font-variant-numeric: tabular-nums; }
+.ka-collect-progress-track {
+  height: 6px;
+  margin-top: 6px;
+  background: #e3e9e5;
+  overflow: hidden;
+}
+.ka-collect-progress-track > span {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: #2e8b57;
+  transition: width 0.25s linear;
+}
+.ka-collect-progress-track > span.ka-indeterminate {
+  width: 35%;
+  animation: ka-collect-slide 1.1s ease-in-out infinite;
+}
+.ka-collect-progress-phrase {
+  margin-top: 4px;
+  min-height: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #555;
+}
+@keyframes ka-collect-slide {
+  0% { margin-left: -35%; }
+  100% { margin-left: 100%; }
+}
+
 /* --- dialogs ----------------------------------------------------------- */
 
 .ka-overlay {

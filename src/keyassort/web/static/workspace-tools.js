@@ -569,9 +569,18 @@
 
   var collectContext = { kind: "suggestions", engine: "google" };
   var collectController = null;
+  var activeCollectStatusId = null;
   var collectPrefs = null;
 
   function cancelCollect() {
+    var statusId = activeCollectStatusId;
+    if (statusId) {
+      // Клиентский abort не останавливает серверный цикл — просим сервер.
+      api("/api/workspace/collect/cancel", {
+        method: "POST",
+        body: formData({ status_id: statusId })
+      }).catch(function () { /* уже завершился */ });
+    }
     if (collectController) collectController.abort();
   }
 
@@ -608,6 +617,108 @@
       /* статус недоступен — не мешаем сообщению об ошибке */
     }
     return "";
+  }
+
+  var collectProgressTimer = null;
+  var collectProgressHideTimer = null;
+  var collectProgressToken = 0;
+
+  function updateCollectProgress(payload) {
+    var panel = qs("[data-collect-progress]");
+    if (!panel) return;
+    var text = qs("[data-collect-progress-text]");
+    var pct = qs("[data-collect-progress-pct]");
+    var phrase = qs("[data-collect-progress-phrase]");
+    var fill = qs("[data-collect-progress-fill]");
+    var total = Number(payload.total || 0);
+    var processed = Number(payload.processed || 0);
+    if (payload.state === "error") {
+      text.textContent = "Сбор выдачи: ошибка";
+      pct.textContent = "";
+      phrase.textContent = payload.message || "";
+      fill.classList.remove("ka-indeterminate");
+      return;
+    }
+    if (payload.state === "done") {
+      text.textContent = "Сбор выдачи завершён: " + processed +
+        (total ? " из " + total : "");
+      pct.textContent = "100%";
+      phrase.textContent = "";
+      fill.classList.remove("ka-indeterminate");
+      fill.style.width = "100%";
+      return;
+    }
+    if (total > 0) {
+      var percent = Math.round(processed * 100 / total);
+      text.textContent = "Сбор выдачи: " + processed + " из " + total;
+      pct.textContent = percent + "%";
+      fill.classList.remove("ka-indeterminate");
+      fill.style.width = percent + "%";
+    } else {
+      text.textContent = "Сбор выдачи: ищем недособранные фразы…";
+      pct.textContent = "";
+      fill.classList.add("ka-indeterminate");
+    }
+    phrase.textContent = payload.phrase || "";
+    setStatus(text.textContent);
+  }
+
+  function startCollectProgress(statusId) {
+    var panel = qs("[data-collect-progress]");
+    if (!panel) return;
+    if (collectProgressTimer) clearInterval(collectProgressTimer);
+    if (collectProgressHideTimer) clearTimeout(collectProgressHideTimer);
+    var token = ++collectProgressToken;
+    panel.hidden = false;
+    var fill = qs("[data-collect-progress-fill]");
+    fill.style.width = "0";
+    fill.classList.add("ka-indeterminate");
+    qs("[data-collect-progress-text]").textContent = "Сбор выдачи: подготовка…";
+    qs("[data-collect-progress-pct]").textContent = "";
+    qs("[data-collect-progress-phrase]").textContent = "";
+    async function tick() {
+      if (token !== collectProgressToken) return;
+      try {
+        var payload = await api(
+          "/api/workspace/collect/status?status_id=" + encodeURIComponent(statusId)
+        );
+        if (token !== collectProgressToken) return;
+        updateCollectProgress(payload || {});
+        if (payload && (payload.state === "done" || payload.state === "error")) {
+          clearInterval(collectProgressTimer);
+          collectProgressTimer = null;
+        }
+      } catch (err) {
+        /* следующий тик повторит запрос */
+      }
+    }
+    tick();
+    collectProgressTimer = setInterval(tick, 600);
+  }
+
+  function finishCollectProgress(text, isError) {
+    collectProgressToken += 1;
+    if (collectProgressTimer) {
+      clearInterval(collectProgressTimer);
+      collectProgressTimer = null;
+    }
+    var panel = qs("[data-collect-progress]");
+    if (!panel) return;
+    if (text) {
+      qs("[data-collect-progress-text]").textContent = text;
+      qs("[data-collect-progress-phrase]").textContent = "";
+      qs("[data-collect-progress-pct]").textContent = "";
+    }
+    var fill = qs("[data-collect-progress-fill]");
+    if (fill) {
+      fill.classList.remove("ka-indeterminate");
+      if (!isError) fill.style.width = "100%";
+    }
+    if (collectProgressHideTimer) clearTimeout(collectProgressHideTimer);
+    collectProgressHideTimer = setTimeout(function () {
+      var node = qs("[data-collect-progress]");
+      if (node) node.hidden = true;
+    }, isError ? 8000 : 3000);
   }
 
   function selectedPhraseIds() {
@@ -862,29 +973,45 @@
     await updateCollectPlaceCounters();
   }
 
-  function runCollectPlace() {
+  async function runCollectPlace() {
     var scopeNode = qs('input[name="collect-place-scope"]:checked');
     var scope = scopeNode ? scopeNode.value : "left";
     var groups = markedGroupIds();
     var placeGroups = { clusters: [], results: [] };
     if (scope !== "right") placeGroups.clusters = groups.clusters;
     if (scope !== "left") placeGroups.results = groups.results;
-    // Оракул: режим выбирается отдельно для левой и правой вкладки,
-    // «Обе вкладки» — объединение двух выбранных режимов.
+    // Оракул: режим у каждой вкладки свой — «Дособрать», «Пересобрать»
+    // или «Пересобрать отмеченное».
     function placeMode(side) {
       var node = qs('[data-collect-place-mode="' + side + '"]');
-      return node ? node.value : "do";
+      return node ? node.value : "new";
     }
-    var mode = scope === "both"
-      ? (placeMode("left") === "do" && placeMode("right") === "do" ? "do" : "add")
-      : placeMode(scope);
+    function startSide(side, mode) {
+      collectContext.direct = true;
+      collectContext.scope = side;
+      collectContext.collectMode = mode;
+      collectContext.groupIds = side === "left"
+        ? { clusters: groups.clusters, results: [] }
+        : { clusters: [], results: groups.results };
+      collectContext.ids = selectedPhraseIdsFor(side);
+    }
+    var leftMode = placeMode("left");
+    var rightMode = placeMode("right");
+    qs('[data-modal="collect-place"]').hidden = true;
+    if (scope === "both" && leftMode !== rightMode) {
+      // Разные режимы — два прогона, как две вкладки в оракуле.
+      startSide("left", leftMode);
+      await runCollect();
+      startSide("right", rightMode);
+      await runCollect();
+      return;
+    }
     collectContext.direct = true;
     collectContext.scope = scope;
-    collectContext.collectMode = mode;
+    collectContext.collectMode = scope === "both" ? leftMode : placeMode(scope);
     collectContext.groupIds = placeGroups;
     collectContext.ids = selectedPhraseIdsFor(scope);
-    qs('[data-modal="collect-place"]').hidden = true;
-    runCollect();
+    await runCollect();
   }
 
   /* --- «Что собирать?» для WS (4.1) ----------------------------------- */
@@ -1044,12 +1171,19 @@
       ? collectContext.groupIds
       : { clusters: [], results: [] };
     var statusId = "collect-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+    activeCollectStatusId = statusId;
     var button = qs('[data-confirm="collect"]');
     var cancel = qs('[data-cancel="collect"]');
     collectController = new AbortController();
     button.disabled = true;
     button.textContent = "Сбор…";
     if (cancel) cancel.hidden = false;
+    if (isSerp) {
+      // «Где собирать?» закрывается — прогресс живёт в отдельной панели,
+      // иначе пользователь не видит, идёт сбор или нет.
+      startCollectProgress(statusId);
+      setStatus("Сбор поисковой выдачи: подготовка…");
+    }
     qs("[data-collect-result]").textContent = "Сбор выполняется…";
     try {
       var payload = await api("/api/workspace/collect", {
@@ -1103,8 +1237,13 @@
           ", записано URL: " + (payload.urls_written || payload.urls || 0) +
           (payload.errors ? ", ошибок: " + payload.errors : "") +
           " (" + engineText(payload.engine || collectContext.engine) + ")";
+        if (!payload.collected && payload.mode === "new" && (payload.requested || payload.phrases)) {
+          summary = "Новых фраз для сбора нет: всё уже собрано (" +
+            (payload.requested || payload.phrases) + ").";
+        }
         result.textContent = summary;
         setStatus("Поисковая выдача: " + summary);
+        finishCollectProgress(summary, !!payload.errors);
         if (collectPrefs) {
           collectPrefs[collectContext.engine] = {
             top_n: payload.top_n || topValue,
@@ -1121,6 +1260,7 @@
       if (err && err.name === "AbortError") {
         box.textContent = "Сбор отменён. " + processed;
         setStatus("Сбор отменён");
+        finishCollectProgress("Сбор отменён", false);
       } else {
         setStatus("Ошибка сбора: " + err.message, true);
         box.textContent = err.message + (processed ? ". " + processed : "");
@@ -1128,9 +1268,11 @@
           box.textContent = "Предупреждение: сбор не завершён. " + processed +
             " " + err.message;
         }
+        finishCollectProgress("Сбор выдачи: ошибка — " + err.message, true);
       }
     } finally {
       collectController = null;
+      if (activeCollectStatusId === statusId) activeCollectStatusId = null;
       if (cancel) cancel.hidden = true;
       button.disabled = false;
       button.textContent = "Собрать";
@@ -2485,6 +2627,9 @@
       button.addEventListener("click", runTipsCollect);
     });
     qsa('[data-cancel="collect"]').forEach(function (button) {
+      button.addEventListener("click", cancelCollect);
+    });
+    qsa("[data-cancel-collect-progress]").forEach(function (button) {
       button.addEventListener("click", cancelCollect);
     });
     var collectScope = qs("[data-collect-scope]");

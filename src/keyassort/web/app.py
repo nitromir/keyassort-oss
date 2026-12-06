@@ -2436,6 +2436,10 @@ def create_app(
     #: and after an abort/error.
     app.state.collect_status: dict[str, dict[str, Any]] = {}
     app.state.collect_status_lock = threading.Lock()
+    #: Running collectors by status_id so the cancel button stops the server
+    #: loop, not only the browser fetch.
+    app.state.active_collectors: dict[str, Any] = {}
+    app.state.collect_cancelled: set[str] = set()
     #: Process-local undo/redo stack (P2b 4.1); not persisted to the .kap.
     app.state.undo_stack = _UndoStack()
     if settings_db is None:
@@ -4782,6 +4786,27 @@ def create_app(
         """Processed/total counter of the last collection run (3.3)."""
         return _collect_status_get(request.app, status_id)
 
+    @app.post("/api/workspace/collect/cancel")
+    def workspace_collect_cancel(request: Request, status_id: str = Form("")):
+        """Stop the server-side collection loop named by ``status_id``.
+
+        The browser also aborts its fetch, but that alone does not stop a
+        synchronous collector thread; this endpoint flips the collector's
+        cancellation event so the provider loop exits between requests.
+        """
+        slot = str(status_id or "").strip()
+        if not slot:
+            raise WebError("Не указан status_id сбора", 400)
+        with request.app.state.collect_status_lock:
+            request.app.state.collect_cancelled.add(slot)
+            collector = request.app.state.active_collectors.get(slot)
+        if collector is not None:
+            collector.stop()
+        _collect_status_set(
+            request.app, slot, state="cancelling", message="Сбор отменён"
+        )
+        return {"ok": True, "stopped": collector is not None}
+
     @app.get("/api/workspace/collect/counters")
     def workspace_collect_counters(
         request: Request,
@@ -5005,6 +5030,8 @@ def create_app(
         }
         if kind == "serp" and collect_mode == "checked" and not phrase_ids:
             raise WebError("Режим «Только отмеченные»: отметьте фразы", 400)
+        with request.app.state.collect_status_lock:
+            request.app.state.collect_cancelled.discard(status_id)
         _collect_status_set(
             request.app,
             status_id,
@@ -5049,6 +5076,35 @@ def create_app(
                 depth=depth,
                 app=request.app,
             )
+            with request.app.state.collect_status_lock:
+                cancelled = status_id in request.app.state.collect_cancelled
+            processed = int(payload.get("collected") or 0)
+            target_total = int(
+                payload.get("targets")
+                if payload.get("targets") is not None
+                else (payload.get("phrases") or payload.get("collected") or 0)
+            )
+            if cancelled:
+                payload["cancelled"] = True
+                _collect_status_set(
+                    request.app,
+                    status_id,
+                    state="cancelled",
+                    message="Сбор отменён",
+                    processed=processed,
+                    total=target_total,
+                )
+            else:
+                _collect_status_set(
+                    request.app,
+                    status_id,
+                    state="done",
+                    processed=processed,
+                    total=target_total,
+                    urls=int(payload.get("urls_written") or 0),
+                    errors=int(payload.get("errors") or 0),
+                )
+            return payload
         except WebError as exc:
             _collect_status_set(
                 request.app,
@@ -5065,16 +5121,10 @@ def create_app(
                 message=_error_text(exc),
             )
             raise WebError(_error_text(exc), 502) from exc
-        _collect_status_set(
-            request.app,
-            status_id,
-            state="done",
-            processed=int(payload.get("collected") or 0),
-            total=int(payload.get("phrases") or payload.get("collected") or 0),
-            urls=int(payload.get("urls_written") or 0),
-            errors=int(payload.get("errors") or 0),
-        )
-        return payload
+        finally:
+            with request.app.state.collect_status_lock:
+                request.app.state.active_collectors.pop(status_id, None)
+                request.app.state.collect_cancelled.discard(status_id)
 
     def _collect_payload(
         *,
@@ -5209,6 +5259,7 @@ def create_app(
                     "scope": str(scope or "selected").strip().lower(),
                     "phrases": len(text_rows),
                     "requested": len(text_rows),
+                    "targets": 0,
                     "collected": 0,
                     "skipped": skipped,
                     "errors": 0,
@@ -5247,6 +5298,11 @@ def create_app(
                 key=key or None,
                 retries=max(0, min(int(serp_retries or 0), 10)),
             )
+            with app.state.collect_status_lock:
+                app.state.active_collectors[status_id] = collector
+                cancel_now = status_id in app.state.collect_cancelled
+            if cancel_now:
+                collector.stop()
 
             def progress(done: int, total: int, phrase: str) -> None:
                 _collect_status_set(
@@ -5421,6 +5477,7 @@ def create_app(
                     "scope": str(scope or "selected").strip().lower(),
                     "phrases": len(text_rows),
                     "requested": len(text_rows),
+                    "targets": len(targets),
                     "collected": collected,
                     "skipped": skipped,
                     # Счётчик ошибок — реальные сбои по фразам (оракул).

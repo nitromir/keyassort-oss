@@ -3,7 +3,8 @@
 Проверяется связка UI ↔ маршрут ``/api/workspace/collect``:
 
 * «Где собирать?»: Левая/Правая/Обе вкладки + режимы «Дособрать» (new,
-  только фразы без данных) и «Пересобрать отмеченное» (all, replace).
+  только фразы без данных), «Пересобрать» (all) и «Пересобрать отмеченное»
+  (checked; replace).
 * Отметка ГРУПП в таблице = все фразы поддерева (рекурсивный обход
   ``_collect_scope_ids``), а не только прямые дети.
 * «Что собирать?» для WS: источник Wordstat, состав статистики (операторы),
@@ -150,7 +151,7 @@ def _modal(body: str, name: str) -> str:
 
 
 def test_collect_place_markup_has_three_scopes_and_modes(client: TestClient) -> None:
-    """Радио Левая/Правая/Обе; режим у каждой стороны (4 как в оракуле)."""
+    """Радио Левая/Правая/Обе; режим у каждой стороны как в оракуле."""
     body = client.get("/").text
     modal = _modal(body, "collect-place")
     assert "Где собирать?" in modal
@@ -161,11 +162,12 @@ def test_collect_place_markup_has_three_scopes_and_modes(client: TestClient) -> 
     ):
         assert f'value="{scope}"' in modal
         assert label in modal
-    # Оракул: TypeOfDataCollection = Collect/CollectNew/CollectAdd/CollectChecked.
-    assert modal.count("Собирать новые") == 2
-    assert modal.count("Добавить к собранному") == 2
+    # Оракул: combo «Дособрать / Пересобрать / Пересобрать отмеченное».
+    assert modal.count(">Дособрать<") == 2
+    assert modal.count(">Пересобрать<") == 2
     assert modal.count("Пересобрать отмеченное") == 2
-    assert modal.count("Собирать отмеченное") == 2
+    assert "Добавить к собранному" not in modal
+    assert "Собирать отмеченное" not in modal
     assert 'data-collect-place-mode="left"' in modal
     assert 'data-collect-place-mode="right"' in modal
     assert 'data-collect-place-mode="both"' not in modal
@@ -174,6 +176,39 @@ def test_collect_place_markup_has_three_scopes_and_modes(client: TestClient) -> 
     assert 'data-confirm="collect-place"' in modal
     assert "Продолжить" in modal
     assert "Отмена" in modal
+
+
+def test_collect_progress_is_visible_after_dialog_closes(client: TestClient) -> None:
+    """«Продолжить» закрывает окно — прогресс обязан жить отдельной панелью."""
+    body = client.get("/").text
+    assert "data-collect-progress" in body
+    assert "data-collect-progress-fill" in body
+    assert "data-cancel-collect-progress" in body
+    tools = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "keyassort"
+        / "web"
+        / "static"
+        / "workspace-tools.js"
+    ).read_text(encoding="utf-8")
+    assert "function startCollectProgress" in tools
+    assert "function finishCollectProgress" in tools
+    assert '"/api/workspace/collect/status?status_id="' in tools
+    assert "Сбор выдачи: " in tools
+
+
+def test_collect_cancel_endpoint_marks_status(client: TestClient) -> None:
+    """Кнопка отмены просит сервер остановить цикл, а не только fetch."""
+    response = client.post(
+        "/api/workspace/collect/cancel", data={"status_id": "cancel-ui-1"}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["stopped"] is False
+    status = client.get(
+        "/api/workspace/collect/status", params={"status_id": "cancel-ui-1"}
+    ).json()
+    assert status["state"] == "cancelling", status
 
 
 def test_collect_counters_are_per_pane_and_engine(

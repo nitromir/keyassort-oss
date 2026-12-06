@@ -422,6 +422,16 @@
     <span data-ready>Готово.</span>
   </div>
 
+  <div class="ka-collect-progress" data-collect-progress hidden role="status" aria-live="polite">
+    <div class="ka-collect-progress-head">
+      <span data-collect-progress-text>Сбор выдачи…</span>
+      <span class="ka-collect-progress-pct" data-collect-progress-pct></span>
+      <button type="button" class="ka-icon-btn" data-cancel-collect-progress title="Отменить сбор">×</button>
+    </div>
+    <div class="ka-collect-progress-track"><span data-collect-progress-fill></span></div>
+    <div class="ka-collect-progress-phrase" data-collect-progress-phrase></div>
+  </div>
+
   <div class="ka-overlay" data-modal="cluster" hidden>
     <div class="ka-dialog" style="width:min(560px,92vw)" role="dialog" aria-modal="true" aria-labelledby="ka-cluster-title">
       <div class="ka-dialog-head"><span id="ka-cluster-title">Настройки кластеризации</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
@@ -986,20 +996,18 @@
         <div class="ka-place-row">
           <label class="ka-check"><input type="radio" name="collect-place-scope" value="left" data-collect-place-scope checked> Левая вкладка</label>
           <select data-collect-place-mode="left" aria-label="Режим левой вкладки">
-            <option value="do" selected>Собирать новые</option>
-            <option value="add">Добавить к собранному</option>
-            <option value="rebuild">Пересобрать отмеченное</option>
-            <option value="checked">Собирать отмеченное</option>
+            <option value="new" selected>Дособрать</option>
+            <option value="all">Пересобрать</option>
+            <option value="checked">Пересобрать отмеченное</option>
           </select>
           <span class="ka-hint" data-collect-counters="left"></span>
         </div>
         <div class="ka-place-row">
           <label class="ka-check"><input type="radio" name="collect-place-scope" value="right" data-collect-place-scope> Правая вкладка</label>
           <select data-collect-place-mode="right" aria-label="Режим правой вкладки">
-            <option value="do" selected>Собирать новые</option>
-            <option value="add">Добавить к собранному</option>
-            <option value="rebuild">Пересобрать отмеченное</option>
-            <option value="checked">Собирать отмеченное</option>
+            <option value="new" selected>Дособрать</option>
+            <option value="all">Пересобрать</option>
+            <option value="checked">Пересобрать отмеченное</option>
           </select>
           <span class="ka-hint" data-collect-counters="right"></span>
         </div>

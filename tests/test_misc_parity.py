@@ -271,3 +271,13 @@ def test_settings_save_accepts_vsem_top(client: TestClient) -> None:
     assert saved.status_code == 200, saved.text
     payload = client.get("/api/workspace/settings").json()
     assert payload["clustering"]["top_n"] == 0
+
+
+def test_notifications_window_matches_oracle(client: TestClient) -> None:
+    """Окно frmNotifications: шапка, архив уведомлений, тёмное OK."""
+    body = _page(client)
+    start = body.index('data-notifications')
+    block = body[start : body.index('</aside>', start)]
+    assert "Уведомления" in block
+    assert "data-notifications-list" in block
+    assert 'class="ka-btn ka-btn-dark" data-action="notifications">OK</button>' in block

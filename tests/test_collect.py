@@ -92,6 +92,38 @@ def test_collect_serp_skip_and_stop() -> None:
     assert len(transport.calls) == 1
 
 
+def test_collect_serp_pages_concatenate_positions() -> None:
+    """CFG-04: TOP50 = 5 pages, page numbers 0..4, позиции сквозные."""
+
+    class PagedTransport:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        def get(self, url: str, params: dict[str, object]) -> str:
+            self.calls.append(dict(params))
+            page = int(params.get("page") or 0)
+            docs = "".join(
+                f"<doc><url>https://site.example/p{page}n{index}</url></doc>"
+                for index in range(1, 11)
+            )
+            return (
+                '<?xml version="1.0" encoding="utf-8"?>'
+                "<yandexsearch><response><results><grouping><group>"
+                f"{docs}</group></grouping></results></response></yandexsearch>"
+            )
+
+    transport = PagedTransport()
+    collector = XmlRiverCollector(
+        "https://xmlriver.example/search", user="u", key="k", transport=transport
+    )
+    urls = collector.collect_serp(["купить слона"], "yandex", top_n=50)["купить слона"]
+    assert [call.get("page") for call in transport.calls] == [0, 1, 2, 3, 4]
+    assert len(urls) == 50
+    # Позиция на 3-й странице учитывает предыдущие 20 результатов.
+    assert urls[20] == "https://site.example/p2n1"
+    assert urls[49] == "https://site.example/p4n10"
+
+
 def test_collect_serp_captcha_raises() -> None:
     collector = XmlRiverCollector(transport=FakeTransport({"a": CAPTCHA_XML}))
     with pytest.raises(CollectError, match="captcha"):

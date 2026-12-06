@@ -2150,10 +2150,13 @@ def _read_settings(project: KapProject) -> dict[str, Any]:
     mode = stored.get(SETTINGS_KEYS["mode"], "")
     if mode in CLUSTER_MODES:
         values["mode"] = mode
-    for field in ("strength", "top_n"):
-        number = _as_int(stored.get(SETTINGS_KEYS[field]), 0)
-        if number >= 1:
-            values[field] = number
+    strength_value = _as_int(stored.get(SETTINGS_KEYS["strength"]), 0)
+    if strength_value >= 1:
+        values["strength"] = strength_value
+    # top_n = 0 — «Кластеризовать по: Всем» (оракул), поэтому ноль допустим.
+    top_value = _as_int(stored.get(SETTINGS_KEYS["top_n"]), -1)
+    if top_value >= 0:
+        values["top_n"] = top_value
     for field in SETTINGS_BOOL_KEYS:
         text = stored.get(SETTINGS_KEYS[field], "").strip().lower()
         if text in ("0", "1", "true", "false", "yes", "no"):
@@ -6470,8 +6473,9 @@ def create_app(
                     raise WebError("Неизвестный тип кластеризации", 400)
                 strength_value = _as_int(strength, 0)
                 top_value = _as_int(top_n, 0)
-                if strength_value < 1 or top_value < 1:
-                    raise WebError("Сила и TOP N должны быть целыми числами не меньше 1", 400)
+                # «Кластеризовать по: Всем» — 0 (оракул, frmSetup cbTOPCluster).
+                if strength_value < 1 or top_value < 0:
+                    raise WebError("Сила и TOP N должны быть целыми числами не меньше 0", 400)
 
                 def flag(value: str) -> bool:
                     return value.strip().lower() in ("1", "on", "true", "yes")

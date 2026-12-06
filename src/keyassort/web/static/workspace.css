@@ -1102,3 +1102,93 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
   resize: vertical;
 }
 .ka-tips-phrases::placeholder { color: #9a9a9a; }
+
+/* «Настройки программы» — WinForms-раскладка оракула (docs 8-9, 13-14). */
+.ka-settings { grid-template-columns: 185px 1fr; background: #f0f0f0; }
+.ka-settings-nav { background: #3f3f3f; border-right: 0; padding: 0; }
+.ka-settings-nav button {
+  padding: 11px 14px;
+  color: #ececec;
+  border: 0;
+  border-bottom: 1px solid #4b4b4b;
+  font-size: 12px;
+}
+.ka-settings-nav button:hover { background: #4a4a4a; }
+.ka-settings-nav button.active { background: #f0f0f0; color: #1b1b1b; font-weight: 400; border-color: #f0f0f0; }
+.ka-settings-body { background: #f0f0f0; padding: 16px 18px; }
+.ka-settings-body section { gap: 7px; }
+.ka-set-check {
+  flex-direction: row !important;
+  align-items: center;
+  gap: 7px;
+  color: #222;
+  font-size: 12px;
+}
+.ka-set-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  color: #222;
+  font-size: 12px;
+  min-height: 24px;
+  overflow: hidden;
+}
+.ka-set-row > * { flex-shrink: 0; }
+.ka-set-row-top { align-items: flex-start; }
+.ka-set-label { flex: 0 0 246px; color: #222; }
+.ka-set-input { width: 250px; }
+.ka-set-input-wide { flex: 1 1 auto; min-width: 220px; max-width: 430px; }
+.ka-set-input-sm { width: 86px; flex: 0 0 86px; }
+.ka-set-textarea { width: 420px; min-height: 90px; font: inherit; font-size: 12px; border: 1px solid #7a7a7a; background: #fff; }
+.ka-set-spacer { margin-left: 20px; color: #222; white-space: nowrap; }
+.ka-set-spacer-wide { flex: 0 0 auto; min-width: 210px; text-align: right; }
+.ka-set-row select { flex: 0 0 auto; min-width: 96px; }
+.ka-set-row .ka-check { flex-direction: row; align-items: center; gap: 6px; color: #222; }
+.ka-radio { display: inline-flex; align-items: center; gap: 5px; color: #222; font-size: 12px; }
+.ka-exclude-grid { display: grid; grid-template-columns: repeat(3, auto); gap: 4px 26px; }
+.ka-tip-q {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #cfcfcf;
+  color: #404040;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: help;
+}
+.ka-settings-tabs {
+  display: flex;
+  align-items: flex-end;
+  border-bottom: 1px solid #a8a8a8;
+  margin-bottom: 10px;
+}
+.ka-dialog-body input[type="checkbox"], .ka-settings-body input[type="checkbox"],
+.ka-dialog-body input[type="radio"], .ka-settings-body input[type="radio"] { width: 13px; height: 13px; margin: 0; }
+.ka-settings-body select { height: 22px; border: 1px solid #7a7a7a; border-radius: 0; background: #fff; }
+.ka-settings-body input[type="text"], .ka-settings-body input[type="number"], .ka-settings-body input[type="time"] {
+  height: 22px;
+  border: 1px solid #7a7a7a;
+  border-radius: 0;
+  padding: 1px 4px;
+}
+
+/* Сбор данных: две колонки как в frmSetup (Google/Yandex/Wordstat). */
+.ka-collect-settings-grid {
+  display: grid;
+  grid-template-columns: minmax(320px, 1fr) minmax(260px, 1fr);
+  gap: 2px 26px;
+  align-items: start;
+}
+.ka-collect-settings-grid .ka-set-row { min-height: 26px; }
+.ka-collect-settings-grid .ka-set-label { flex: 0 0 auto; min-width: 0; }
+.ka-collect-settings-grid input[data-setting^="xmlriver"],
+.ka-collect-settings-grid input[data-setting^="collect"] { width: 150px; }
+.ka-collect-settings-grid input[data-setting^="xmlriver"] { width: 100%; }
+
+.ka-dialog-settings { width: min(980px, 96vw); }
+.ka-dialog-settings .ka-settings { min-height: 460px; }
+.ka-dialog-settings .ka-settings-body { min-height: 440px; }

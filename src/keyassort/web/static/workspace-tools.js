@@ -339,6 +339,7 @@
       var key = input.dataset.setting;
       if (!(key in settings)) return;
       if (input.type === "checkbox") input.checked = !!settings[key];
+      else if (input.type === "radio") input.checked = String(input.value) === String(settings[key]);
       else input.value = settings[key];
     });
     var editor = qs("[data-palette-editor]");
@@ -496,7 +497,10 @@
     qsa("[data-setting]").forEach(function (input) {
       var key = input.dataset.setting;
       if (input.type === "checkbox") values[key] = input.checked;
-      else if (input.type === "number") values[key] = Number(input.value) || 0;
+      else if (input.type === "radio") {
+        if (input.checked) values[key] = input.value;
+        else if (!(key in values)) values[key] = state.settings[key];
+      } else if (input.type === "number") values[key] = Number(input.value) || 0;
       else values[key] = input.value;
     });
     var weekdays = qsa("[data-weekday]:checked").map(function (input) { return input.dataset.weekday; });
@@ -1360,13 +1364,13 @@
       table.textContent = "";
       var grid = el("table", "");
       var head = el("tr", "");
-      ["Время", "Сообщение", "Версия"].forEach(function (label) { head.appendChild(el("th", "", label)); });
+      ["Время", "Сообщение", "Прокси"].forEach(function (label) { head.appendChild(el("th", "", label)); });
       grid.appendChild(head);
       (payload.rows || []).forEach(function (row) {
         var tr = el("tr", "");
         tr.appendChild(el("td", "", row.time));
         tr.appendChild(el("td", "", row.message));
-        tr.appendChild(el("td", "", row.version));
+        tr.appendChild(el("td", "", row.proxy));
         grid.appendChild(tr);
       });
       table.appendChild(grid);
@@ -2424,6 +2428,17 @@
         });
       });
     });
+    qsa("[data-collect-settings-tab]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        qsa("[data-collect-settings-tab]").forEach(function (item) {
+          item.classList.toggle("active", item === button);
+          item.setAttribute("aria-selected", item === button ? "true" : "false");
+        });
+        qsa("[data-collect-settings-panel]").forEach(function (panel) {
+          panel.hidden = panel.dataset.collectSettingsPanel !== button.dataset.collectSettingsTab;
+        });
+      });
+    });
     qsa('[data-confirm="collect"]').forEach(function (button) {
       button.addEventListener("click", runCollect);
     });
@@ -2542,12 +2557,6 @@
         renderComparePayload();
       });
     });
-    var compareDepth = qs("[data-compare-depth]");
-    if (compareDepth) {
-      compareDepth.addEventListener("change", function () {
-        if (compareIds.length) runCompare(compareIds);
-      });
-    }
     qsa("[data-topics-engine]").forEach(function (button) {
       button.addEventListener("click", function () {
         topicsEngine = button.dataset.topicsEngine;

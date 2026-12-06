@@ -228,3 +228,46 @@ def test_cluster_multi_flag_and_duplicates_tab_wireup(client: TestClient) -> Non
 
     tools = _source("workspace-tools.js")
     assert "tab_id: KA.currentTabId" in tools
+
+
+def test_settings_dialog_matches_oracle_layout(client: TestClient) -> None:
+    """Раскладка frmSetup: тёмное меню, radio вида, «Всем», вкладки сбора."""
+    body = _page(client)
+    start = body.index('data-modal="settings"')
+    block = body[start : body.index('data-modal="compare"', start)]
+
+    assert "Настройки программы" in block
+    for section, label in (
+        ("general", "Общие настройки"),
+        ("collect", "Сбор данных"),
+        ("cluster", "Кластеризация"),
+        ("autocheck", "Автопроверка позиций"),
+        ("proxy", "Proxy"),
+    ):
+        assert f'data-settings-section="{section}"' in block
+        assert label in block
+    # Вид кластеризации — радиокнопки, не select (frmSetup rbSoftCluster).
+    assert 'data-setting="clusterMode" value="soft"' in block
+    assert 'data-setting="clusterMode" value="middle"' in block
+    assert 'data-setting="clusterMode" value="hard"' in block
+    assert '<select data-setting="clusterMode">' not in block
+    # «Кластеризовать по: Всем» — первый пункт.
+    assert '<option value="0">Всем</option>' in block
+    # Сбор данных — вкладки источников (flatTabGetData).
+    for tab in ("google", "yandex", "wordstat"):
+        assert f'data-collect-settings-tab="{tab}"' in block
+        assert f'data-collect-settings-panel="{tab}"' in block
+    # Кнопки диалога — тёмные, как в WinForms.
+    assert 'class="ka-btn ka-btn-dark" data-confirm="settings">Сохранить' in block
+    assert 'class="ka-btn ka-btn-dark" data-close>Отмена' in block
+
+
+def test_settings_save_accepts_vsem_top(client: TestClient) -> None:
+    """«Кластеризовать по: Всем» = top_n 0 проходит валидацию и читается назад."""
+    saved = client.post(
+        "/api/workspace/settings",
+        data={"mode": "soft", "strength": "2", "top_n": "0"},
+    )
+    assert saved.status_code == 200, saved.text
+    payload = client.get("/api/workspace/settings").json()
+    assert payload["clustering"]["top_n"] == 0

@@ -688,7 +688,7 @@
   </div>
 
   <div class="ka-overlay" data-modal="settings" hidden>
-    <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-settings-title">
+    <div class="ka-dialog ka-dialog-wide ka-dialog-settings" role="dialog" aria-modal="true" aria-labelledby="ka-settings-title">
       <div class="ka-dialog-head"><span id="ka-settings-title">Настройки программы</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
       <div class="ka-settings">
         <nav class="ka-settings-nav" data-settings-nav>
@@ -700,122 +700,228 @@
         </nav>
         <div class="ka-settings-body">
           <section data-settings-panel="general">
-            <label class="ka-check"><input type="checkbox" data-setting="tooltips" checked> Показывать всплывающие подсказки</label>
-            <label class="ka-check"><input type="checkbox" data-setting="logToFile" disabled title="Лог пишется в консоль сервера"> Сохранять лог в файл</label>
-            <label class="ka-check"><input type="checkbox" data-setting="filterGroups" checked> При фильтрации учитывать названия групп и категорий</label>
-            <label class="ka-check"><input type="checkbox" data-setting="exportTop10" disabled title="CSV «Поисковая выдача» уже содержит TOP, ограниченный настройкой «ТОП для экспорта»"> Добавить в файл экспорта данные о выдаче (Top 10)</label>
-            <label class="ka-check"><input type="checkbox" data-setting="autoRename" disabled title="Автопереименование при сортировке ещё не реализовано"> Автопереименование заголовков групп по верхней фразе при сортировке</label>
-            <label class="ka-check"><input type="checkbox" data-setting="tray" disabled title="Веб-версия не сворачивается в трей"> Сворачивать программу в трей</label>
-            <label class="ka-check"><input type="checkbox" data-setting="askCluster" checked> Запрашивать параметры кластеризации</label>
-            <label>Релевантная страница
-              <input type="text" data-setting="relevantPage" placeholder="Введите домен">
-            </label>
-            <div class="ka-setting-row">Настройка цвета заливки:
+            <label class="ka-set-check"><input type="checkbox" data-setting="tooltips" checked> Показывать всплывающие подсказки</label>
+            <label class="ka-set-check" title="Веб-версия пишет лог в консоль сервера"><input type="checkbox" data-setting="logToFile" disabled> Сохранять лог в файл <span class="ka-tip-q">?</span></label>
+            <label class="ka-set-check"><input type="checkbox" data-setting="filterGroups" checked> При фильтрации учитывать названия групп и категорий</label>
+            <label class="ka-set-check" title="CSV «Поисковая выдача» уже содержит TOP, ограниченный настройкой «ТОП для экспорта»"><input type="checkbox" data-setting="exportTop10" disabled> Добавить в файл экспорта данные о выдаче (Top 10)</label>
+            <label class="ka-set-check" title="Автопереименование при сортировке ещё не реализовано"><input type="checkbox" data-setting="autoRename" disabled> Автопереименование заголовков групп по верхней фразе при сортировке <span class="ka-tip-q">?</span></label>
+            <label class="ka-set-check" title="Веб-версия не сворачивается в трей"><input type="checkbox" data-setting="tray" disabled> Сворачивать программу в трей</label>
+            <div class="ka-set-row">
+              <span class="ka-set-label">Релевантная страница</span>
+              <input type="text" data-setting="relevantPage" placeholder="Введите домен" class="ka-set-input">
+              <span class="ka-tip-q">?</span>
+            </div>
+            <div class="ka-set-row">
+              <span class="ka-set-label">Настройка цвета заливки:</span>
               <span class="ka-palette-editor" data-palette-editor></span>
             </div>
-            <div class="ka-setting-row">Настройка сортировки: слева
+            <div class="ka-set-row">
+              <span class="ka-set-label">Настройка сортировки: слева</span>
               <select data-setting="sortLeft" disabled>
                 <option value="both">группы и фразы</option>
-                <option value="groups">группы</option>
-                <option value="phrases">фразы</option>
+                <option value="groups">только группы</option>
+                <option value="phrases">только фразы</option>
               </select>
-              справа
+              <span class="ka-set-spacer">справа</span>
               <select data-setting="sortRight" disabled>
                 <option value="both">группы и фразы</option>
-                <option value="groups">группы</option>
-                <option value="phrases">фразы</option>
+                <option value="groups">только группы</option>
+                <option value="phrases">только фразы</option>
               </select>
             </div>
-            <div class="ka-setting-row">ТОП для экспорта поисковой выдачи:
-              <input type="number" min="1" max="100" data-setting="exportTop" value="100">
+            <div class="ka-set-row">
+              <span class="ka-set-label">ТОП для экспорта поисковой выдачи:</span>
+              <select data-setting="exportTop">
+                <option value="10">10</option>
+                <option value="20">20</option>
+                <option value="50">50</option>
+                <option value="100" selected>100</option>
+              </select>
             </div>
             <p class="ka-hint">Порядок строк берётся из проекта (SortOrder); сортировка по столбцам ещё не реализована. «ТОП для экспорта» ограничивает CSV «Поисковая выдача».</p>
           </section>
           <section data-settings-panel="collect" hidden>
-            <label>URL для запросов XMLRiver
-              <input type="text" data-setting="xmlriverUrl" placeholder="https://xmlriver.com/search/xml?user=…&amp;key=…">
-            </label>
-            <div class="ka-setting-row">Провайдер: <strong>XMLRiver.com</strong></div>
-            <div class="ka-setting-row">Прокси: <strong data-proxy-value>Без прокси</strong></div>
-            <label>Собирать TOP
-              <input type="number" min="1" max="100" data-setting="collectTop" value="20">
-            </label>
-            <label>Домен
-              <input type="text" data-setting="collectDomain" value="www.google.com">
-            </label>
-            <label>ID региона
-              <input type="text" data-setting="collectRegion" value="-1">
-            </label>
-            <label>Устройство
-              <select data-setting="collectDevice">
-                <option value="desktop">desktop</option>
-                <option value="mobile">mobile</option>
-                <option value="tablet">tablet</option>
-                <option value="all">all</option>
-              </select>
-            </label>
-            <p class="ka-hint">Эти параметры уходят в запросы XMLRiver; URL и автопроверка сохраняются в Properties проекта, остальные — в настройках браузера.</p>
+            <div class="ka-settings-tabs" role="tablist" aria-label="Источник сбора">
+              <button type="button" class="ka-topics-engine active" data-collect-settings-tab="google" role="tab">Google</button>
+              <button type="button" class="ka-topics-engine" data-collect-settings-tab="yandex" role="tab">Yandex</button>
+              <button type="button" class="ka-topics-engine" data-collect-settings-tab="wordstat" role="tab">Wordstat</button>
+            </div>
+            <div data-collect-settings-panel="google">
+              <div class="ka-set-row"><span class="ka-set-label">Провайдер</span><strong>XMLRiver.com</strong></div>
+              <div class="ka-set-row">
+                <span class="ka-set-label">URL для запросов:</span>
+                <input type="text" data-setting="xmlriverUrl" placeholder="http://xmlriver.com/search/xml?user=...&amp;key=..." class="ka-set-input ka-set-input-wide">
+                <span class="ka-tip-q">?</span>
+              </div>
+              <div class="ka-set-row"><span class="ka-set-label">Использовать прокси:</span><strong data-proxy-value>Без прокси</strong></div>
+              <div class="ka-set-row">
+                <span class="ka-set-label">Собирать:</span>
+                <select data-setting="collectTop">
+                  <option value="5">TOP 5</option>
+                  <option value="10">TOP 10</option>
+                  <option value="15">TOP 15</option>
+                  <option value="20">TOP 20</option>
+                  <option value="30">TOP 30</option>
+                  <option value="50">TOP 50</option>
+                </select>
+                <span class="ka-set-spacer">Домен www.google</span>
+                <input type="text" data-setting="collectDomain" value=".com" class="ka-set-input ka-set-input-sm">
+              </div>
+              <div class="ka-set-row">
+                <span class="ka-set-label">ID региона</span>
+                <input type="text" data-setting="collectRegion" value="-1" class="ka-set-input ka-set-input-sm">
+                <span class="ka-set-spacer">Язык:</span>
+                <select data-setting="collectLanguage">
+                  <option value="ru" selected>Russian</option>
+                  <option value="en">English</option>
+                  <option value="de">German</option>
+                </select>
+              </div>
+              <div class="ka-set-row">
+                <span class="ka-set-label">Регион:</span><span data-collect-region-name>Все регионы</span>
+                <span class="ka-set-spacer">Устройство</span>
+                <select data-setting="collectDevice">
+                  <option value="desktop" selected>desktop</option>
+                  <option value="mobile">mobile</option>
+                  <option value="tablet">tablet</option>
+                  <option value="all">all</option>
+                </select>
+              </div>
+            </div>
+            <div data-collect-settings-panel="yandex" hidden>
+              <div class="ka-set-row"><span class="ka-set-label">Провайдер</span><strong>XMLRiver.com</strong></div>
+              <div class="ka-set-row">
+                <span class="ka-set-label">URL для запросов:</span>
+                <input type="text" data-setting="xmlriverYandexUrl" placeholder="http://xmlriver.com/search_yandex/xml?user=...&amp;key=..." class="ka-set-input ka-set-input-wide">
+                <span class="ka-tip-q">?</span>
+              </div>
+              <div class="ka-set-row"><span class="ka-set-label">Использовать прокси:</span><strong data-proxy-value>Без прокси</strong></div>
+              <div class="ka-set-row">
+                <span class="ka-set-label">Регион поиска:</span>
+                <input type="text" data-setting="collectYandexRegion" value="-1" class="ka-set-input ka-set-input-sm">
+                <span class="ka-set-spacer">Устройство</span>
+                <select data-setting="collectYandexDevice">
+                  <option value="desktop" selected>desktop</option>
+                  <option value="mobile">mobile</option>
+                  <option value="tablet">tablet</option>
+                </select>
+              </div>
+              <div class="ka-set-row">
+                <span class="ka-set-label">Собирать:</span>
+                <select data-setting="collectYandexTop">
+                  <option value="10">TOP 10</option>
+                  <option value="20" selected>TOP 20</option>
+                  <option value="30">TOP 30</option>
+                  <option value="50">TOP 50</option>
+                </select>
+              </div>
+              <p class="ka-hint">Адрес Yandex-выдачи XMLRiver; пусто — берётся общий URL из вкладки Google.</p>
+            </div>
+            <div data-collect-settings-panel="wordstat" hidden>
+              <div class="ka-set-row">
+                <span class="ka-set-label">URL для запросов:</span>
+                <input type="text" data-setting="xmlriverWordstatUrl" placeholder="http://xmlriver.com/wordstat/xml?user=...&amp;key=..." class="ka-set-input ka-set-input-wide">
+                <span class="ka-tip-q">?</span>
+              </div>
+              <div class="ka-set-row">
+                <span class="ka-set-label">Регион Wordstat:</span>
+                <input type="text" data-setting="collectWordstatRegion" value="-1" class="ka-set-input ka-set-input-sm">
+                <span class="ka-set-spacer">Устройство</span>
+                <select data-setting="collectWordstatDevice">
+                  <option value="desktop" selected>desktop</option>
+                  <option value="mobile">mobile</option>
+                  <option value="tablet">tablet</option>
+                  <option value="all">all</option>
+                </select>
+              </div>
+              <p class="ka-hint">Адрес Wordstat XMLRiver; пусто — берётся общий URL из вкладки Google.</p>
+            </div>
+            <p class="ka-hint">Параметры уходят в запросы XMLRiver; URL и автопроверка сохраняются в Properties проекта, остальные — в настройках браузера.</p>
           </section>
           <section data-settings-panel="cluster" hidden>
-            <label>Сила группировки по SERP по умолчанию
-              <input type="number" min="1" max="500" data-setting="clusterStrength" value="2">
-            </label>
-            <label>Вид кластеризации
-              <select data-setting="clusterMode">
-                <option value="soft">Soft</option>
-                <option value="middle">Middle</option>
-                <option value="hard">Hard</option>
-              </select>
-            </label>
-            <label class="ka-check"><input type="checkbox" data-setting="clusterSite"> Кластеризация по сайту</label>
-            <label class="ka-check"><input type="checkbox" data-setting="clusterMigration" checked> Миграция запросов</label>
-            <label class="ka-check"><input type="checkbox" data-setting="clusterExtendSemantic"> Расширение семантики</label>
-            <label class="ka-check"><input type="checkbox" data-setting="clusterMarkers"> Использовать маркерные фразы</label>
-            <label>Кластеризовать по TOP
+            <div class="ka-set-row">
+              <span class="ka-set-label">Сила группировки по SERP по умолчанию:</span>
+              <input type="number" min="1" max="500" data-setting="clusterStrength" value="2" class="ka-set-input ka-set-input-sm">
+              <span class="ka-tip-q">?</span>
+            </div>
+            <div class="ka-set-row">
+              <span class="ka-set-label">Вид кластеризации:</span>
+              <label class="ka-radio"><input type="radio" name="cluster-mode" data-setting="clusterMode" value="hard"> Hard</label>
+              <label class="ka-radio"><input type="radio" name="cluster-mode" data-setting="clusterMode" value="middle"> Middle</label>
+              <label class="ka-radio"><input type="radio" name="cluster-mode" data-setting="clusterMode" value="soft" checked> Soft</label>
+              <span class="ka-tip-q">?</span>
+            </div>
+            <div class="ka-set-row">
+              <span class="ka-set-label">Кластеризация по сайту</span>
+              <input type="checkbox" data-setting="clusterSite">
+              <span class="ka-set-spacer ka-set-spacer-wide">Миграция запросов</span>
+              <input type="checkbox" data-setting="clusterMigration" checked>
+              <span class="ka-tip-q">?</span>
+            </div>
+            <div class="ka-set-row">
+              <span class="ka-set-label">Расширение семантики</span>
+              <input type="checkbox" data-setting="clusterExtendSemantic">
+              <span class="ka-set-spacer ka-set-spacer-wide">Использовать маркерные фразы</span>
+              <input type="checkbox" data-setting="clusterMarkers">
+              <span class="ka-tip-q">?</span>
+            </div>
+            <div class="ka-set-row">
+              <span class="ka-set-label">Кластеризовать по</span>
               <select data-setting="clusterTop">
+                <option value="0">Всем</option>
+                <option value="5">TOP 5</option>
                 <option value="10">TOP 10</option>
-                <option value="20">TOP 20</option>
+                <option value="20" selected>TOP 20</option>
                 <option value="30">TOP 30</option>
                 <option value="50">TOP 50</option>
               </select>
-            </label>
-            <div class="ka-setting-row">Не учитывать:</div>
-            <label class="ka-check"><input type="checkbox" data-setting="excludeYandexServices"> Сервисы Яндекса</label>
-            <label class="ka-check"><input type="checkbox" data-setting="excludeMainPages"> Главные страницы</label>
-            <label class="ka-check"><input type="checkbox" data-setting="excludeNps"> НПС</label>
-            <label class="ka-check"><input type="checkbox" data-setting="excludeSpectr"> Спектральная примесь</label>
-            <label class="ka-check"><input type="checkbox" data-setting="excludeNewResults"> Свежие результаты</label>
-            <label class="ka-check"><input type="checkbox" data-setting="excludeListUrls"> Свой список URL</label>
-            <label>Свой список URL (по одному в строке)
-              <textarea data-setting="customUrls" rows="4" placeholder="example.com&#10;https://example.com/section"></textarea>
-            </label>
+              <span class="ka-tip-q">?</span>
+            </div>
+            <div class="ka-set-row ka-set-row-top">
+              <span class="ka-set-label">Не учитывать:</span>
+              <div class="ka-exclude-grid">
+                <label class="ka-check"><input type="checkbox" data-setting="excludeYandexServices"> Сервисы Яндекса <span class="ka-tip-q">?</span></label>
+                <label class="ka-check"><input type="checkbox" data-setting="excludeMainPages"> Главные страницы <span class="ka-tip-q">?</span></label>
+                <label class="ka-check"><input type="checkbox" data-setting="excludeNps"> НПС <span class="ka-tip-q">?</span></label>
+                <label class="ka-check"><input type="checkbox" data-setting="excludeSpectr"> Спектральная примесь <span class="ka-tip-q">?</span></label>
+                <label class="ka-check"><input type="checkbox" data-setting="excludeNewResults"> Свежие результаты</label>
+                <label class="ka-check"><input type="checkbox" data-setting="excludeListUrls"> Свой список URL</label>
+              </div>
+            </div>
+            <div class="ka-set-row ka-set-row-top">
+              <span class="ka-set-label"></span>
+              <textarea data-setting="customUrls" rows="4" class="ka-set-textarea" placeholder="example.com&#10;https://example.com/section"></textarea>
+            </div>
             <p class="ka-hint">Значения сохраняются в Properties проекта (OSS.Clustering*). Сайт для «Кластеризации по сайту» берётся из «Релевантной страницы».</p>
           </section>
           <section data-settings-panel="autocheck" hidden>
-            <label class="ka-check"><input type="checkbox" data-setting="autoCollect"> Включить автопроверку позиций</label>
-            <div class="ka-setting-row">Частота проверок:
+            <label class="ka-set-check"><input type="checkbox" data-setting="autoCollect"> Включить автопроверку позиций</label>
+            <div class="ka-set-row">Частота проверок:
               <span data-weekdays></span>
             </div>
-            <label>Время проверки
+            <div class="ka-set-row">
+              <span class="ka-set-label">Время проверки</span>
               <input type="time" data-setting="autoCollectTime" value="00:00">
-            </label>
-            <div class="ka-setting-row">Столбцы позиций для проверки:</div>
+            </div>
+            <div class="ka-set-row">Столбцы позиций для проверки:</div>
             <div class="ka-columns-list ka-autocheck-columns" data-autocheck-columns></div>
             <p class="ka-hint" data-autocheck-status>Загрузка…</p>
-            <button type="button" class="ka-btn ka-btn-primary" data-action="autocheck-run">Проверить сейчас</button>
+            <div class="ka-set-row">
+              <button type="button" class="ka-btn ka-btn-dark" data-action="autocheck-run">Проверить сейчас</button>
+            </div>
             <p class="ka-hint">AutoCollect* пишутся в Properties проекта и в SettingsDB.Params — как Parameter.SaveToDb в оригинале. Фонового планировщика нет: кнопка запускает проверку, только если сегодня выбранный день и время уже наступило (для ручного запуска вне расписания есть API force=1). Потолок: нет демона/трея, как в Windows-версии.</p>
           </section>
           <section data-settings-panel="proxy" hidden>
             <p class="ka-hint">Веб-клиент ходит напрямую и не ротирует прокси. Оригинал хранит пул в глобальной SettingsDB (ProxyList); эта сборка его читает только для статуса.</p>
-            <div class="ka-setting-row">Прокси: <strong data-proxy-value>Без прокси</strong></div>
-            <div class="ka-setting-row">Пул в SettingsDB: <strong data-proxy-count>0</strong></div>
-            <div class="ka-setting-row">Провайдер: <strong>XMLRiver.com</strong></div>
+            <div class="ka-set-row">Прокси: <strong data-proxy-value>Без прокси</strong></div>
+            <div class="ka-set-row">Пул в SettingsDB: <strong data-proxy-count>0</strong></div>
+            <div class="ka-set-row">Провайдер: <strong>XMLRiver.com</strong></div>
           </section>
         </div>
       </div>
       <div class="ka-dialog-foot">
-        <button type="button" class="ka-btn" data-close>Отмена</button>
-        <button type="button" class="ka-btn ka-btn-primary" data-confirm="settings">Сохранить</button>
+        <button type="button" class="ka-btn ka-btn-dark" data-confirm="settings">Сохранить</button>
+        <button type="button" class="ka-btn ka-btn-dark" data-close>Отмена</button>
       </div>
     </div>
   </div>

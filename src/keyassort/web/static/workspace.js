@@ -1398,6 +1398,7 @@
     if (!row || !node) return;
     fillSubtree(wrap.querySelector(".ka-subtree"), tab, node, Number(row.dataset.depth),
       filterActive(tab));
+    updateSelectionUI();
   }
 
   function toggleGroup(tab, node, row) {
@@ -1417,6 +1418,7 @@
     if (toggle) toggle.textContent = "−";
     var depth = Number(row.dataset.depth || 0);
     fillSubtree(subtree, tab, node, depth, filterActive(tab));
+    updateSelectionUI();
     var bucket = data.phrases.get(Number(node.id));
     if (!bucket && Number(node.count || 0) > 0) loadPhrases(tab, Number(node.id), 0);
   }
@@ -1487,8 +1489,23 @@
     if (checked && index === -1) state.multi.push(entry);
     else if (!checked && index !== -1) state.multi.splice(index, 1);
   }
+  // Отметка группы идёт вниз по всей ветке. Обратно — нет: отметка
+  // подгруппы не отмечает родителя.
+  function groupCascade(entry) {
+    if (entry.kind !== "group" || Number(entry.id) === -1) return [entry];
+    var node = findNode(state.tabs[entry.tab].nodes, entry.id);
+    if (!node) return [entry];
+    var entries = [];
+    (function walk(item) {
+      entries.push(selectionEntry(entry.tab, "group", item));
+      (item.children || []).forEach(walk);
+    })(node);
+    return entries;
+  }
   function setMarks(entries, checked, focus) {
-    entries.forEach(function (entry) { setMark(entry, checked); });
+    entries.forEach(function (entry) {
+      groupCascade(entry).forEach(function (item) { setMark(item, checked); });
+    });
     if (focus) state.selected = focus;
     else if (entries.length) state.selected = entries[entries.length - 1];
     updateSelectionUI();
@@ -1549,11 +1566,14 @@
     state.anchorKey = row.dataset.key;
     clearRange();
     if (additive) {
-      setMark(entry, !isMarked(entry));
+      var nextMark = !isMarked(entry);
+      groupCascade(entry).forEach(function (item) { setMark(item, nextMark); });
     } else {
       // A plain click focuses a row; it must not drop the checkbox marks the
       // group operations act on (the oracle keeps focus and marks separate).
-      if (!state.multi.length) state.multi = [entry];
+      if (!state.multi.length) {
+        groupCascade(entry).forEach(function (item) { setMark(item, true); });
+      }
     }
     state.selected = entry;
     updateSelectionUI();
@@ -1588,13 +1608,36 @@
   function selectedEntries(kind) {
     return state.multi.filter(function (entry) { return !kind || entry.kind === kind; });
   }
+  function groupParentId(tab, groupId) {
+    var node = findNode(state.tabs[tab].nodes, Number(groupId));
+    return node ? Number(node.parent_id || 0) : 0;
+  }
+  function hasMarkedAncestor(entry) {
+    var current = entry.kind === "group"
+      ? groupParentId(entry.tab, entry.id)
+      : Number(entryGroupId(entry) || 0);
+    var guard = 0;
+    while (current && guard < 512) {
+      if (state.multi.some(function (item) {
+        return item.kind === "group" && item.tab === entry.tab &&
+          Number(item.id) === Number(current);
+      })) return true;
+      current = groupParentId(entry.tab, current);
+      guard += 1;
+    }
+    return false;
+  }
+  // Родитель уже покрывает всю ветку: не шлём операции по детям дважды.
+  function outermostMarks(entries) {
+    return entries.filter(function (entry) { return !hasMarkedAncestor(entry); });
+  }
 
   /* --- групповые операции (батч 4) ------------------------------------ */
 
   var GOOGLE_SEARCH = "https://www.google.com/search?q=";
 
   function operationEntries(kind) {
-    var entries = selectedEntries(kind);
+    var entries = outermostMarks(selectedEntries(kind));
     if (entries.length) return entries;
     return state.selected ? [state.selected] : [];
   }
@@ -2517,7 +2560,7 @@
   }
 
   function openDeleteSelection() {
-    var entries = state.multi.slice();
+    var entries = outermostMarks(state.multi.slice());
     if (!entries.length) return;
     state.deleteTarget = { entries: entries };
     var text = entries.length === 1
@@ -2686,6 +2729,98 @@
     }
   }
 
+  /* --- недавние проекты ------------------------------------------------ */
+
+  var RECENT_LIMIT = 10;
+
+  function loadRecentProjects() {
+    try {
+      var list = JSON.parse(localStorage.getItem("ka.recentProjects") || "[]");
+      if (!Array.isArray(list)) return [];
+      return list.filter(function (item) {
+        return item && typeof item.path === "string" && item.path;
+      }).slice(0, RECENT_LIMIT);
+    } catch (err) {
+      return [];
+    }
+  }
+  function saveRecentProjects(list) {
+    try {
+      localStorage.setItem("ka.recentProjects", JSON.stringify(list.slice(0, RECENT_LIMIT)));
+    } catch (err) {
+      /* приватный режим — список только на сессию */
+    }
+  }
+  function renderRecentProjects() {
+    var host = qs("[data-recent-projects]");
+    if (!host) return;
+    var list = loadRecentProjects();
+    host.textContent = "";
+    if (!list.length) {
+      var empty = el("button", "", "Нет недавних проектов");
+      empty.type = "button";
+      empty.disabled = true;
+      host.appendChild(empty);
+      return;
+    }
+    list.forEach(function (item) {
+      var button = el("button", "", item.name || item.path.split(/[\\/]/).pop() || item.path);
+      button.type = "button";
+      button.setAttribute("role", "menuitem");
+      button.title = item.path;
+      button.addEventListener("click", function () {
+        hideMenu();
+        openRecentProject(item.path);
+      });
+      host.appendChild(button);
+    });
+  }
+  function rememberRecentProject(path, name) {
+    var clean = String(path || "").trim();
+    if (!clean) return;
+    var label = name || clean.split(/[\\/]/).pop() || clean;
+    var key = clean.toLowerCase();
+    var list = loadRecentProjects().filter(function (item) {
+      return item.path.toLowerCase() !== key;
+    });
+    list.unshift({ path: clean, name: label });
+    saveRecentProjects(list);
+    renderRecentProjects();
+  }
+  async function openRecentProject(path) {
+    setStatus("Открываю проект: " + (path.split(/[\\/]/).pop() || path));
+    try {
+      var payload = await api("/api/workspace/open", {
+        method: "POST",
+        body: formData({ path: path })
+      });
+      await applyOpenedProject(String(payload.path || path), "Открыт проект: ");
+    } catch (err) {
+      setStatus("Ошибка открытия: " + err.message, true);
+    }
+  }
+  function initRecentProjects() {
+    var project = qs(".ka-project");
+    if (project && project.title) {
+      rememberRecentProject(project.title, project.textContent.trim());
+    } else {
+      renderRecentProjects();
+    }
+  }
+  async function applyOpenedProject(full, statusPrefix) {
+    var name = full.split(/[\\/]/).pop() || full;
+    var project = qs(".ka-project");
+    if (project) {
+      project.textContent = name;
+      project.title = full;
+    }
+    state.tabs.clusters.tabId = null;
+    state.tabs.results.tabId = null;
+    rememberRecentProject(full, name);
+    setStatus(statusPrefix + name);
+    await reloadBothTabs();
+  }
+
   function openNewProject() {
     var overlay = qs('[data-modal="new-project"]');
     var input = qs("[data-new-project-path]", overlay);
@@ -2720,19 +2855,7 @@
         body: formData({ path: path, overwrite: overwrite.checked ? "1" : "0" })
       });
       overlay.hidden = true;
-      var full = String(payload.path || path);
-      var name = full.split(/[\\/]/).pop() || path;
-      var project = qs(".ka-project");
-      if (project) {
-        project.textContent = name;
-        project.title = full;
-      }
-      // Stale tab ids from the previous project would be rejected server-side
-      // anyway; dropping them keeps the first request clean.
-      state.tabs.clusters.tabId = null;
-      state.tabs.results.tabId = null;
-      setStatus("Создан проект: " + name);
-      await reloadBothTabs();
+      await applyOpenedProject(String(payload.path || path), "Создан проект: ");
     } catch (err) {
       hint.textContent = err.message;
       hint.style.color = "#a5342a";
@@ -2799,17 +2922,7 @@
         body: formData({ path: path })
       });
       overlay.hidden = true;
-      var full = String(payload.path || path);
-      var name = full.split(/[\\/]/).pop() || path;
-      var project = qs(".ka-project");
-      if (project) {
-        project.textContent = name;
-        project.title = full;
-      }
-      state.tabs.clusters.tabId = null;
-      state.tabs.results.tabId = null;
-      setStatus("Открыт проект: " + name);
-      await reloadBothTabs();
+      await applyOpenedProject(String(payload.path || path), "Открыт проект: ");
     } catch (err) {
       hint.textContent = err.message;
       hint.style.color = "#a5342a";
@@ -3587,6 +3700,7 @@
     applyEngine(state.engine);
     applyZoom();
     applyTooltips();
+    initRecentProjects();
     bindEvents();
     qsa("[data-table]").forEach(function (table) {
       attachRootDrop(table, table.dataset.table);

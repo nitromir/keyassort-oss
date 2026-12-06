@@ -2941,6 +2941,12 @@ def test_workspace_pane_visibility_handles_and_project_browse() -> None:
     assert "event.shiftKey" in script
     assert "state.rangeKeys" in script
     assert "function attachRootDrop" in script
+    assert "function groupCascade" in script
+    assert "function outermostMarks" in script
+    assert "ka.recentProjects" in script
+    assert "function openRecentProject" in script
+    assert "function applyOpenedProject" in script
+    assert "data-recent-projects" in html
 
     css = (
         PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.css"

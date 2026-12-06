@@ -1538,11 +1538,19 @@ class KapProject:
                         "UPDATE Clusters SET Name = ? WHERE Id = ?", (encrypted, int(group_id))
                     )
 
-    def move_group(self, group_id: int, new_parent_id: int, tab: str = RESULT_TAB) -> None:
+    def move_group(
+        self,
+        group_id: int,
+        new_parent_id: int,
+        tab: str = RESULT_TAB,
+        compact: bool = True,
+    ) -> None:
         """Move a group under another parent, appending it as the last child.
 
-        The group is renumbered in its old and new parent so that
-        ``SortOrder`` stays 1-based and contiguous.
+        With ``compact=True`` the group is renumbered together with its old and
+        new siblings so that ``SortOrder`` stays 1-based and contiguous.  The
+        oracle's drag-and-drop only appends the moved row (``max + 1``) and
+        leaves a gap in the old parent, so the web UI passes ``compact=False``.
 
         Raises:
             KapError: If the group or the new parent is missing, if the move
@@ -1581,8 +1589,9 @@ class KapProject:
                         "UPDATE Clusters SET ParentID = ?, SortOrder = ? WHERE Id = ?",
                         (new_parent_id, sort_order, group_id),
                     )
-                self._renumber_groups(tab, old_parent)
-                self._renumber_groups(tab, new_parent_id)
+                if compact:
+                    self._renumber_groups(tab, old_parent)
+                    self._renumber_groups(tab, new_parent_id)
 
     def delete_group(
         self,

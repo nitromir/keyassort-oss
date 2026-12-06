@@ -2938,6 +2938,9 @@ def test_workspace_pane_visibility_handles_and_project_browse() -> None:
     assert "ka.hiddenPanes" in script
     assert "function browseProjectFile" in script
     assert "/api/workspace/browse-project" in script
+    assert "event.shiftKey" in script
+    assert "state.rangeKeys" in script
+    assert "function attachRootDrop" in script
 
     css = (
         PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.css"
@@ -2946,4 +2949,6 @@ def test_workspace_pane_visibility_handles_and_project_browse() -> None:
     assert ".ka-workspace.ka-hide-right" in css
     assert ".ka-grid-head .ka-col-resize {" in css
     assert ".ka-col-resize::after" in css
+    assert ".ka-row.range" in css
+    assert ".ka-row.ka-dragging" in css
     assert "background: #a9a9a9" in css

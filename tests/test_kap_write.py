@@ -106,6 +106,29 @@ def test_move_group_renumbers_siblings(project: KapProject) -> None:
     assert [child.name for child in project.groups(parent_id=russian)] == ["услуги", "crm"]
 
 
+def test_move_group_compact_false_matches_oracle_drag(project: KapProject) -> None:
+    """Оракул при drag дописывает группу в конец и не сжимает старых соседей."""
+    crm = _group_id(project, "crm")
+    russian = _group_id(project, "РУССКИЙ")
+    root_before = {group.id: group.sort_order for group in project.groups(parent_id=0)}
+    children_before = {
+        group.id: group.sort_order for group in project.groups(parent_id=russian)
+    }
+    project.move_group(crm, russian, compact=False)
+
+    moved = project.group(crm)
+    assert moved.parent_id == russian
+    assert moved.sort_order == max(children_before.values(), default=0) + 1
+    assert {
+        group.id: group.sort_order for group in project.groups(parent_id=0)
+    } == {key: value for key, value in root_before.items() if key != crm}
+    assert {
+        group.id: group.sort_order
+        for group in project.groups(parent_id=russian)
+        if group.id != crm
+    } == children_before
+
+
 def test_move_group_rejects_cycles(project: KapProject) -> None:
     english = _group_id(project, "АНГЛИЙСКИЙ")
     agency = _group_id(project, "agency")

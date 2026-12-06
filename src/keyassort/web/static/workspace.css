@@ -435,9 +435,11 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
   accent-color: #1a7f4b;
 }
 .ka-row:hover { background: #f1f7f3; }
+.ka-row.range { background: #e8f6ee; }
 .ka-row.selected { background: #dcefe2; }
 .ka-row.selected .ka-label { color: #145c33; font-weight: 600; }
 .ka-row.drop-hover { background: #cfe8d7; }
+.ka-row.ka-dragging { opacity: 0.45; }
 .ka-row.phrase { color: #2b2b2b; }
 .ka-row.phrase .ka-label { font-weight: 400; }
 .ka-row .ka-num { text-align: right; font-variant-numeric: tabular-nums; color: #444; }

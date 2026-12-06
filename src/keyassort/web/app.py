@@ -5794,7 +5794,7 @@ def create_app(
                 (int(group_id), old_parent, int(parent_id)),
                 key=key,
             )
-            _call(project.move_group, int(group_id), int(parent_id), tab)
+            _call(project.move_group, int(group_id), int(parent_id), tab, compact=False)
             action.finish(conn)
         _push_undo(request, action)
         return {"ok": True, "id": int(group_id), "parent_id": int(parent_id), "tab": tab}

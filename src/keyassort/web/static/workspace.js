@@ -107,6 +107,9 @@
     zoom: Number(localStorage.getItem("ka.zoom")) || 100,
     selected: null,
     multi: [],
+    anchorKey: null,
+    range: [],
+    rangeKeys: [],
     clipboard: [],
     clipboardHidden: [],
     prompt: null,
@@ -873,6 +876,7 @@
     state.controllers[tab] = controller;
     data.loading = true;
     data.error = "";
+    clearRange();
     if (!options || !options.keepSelection) {
       data.expanded = new Set();
       data.phrases = new Map();
@@ -1121,6 +1125,8 @@
     }
     nodes.forEach(function (node) { renderGroup(table, tab, node, 0, !!filtered); });
     table.scrollTop = scroll;
+    // Пересборка строк не должна терять отметки и Shift-диапазон.
+    updateSelectionUI();
   }
 
   function buildGroupRow(tab, node, depth) {
@@ -1135,7 +1141,7 @@
     row.dataset.name = node.name || "";
     row.style.setProperty("--depth", depth);
     row.style.gridTemplateColumns = columnLayout(tab).template;
-    row.draggable = !readonly && Number(node.id) !== -1;
+    row.draggable = !readonly && tab === "results" && Number(node.id) !== -1;
     applyRowColor(row, node.back_color);
 
     var name = el("span", "ka-name");
@@ -1162,7 +1168,7 @@
 
     row.addEventListener("click", function (event) {
       if (event.target.closest(".ka-toggle")) return;
-      selectRow(row, tab, "group", node, event.ctrlKey || event.metaKey);
+      selectRow(row, tab, "group", node, event.ctrlKey || event.metaKey, event.shiftKey);
     });
     row.addEventListener("dblclick", function (event) {
       if (event.target.closest(".ka-toggle")) return;
@@ -1179,6 +1185,19 @@
       event.stopPropagation();
       toggleGroup(tab, node, row);
     });
+    if (row.draggable) {
+      row.addEventListener("dragstart", function (event) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("application/x-keyassort", JSON.stringify({
+          kind: "group", tab: tab, id: Number(node.id), text: node.name || ""
+        }));
+        event.dataTransfer.setData("text/plain", node.name || "");
+        row.classList.add("ka-dragging");
+      });
+      row.addEventListener("dragend", function () {
+        row.classList.remove("ka-dragging");
+      });
+    }
     attachDropTarget(row, tab, node);
     return row;
   }
@@ -1255,7 +1274,7 @@
         searchGoogle(phrase.text || "");
         return;
       }
-      selectRow(row, tab, "phrase", phrase, event.ctrlKey || event.metaKey);
+      selectRow(row, tab, "phrase", phrase, event.ctrlKey || event.metaKey, event.shiftKey);
     });
     row.addEventListener("contextmenu", function (event) {
       event.preventDefault();
@@ -1451,6 +1470,31 @@
       return item.tab === entry.tab && item.kind === entry.kind && item.id === entry.id;
     });
   }
+  function visibleRows(tab) {
+    return qsa('[data-table="' + tab + '"] .ka-row').filter(function (row) {
+      return row.offsetParent !== null;
+    });
+  }
+  function clearRange() {
+    state.range = [];
+    state.rangeKeys = [];
+    qsa(".ka-row.range", app).forEach(function (row) { row.classList.remove("range"); });
+  }
+  function setMark(entry, checked) {
+    var index = state.multi.findIndex(function (item) {
+      return item.tab === entry.tab && item.kind === entry.kind && item.id === entry.id;
+    });
+    if (checked && index === -1) state.multi.push(entry);
+    else if (!checked && index !== -1) state.multi.splice(index, 1);
+  }
+  function setMarks(entries, checked, focus) {
+    entries.forEach(function (entry) { setMark(entry, checked); });
+    if (focus) state.selected = focus;
+    else if (entries.length) state.selected = entries[entries.length - 1];
+    updateSelectionUI();
+    updateButtons();
+    setStatus("Отмечено: " + state.multi.length);
+  }
   function buildSelectCell(tab, kind, payload) {
     var entry = selectionEntry(tab, kind, payload);
     var cell = el("span", "ka-select");
@@ -1463,36 +1507,55 @@
     box.title = "Отметка для групповой операции";
     box.addEventListener("click", function (event) {
       event.stopPropagation();
-      toggleMark(entry);
+      var row = cell.closest(".ka-row");
+      // Клик по отметке внутри Shift-диапазона отмечает/снимает весь диапазон.
+      if (row && state.rangeKeys.indexOf(row.dataset.key) !== -1) {
+        setMarks(state.range.slice(), box.checked, entry);
+      } else {
+        setMarks([entry], box.checked, entry);
+      }
     });
     cell.appendChild(box);
     return cell;
   }
   function toggleMark(entry) {
-    var index = state.multi.findIndex(function (item) {
-      return item.tab === entry.tab && item.kind === entry.kind && item.id === entry.id;
-    });
-    if (index === -1) state.multi.push(entry);
-    else state.multi.splice(index, 1);
-    state.selected = entry;
-    updateSelectionUI();
-    updateButtons();
-    setStatus("Отмечено: " + state.multi.length);
+    setMarks([entry], !isMarked(entry), entry);
   }
-  function selectRow(row, tab, kind, payload, additive) {
+  function selectRow(row, tab, kind, payload, additive, shift) {
     var entry = selectionEntry(tab, kind, payload);
-    if (additive) {
-      var index = state.multi.findIndex(function (item) {
-        return item.tab === entry.tab && item.kind === entry.kind && item.id === entry.id;
+    if (shift) {
+      var anchorKey = state.anchorKey;
+      if (!anchorKey && state.selected && state.selected.tab === tab) {
+        anchorKey = entryKey(state.selected);
+      }
+      var rows = visibleRows(tab);
+      var anchorIndex = -1;
+      rows.forEach(function (item, index) {
+        if (item.dataset.key === anchorKey) anchorIndex = index;
       });
-      if (index !== -1) state.multi.splice(index, 1);
-      else state.multi.push(entry);
+      var targetIndex = rows.indexOf(row);
+      if (anchorIndex !== -1 && targetIndex !== -1) {
+        var from = Math.min(anchorIndex, targetIndex);
+        var to = Math.max(anchorIndex, targetIndex);
+        state.range = rows.slice(from, to + 1).map(function (item) { return item._kaEntry; });
+        state.rangeKeys = rows.slice(from, to + 1).map(function (item) { return item.dataset.key; });
+        state.selected = entry;
+        updateSelectionUI();
+        updateButtons();
+        setStatus("Выделено: " + state.range.length);
+        return;
+      }
+    }
+    state.anchorKey = row.dataset.key;
+    clearRange();
+    if (additive) {
+      setMark(entry, !isMarked(entry));
     } else {
       // A plain click focuses a row; it must not drop the checkbox marks the
       // group operations act on (the oracle keeps focus and marks separate).
       if (!state.multi.length) state.multi = [entry];
     }
-    state.selected = state.multi.length ? state.multi[state.multi.length - 1] : null;
+    state.selected = entry;
     updateSelectionUI();
     if (state.selected) {
       if (state.selected.kind === "group") setStatus("Выбрано: " + (state.selected.text || "(без названия)"));
@@ -1508,15 +1571,18 @@
         return row.dataset.key === entryKey(entry);
       });
       row.classList.toggle("selected", marked);
+      row.classList.toggle("range", state.rangeKeys.indexOf(row.dataset.key) !== -1);
       var box = row.querySelector("input[data-select]");
       if (box) box.checked = marked;
     });
   }
   function clearSelection() {
+    clearRange();
     qsa(".ka-row.selected", app).forEach(function (item) { item.classList.remove("selected"); });
     qsa("input[data-select]", app).forEach(function (box) { box.checked = false; });
     state.multi = [];
     state.selected = null;
+    state.anchorKey = null;
     updateButtons();
   }
   function selectedEntries(kind) {
@@ -1760,7 +1826,10 @@
       if (payload.kind === "group" && (payload.tab !== tab || Number(payload.id) === Number(node.id))) return;
       if (payload.kind === "phrase" && tab !== "results" && payload.tab !== "clusters") return;
       event.preventDefault();
+      event.stopPropagation();
       event.dataTransfer.dropEffect = "move";
+      var table = row.closest(".ka-table");
+      if (table) table.classList.remove("drop-target");
       row.classList.add("drop-hover");
     });
     row.addEventListener("dragleave", function () { row.classList.remove("drop-hover"); });
@@ -1769,14 +1838,11 @@
       row.classList.remove("drop-hover");
       if (!payload) return;
       event.preventDefault();
+      event.stopPropagation();
       try {
         if (payload.kind === "group") {
           if (payload.tab !== tab || Number(payload.id) === Number(node.id)) return;
-          await api("/api/workspace/groups/" + payload.id + "/move", {
-            method: "POST", body: formData({ tab: tab, parent_id: node.id })
-          });
-          setStatus("Группа перемещена в «" + (node.name || "") + "»");
-          await loadTree(tab);
+          await moveGroupTo(payload, Number(node.id), tab, node.name || "");
         } else if (payload.tab === "clusters" && tab === "results") {
           await api("/api/workspace/phrases", {
             method: "POST",
@@ -1804,6 +1870,51 @@
       } catch (err) {
         setStatus("Ошибка: " + err.message, true);
       }
+    });
+  }
+
+  async function moveGroupTo(payload, parentId, tab, parentName) {
+    if (Number(payload.id) === Number(parentId)) return;
+    try {
+      await api("/api/workspace/groups/" + payload.id + "/move", {
+        method: "POST",
+        body: formData({ tab: tab, parent_id: parentId })
+      });
+      if (parentId) state.tabs[tab].expanded.add(Number(parentId));
+      setStatus(parentId
+        ? "Группа перемещена в «" + parentName + "»"
+        : "Группа перемещена на верхний уровень");
+      await loadTree(tab, { keepSelection: true });
+    } catch (err) {
+      setStatus("Ошибка: " + err.message, true);
+    }
+  }
+
+  // Пустое место или шапка таблицы — перенос на верхний уровень.
+  function attachRootDrop(table, tab) {
+    table.addEventListener("dragover", function (event) {
+      var payload = dragPayload(event);
+      if (!payload || payload.kind !== "group" || payload.tab !== tab) return;
+      if (event.target.closest(".ka-row")) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      if (!table.classList.contains("drop-target")) {
+        setStatus("Отпустите, чтобы перенести группу на верхний уровень");
+      }
+      table.classList.add("drop-target");
+    });
+    table.addEventListener("dragleave", function (event) {
+      if (!event.relatedTarget || !table.contains(event.relatedTarget)) {
+        table.classList.remove("drop-target");
+      }
+    });
+    table.addEventListener("drop", async function (event) {
+      if (event.target.closest(".ka-row")) return;
+      var payload = dragPayload(event);
+      table.classList.remove("drop-target");
+      if (!payload || payload.kind !== "group" || payload.tab !== tab) return;
+      event.preventDefault();
+      await moveGroupTo(payload, 0, tab, "");
     });
   }
 
@@ -3295,6 +3406,14 @@
       }
       var target = event.target;
       var typing = target && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA");
+      if (event.key === " " && !typing && !readonly && target && !target.closest("button, input, select, textarea")) {
+        var marks = state.range.length ? state.range.slice() : (state.selected ? [state.selected] : []);
+        if (marks.length) {
+          event.preventDefault();
+          var allMarked = marks.every(isMarked);
+          setMarks(marks, !allMarked, state.selected);
+        }
+      }
       if (event.key === "F2" && state.selected && state.selected.kind === "group" && !readonly && !typing) {
         event.preventDefault();
         openRename(state.selected.tab, state.selected.payload);
@@ -3469,6 +3588,9 @@
     applyZoom();
     applyTooltips();
     bindEvents();
+    qsa("[data-table]").forEach(function (table) {
+      attachRootDrop(table, table.dataset.table);
+    });
     initSplitter();
     initPaneVisibility();
     restoreFilters();

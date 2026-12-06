@@ -427,6 +427,9 @@
     var keys = visible.map(function (col) { return col.key; });
     var fromIndex = keys.indexOf(fromKey);
     if (fromIndex === -1) return;
+    var toIndex = keys.indexOf(toKey);
+    if (toIndex === fromIndex + 1) after = true;
+    else if (toIndex === fromIndex - 1) after = false;
     keys.splice(fromIndex, 1);
     var targetIndex = keys.indexOf(toKey);
     if (targetIndex === -1) return;
@@ -2153,14 +2156,14 @@
       host.appendChild(el("p", "ka-hint", "Нет URL."));
       return;
     }
-    var table = el("table", "ka-row-tops-table");
+    var table = el("table", "ka-row-tops-table" + (grouped ? " ka-row-tops-grouped" : ""));
     var head = el("thead", "");
     var headRow = el("tr", "");
     headRow.appendChild(el("th", "", "№"));
-    // frmTop оракула: №, URL, «Кол-во фраз», «Сред. позиц.».
+    // URL справа: числовые колонки слева, адрес не выталкивает их из виду.
     var labels = grouped
-      ? ["URL", "Кол-во фраз", "Сред. позиц."]
-      : ["URL", "Позиция"];
+      ? ["Кол-во фраз", "Сред. позиц.", "URL"]
+      : ["Позиция", "URL"];
     labels.forEach(function (label) {
       var th = el("th", "", label);
       if (label !== "URL") th.classList.add("ka-topics-num");
@@ -2194,6 +2197,12 @@
       indexCell.appendChild(box);
       indexCell.appendChild(el("span", "ka-row-tops-num", String(index + 1)));
       tr.appendChild(indexCell);
+      if (grouped) {
+        tr.appendChild(el("td", "ka-topics-num", fmtOracleInt(row.phrases != null ? row.phrases : 1)));
+        tr.appendChild(el("td", "ka-topics-num", fmtOracleInt(row.avg_position != null ? row.avg_position : row.position)));
+      } else {
+        tr.appendChild(el("td", "ka-topics-num", fmtOracleInt(row.position != null ? row.position : row.npp)));
+      }
       var urlCell = el("td", "");
       var link = el("a", "", row.url || "");
       link.href = row.url || "#";
@@ -2202,12 +2211,6 @@
       link.title = row.url || "";
       urlCell.appendChild(link);
       tr.appendChild(urlCell);
-      if (grouped) {
-        tr.appendChild(el("td", "ka-topics-num", fmtOracleInt(row.phrases != null ? row.phrases : 1)));
-        tr.appendChild(el("td", "ka-topics-num", fmtOracleInt(row.avg_position != null ? row.avg_position : row.position)));
-      } else {
-        tr.appendChild(el("td", "ka-topics-num", fmtOracleInt(row.position != null ? row.position : row.npp)));
-      }
       body.appendChild(tr);
     });
     table.appendChild(body);
@@ -2248,14 +2251,14 @@
       box.value = item.phrase || "";
       first.appendChild(box);
       child.appendChild(first);
-      var phraseCell = el("td", "");
+      child.appendChild(el("td", "ka-topics-num", ""));
+      if (grouped) child.appendChild(el("td", "ka-topics-num", ""));
+      var phraseCell = el("td", "ka-row-tops-phrase");
       phraseCell.appendChild(document.createTextNode(
         (item.phrase || "") + " (" + fmtOracleInt(item.position) + ")"
       ));
       phraseCell.title = item.phrase || "";
       child.appendChild(phraseCell);
-      child.appendChild(el("td", "ka-topics-num", ""));
-      if (grouped) child.appendChild(el("td", "ka-topics-num", ""));
       anchor.after(child);
       anchor = child;
     });

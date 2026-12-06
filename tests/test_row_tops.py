@@ -290,9 +290,9 @@ def test_popup_markup_and_row_icon_wiring() -> None:
     assert '"/api/workspace/row-tops?"' in script
     assert "'[data-action=\"topics\"]'" in script
     assert "navigator.clipboard.writeText" in script
-    # frmTop оракула: №, URL, «Кол-во фраз», «Сред. позиц.».
-    assert '["URL", "Кол-во фраз", "Сред. позиц."]' in script
-    assert '["URL", "Позиция"]' in script
+    # Числа слева, URL справа; раскрытие URL до фраз с позициями.
+    assert '["Кол-во фраз", "Сред. позиц.", "URL"]' in script
+    assert '["Позиция", "URL"]' in script
     assert '"/api/workspace/row-tops/phrases?"' in script
     assert "ka-row-tops-toggle" in script
     assert "ka-row-tops-table" in script

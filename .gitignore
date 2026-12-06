@@ -11,3 +11,6 @@ build/
 examples/*.xlsx
 examples/*.csv
 .compat-tmp/
+
+# launcher state
+.ka-last-project

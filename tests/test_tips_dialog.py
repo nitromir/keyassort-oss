@@ -259,3 +259,47 @@ def test_collect_route_passes_tip_parameters(
     assert call["language"] == "ru"
     assert call["device"] == "desktop"
     assert callable(call["progress"])
+
+
+# ----------------------------------------------------------------------
+# «Группа:фраза» — фразы подсказок ложатся в кластеры вкладки
+# ----------------------------------------------------------------------
+def test_import_text_grouped_creates_clusters(
+    kap_path: Path, tmp_path: Path
+) -> None:
+    import sqlite3 as _sqlite
+
+    from keyassort import crypto as _crypto
+
+    settings = tmp_path / "SettingsDB.db"
+    _sqlite.connect(settings).close()
+    with TestClient(create_app(kap_path, settings_db=settings)) as client:
+        response = client.post(
+            "/api/workspace/import/text",
+            data={
+                "text": "Группа1:фраза1\nГруппа1:фраза2\nГруппа2:фраза3\nсвоя фраза",
+                "grouped": "1",
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["added"] == 4
+
+    conn = _sqlite.connect(str(kap_path))
+    try:
+        groups = {
+            str(row[0]): int(row[1])
+            for row in conn.execute("SELECT Id, ParentID FROM Clusters").fetchall()
+        }
+        rows = conn.execute(
+            "SELECT Phrase, Cluster FROM Phrases ORDER BY Id"
+        ).fetchall()
+    finally:
+        conn.close()
+    texts = {_crypto.decrypt(str(row[0])): int(row[1]) for row in rows}
+    assert texts["фраза1"] == texts["фраза2"]
+    assert texts["фраза3"] != texts["фраза1"]
+    assert texts["своя фраза"] == 0
+    # Группы верхнего уровня: ParentID = 0, id совпадает с Cluster фраз.
+    parents = {int(group_id): parent for group_id, parent in groups.items()}
+    assert parents[texts["фраза1"]] == 0
+    assert parents[texts["фраза3"]] == 0

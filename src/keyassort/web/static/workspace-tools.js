@@ -748,7 +748,8 @@
           method: "POST",
           body: formData({
             text: items.join("\n"),
-            tab_id: String(tipsTargetTabId || "")
+            tab_id: String(tipsTargetTabId || ""),
+            grouped: "1"
           })
         });
         added = Number(imported.added || 0);

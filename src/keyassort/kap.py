@@ -2731,6 +2731,7 @@ class KapProject:
         *,
         clear: bool = False,
         tab_id: int | None = None,
+        group_id: int | None = None,
     ) -> dict[str, Any]:
         """Import phrases into the left pane (unclustered bucket).
 
@@ -2747,6 +2748,8 @@ class KapProject:
             clear: Delete every phrase of the active left tab first (the
                 oracle's «Да» answer in the pre-import prompt).
             tab_id: Target clusters tab; must exist and be a left tab.
+            group_id: Целевой кластер слева (подсказки с «Группа:фраза»);
+                ``None`` — корень вкладки.
 
         Returns:
             ``{"added": n, "added_row_ids": [...], "skipped": n,
@@ -2762,6 +2765,9 @@ class KapProject:
                 raise KapError(f"tab {target_tab} not found")
             if int(tab_row[0]) != TAB_TYPE_CLUSTERS:
                 raise KapError(f"tab {target_tab} is not a clusters tab")
+            target_cluster = int(group_id or 0)
+            if target_cluster:
+                self._fetch_group_row(target_cluster, CLUSTER_TAB)
             existing = {
                 crypto.decrypt_cached(str(row[0]))
                 for row in conn.execute("SELECT Phrase FROM Phrases")
@@ -2799,8 +2805,8 @@ class KapProject:
                         int(
                             conn.execute(
                                 "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases "
-                                "WHERE Cluster = 0 AND idTab = ?",
-                                (target_tab,),
+                                "WHERE Cluster = ? AND idTab = ?",
+                                (target_cluster, target_tab),
                             ).fetchone()[0]
                         )
                         + 1
@@ -2808,8 +2814,8 @@ class KapProject:
                     conn.execute(
                         "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, "
                         "BackColor, Disabled, idTab, SortOrder) "
-                        "VALUES (?, ?, 0, 1, 0, -1, 0, ?, ?)",
-                        (next_id, encrypted, target_tab, sort_order),
+                        "VALUES (?, ?, ?, 1, 0, -1, 0, ?, ?)",
+                        (next_id, encrypted, target_cluster, target_tab, sort_order),
                     )
                     conn.execute(
                         "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)",

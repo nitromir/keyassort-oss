@@ -3072,6 +3072,7 @@ def create_app(
         text: str = Form(""),
         clear: bool = Form(False),
         tab_id: int = Form(0),
+        grouped: int = Form(0),
     ):
         """Import a pasted phrase list into the left pane.
 
@@ -3080,19 +3081,58 @@ def create_app(
         is the oracle's «Да» (replace everything on the tab) and is only sent
         after the user confirms the pre-import prompt.  ``tab_id`` is the
         target left tab («Сбор подсказок» спрашивает вкладку).
+
+        ``grouped=1`` — формат «Группа:фраза» из окна подсказок: каждая
+        новая группа создаётся в корне вкладки, фразы ложатся в неё
+        (``Phrases.Cluster``), как в оракуле (``PhraseParse.GroupName``).
         """
         lines = [line.strip() for line in text.splitlines()]
         lines = [line for line in lines if line]
         if not lines:
             raise WebError("Список фраз пуст", 400)
+        entries: list[tuple[str, str]] = []
+        if grouped:
+            for line in lines:
+                name, sep, body = line.partition(":")
+                if sep and body.strip():
+                    entries.append((name.strip(), body.strip()))
+                else:
+                    entries.append(("", line))
+        else:
+            entries = [("", line) for line in lines]
+        added_total = 0
+        skipped_total = 0
+        group_cache: dict[str, int] = {}
         with _open(request.app.state.kap_path, readonly=False) as project:
-            result = _call(
-                project.add_left_phrases,
-                lines,
-                clear=bool(clear),
-                tab_id=int(tab_id) if tab_id else None,
-            )
-        return {"ok": True, **{k: result[k] for k in ("added", "skipped")}}
+            conn = project.connection
+            target_tab = int(tab_id or 1)
+            for group_name, phrase_text in entries:
+                group_id: int | None = None
+                if group_name:
+                    group_id = group_cache.get(group_name)
+                    if group_id is None:
+                        found = conn.execute(
+                            "SELECT Id FROM Clusters WHERE Name = ? AND ParentID = 0",
+                            (crypto.encrypt(group_name),),
+                        ).fetchone()
+                        group_id = (
+                            int(found[0])
+                            if found is not None
+                            else int(
+                                _call(project.create_group, group_name, 0, "clusters")
+                            )
+                        )
+                        group_cache[group_name] = group_id
+                result = _call(
+                    project.add_left_phrases,
+                    [phrase_text],
+                    clear=bool(clear),
+                    tab_id=target_tab,
+                    group_id=group_id,
+                )
+                added_total += int(result["added"])
+                skipped_total += int(result["skipped"])
+        return {"ok": True, "added": added_total, "skipped": skipped_total}
 
     @app.post("/api/workspace/import/phrases", dependencies=writable)
     def workspace_import_phrases(

@@ -1171,6 +1171,38 @@ def test_check_same_day_dedup_keeps_one_row(project: KapProject) -> None:
     assert str(rows[0][0])[:10] == date.today().isoformat()
 
 
+def test_check_provider_error_writes_nothing(project: KapProject) -> None:
+    """RUN-05: провайдер упал — ни нулей, ни новых RelevantURL, история цела."""
+    from keyassort.collect import CollectError
+
+    phrase = next(iter(project.phrases(limit=1)))
+    store = PositionStore(project)
+    store.add_column(PositionColumn(name="CPS_E", url="https://target.example", top=10))
+    connection = project.connection
+    connection.execute(
+        "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+        "VALUES (?, 'CPS_E', '2026-11-01 00:00:00', 7, 2, -1)",
+        (int(phrase.phrase_id),),
+    )
+    connection.commit()
+
+    class Failing:
+        def collect_serp(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise CollectError("XMLRiver error 100: bad key")
+
+    with pytest.raises(CollectError):
+        store.check(Failing(), "CPS_E", [phrase.text])
+    rows = connection.execute(
+        "SELECT Date, Value FROM Positions WHERE NameIn = 'CPS_E'"
+    ).fetchall()
+    # Ошибка — до транзакции: старый ранг остался, ошибочный 0 не записан.
+    assert [(str(row[0])[:10], int(row[1])) for row in rows] == [("2026-11-01", 7)]
+    relevant = connection.execute(
+        "SELECT count(*) FROM RelevantURL WHERE NameIn = 'CPS_E'"
+    ).fetchone()[0]
+    assert relevant == 0
+
+
 def test_import_positions_writes_only_positions(
     project: KapProject, tmp_path: Path
 ) -> None:

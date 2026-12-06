@@ -742,7 +742,11 @@
           <label>URL сайта <input type="text" data-position-url placeholder="example.com"></label>
           <label class="ka-check"><input type="checkbox" data-position-subdomain> Учитывать поддомены</label>
           <label>Область URL
-            <select data-position-scope><option value="domain">Только домен</option></select>
+            <select data-position-scope>
+              <option value="0" selected>Только домен</option>
+              <option value="1">URL начинается с</option>
+              <option value="2">Полный URL</option>
+            </select>
           </label>
         </div>
         <div class="ka-position-row">

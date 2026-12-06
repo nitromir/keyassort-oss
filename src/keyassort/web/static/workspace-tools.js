@@ -385,7 +385,7 @@
     qs('[data-modal="position-column"] input[name="position-source"][value="google"]').checked = true;
     qs("[data-position-url]").value = "";
     qs("[data-position-subdomain]").checked = false;
-    qs("[data-position-scope]").value = "domain";
+    qs("[data-position-scope]").value = "0";
     qs("[data-position-top]").value = "20";
     qs("[data-position-domain]").value = ".com";
     qs("[data-position-language]").value = "-";
@@ -497,6 +497,7 @@
           subdomain: qs("[data-position-subdomain]").checked ? "1" : "0",
           top: qs("[data-position-top]").value,
           google_domain: qs("[data-position-domain]").value,
+          url_match_mode: qs("[data-position-scope]").value,
           region_id: qs("[data-position-region-id]").value || "0",
           language: qs("[data-position-language]").value,
           device: qs("[data-position-device]").value

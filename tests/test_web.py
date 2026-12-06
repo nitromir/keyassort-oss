@@ -1933,6 +1933,7 @@ def test_workspace_create_position_column(client: TestClient, project_path: Path
             "region_id": "213",
             "language": "Russian",
             "device": "0",
+            "url_match_mode": "2",
         },
     )
     assert created.status_code == 200, created.text
@@ -1945,9 +1946,20 @@ def test_workspace_create_position_column(client: TestClient, project_path: Path
     with KapProject(str(project_path), readonly=True) as project:
         row = project.connection.execute(
             "SELECT ParsingType, URL, Subdomain, TOP, GoogleDomain, RegionId, "
-            "Language, Device FROM PositionColumnsSettings WHERE NameIn = 'CPS_1'"
+            "Language, Device, UrlMatchMode FROM PositionColumnsSettings "
+            "WHERE NameIn = 'CPS_1'"
         ).fetchone()
-        assert tuple(row) == (0, "https://bozz.one", 0, 20, ".com", 213, "Russian", 0)
+        assert tuple(row) == (
+            0,
+            "https://bozz.one",
+            0,
+            20,
+            ".com",
+            213,
+            "Russian",
+            0,
+            2,
+        )
         columns = project.connection.execute(
             "SELECT ColumnType, ParamName FROM ColumnsSettings WHERE NameIn = 'CPS_1'"
         ).fetchone()

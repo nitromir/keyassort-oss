@@ -4331,6 +4331,7 @@ def create_app(
         region_id: int = Form(0),
         language: str = Form("-"),
         device: int = Form(0),
+        url_match_mode: int = Form(0),
     ):
         """Create a configured position column (the manager's «Добавить» flow)."""
         clean_url = url.strip()
@@ -4349,6 +4350,8 @@ def create_app(
             raise WebError("Некорректная глубина сбора", 400)
         if int(region_id) < 0:
             raise WebError("Некорректный ID региона", 400)
+        if int(url_match_mode) not in (0, 1, 2):
+            raise WebError("Неизвестная область URL", 400)
         with _open(request.app.state.kap_path, readonly=False) as project:
             name = _next_position_column_name(project.connection)
             column = PositionColumn(
@@ -4360,6 +4363,7 @@ def create_app(
                 region_id=int(region_id),
                 language=(language.strip() or "-"),
                 device=int(device),
+                url_match_mode=int(url_match_mode),
             )
             _call(PositionStore(project).add_column, column, engine=engine)
             row = next(

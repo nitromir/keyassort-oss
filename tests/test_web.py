@@ -2944,5 +2944,6 @@ def test_workspace_pane_visibility_handles_and_project_browse() -> None:
     ).read_text(encoding="utf-8")
     assert ".ka-workspace.ka-hide-left" in css
     assert ".ka-workspace.ka-hide-right" in css
+    assert ".ka-grid-head .ka-col-resize {" in css
     assert ".ka-col-resize::after" in css
     assert "background: #a9a9a9" in css

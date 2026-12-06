@@ -355,11 +355,13 @@
   position: relative;
 }
 .ka-grid-head span:last-child { border-right: 0; }
-.ka-col-resize {
+/* Специфичность выше, чем у `.ka-grid-head span` (position:relative):
+   иначе ручка едет в текст заголовка, а не стоит на границе столбца. */
+.ka-grid-head .ka-col-resize {
   position: absolute;
   top: 0;
   right: 0;
-  width: 7px;
+  width: 8px;
   height: 100%;
   padding: 0;
   border: 0;
@@ -367,17 +369,17 @@
   cursor: col-resize;
   z-index: 2;
 }
-.ka-col-resize::after {
+.ka-grid-head .ka-col-resize::after {
   content: "";
   position: absolute;
   top: 2px;
   bottom: 2px;
-  left: 2px;
+  right: 0;
   width: 2px;
   background: #a9a9a9;
 }
-.ka-col-resize:hover { background: rgba(46, 139, 87, 0.18); }
-.ka-col-resize:hover::after { left: 1px; width: 3px; background: #2e8b57; }
+.ka-grid-head .ka-col-resize:hover { background: rgba(46, 139, 87, 0.18); }
+.ka-grid-head .ka-col-resize:hover::after { width: 3px; background: #2e8b57; }
 body.ka-resizing { cursor: col-resize; user-select: none; }
 .ka-col-num { text-align: right; }
 .ka-col-btn {

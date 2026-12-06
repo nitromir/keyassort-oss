@@ -747,6 +747,17 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
   .ka-ribbon-btn span { font-size: 10px; }
   .ka-workspace { grid-template-columns: 1fr; grid-template-rows: 1fr 6px 1fr; }
   .ka-splitter { cursor: row-resize; }
+  /* Узкое окно: скрытая панель не должна оставлять половину высоты пустой. */
+  .ka-workspace.ka-hide-left,
+  .ka-workspace.ka-hide-right {
+    grid-template-columns: minmax(0, 1fr) !important;
+    grid-template-rows: minmax(0, 1fr) !important;
+  }
+  .ka-workspace.ka-hide-left > .ka-pane[data-pane="results"],
+  .ka-workspace.ka-hide-right > .ka-pane[data-pane="clusters"] {
+    grid-column: 1;
+    grid-row: 1;
+  }
 }
 
 /* --- ribbon extras ----------------------------------------------------- */

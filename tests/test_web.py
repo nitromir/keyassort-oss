@@ -2952,3 +2952,4 @@ def test_workspace_pane_visibility_handles_and_project_browse() -> None:
     assert ".ka-row.range" in css
     assert ".ka-row.ka-dragging" in css
     assert "background: #a9a9a9" in css
+    assert "grid-template-rows: minmax(0, 1fr) !important" in css

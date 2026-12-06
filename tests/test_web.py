@@ -2839,3 +2839,53 @@ def test_workspace_js_wires_stub_actions() -> None:
     assert "/api/workspace/save-as" in script
     match = re.search(r"function expandAll\(tab\)\s*\{(.*?)\n  \}", script, re.S)
     assert match is not None and "loadPhrases" in match.group(1)
+
+
+def test_workspace_column_order_roundtrip(
+    client: TestClient, project_path: Path
+) -> None:
+    """Порядок заголовков, перетащенный мышью, лёг в ColumnsSettingsByTabs."""
+    payload = client.get("/api/workspace/columns", params={"tab": "results"}).json()
+    tab_id = int(payload["tab_id"])
+    visible = [column["key"] for column in payload["columns"] if column["visible"]]
+    assert len(visible) >= 2
+    first, second = visible[0], visible[1]
+    order = [second, first] + [key for key in visible if key not in (first, second)]
+
+    saved = client.post(
+        "/api/workspace/column-order",
+        data={"tab": "results", "tab_id": str(tab_id), "order": ",".join(order)},
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["order"] == order
+
+    updated = client.get(
+        "/api/workspace/columns", params={"tab": "results", "tab_id": tab_id}
+    ).json()
+    now = [column["key"] for column in updated["columns"] if column["visible"]]
+    assert now == order
+    assert _scalar(
+        project_path,
+        "SELECT Position FROM ColumnsSettingsByTabs WHERE IdTab = ? AND NameIn = ?",
+        (tab_id, second),
+    ) == 0
+
+    bad = client.post(
+        "/api/workspace/column-order",
+        data={"tab": "results", "tab_id": str(tab_id), "order": "Bogus"},
+    )
+    assert bad.status_code == 400
+
+
+def test_workspace_column_order_ui_wiring() -> None:
+    script = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.js"
+    ).read_text(encoding="utf-8")
+    assert "/api/workspace/column-order" in script
+    assert "function moveColumn" in script
+    assert "ka-col-drop-before" in script
+    assert "draggable = true" in script
+    css = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.css"
+    ).read_text(encoding="utf-8")
+    assert ".ka-col-draggable" in css

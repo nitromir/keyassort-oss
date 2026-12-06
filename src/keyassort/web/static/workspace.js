@@ -402,6 +402,50 @@
     return { keys: keys, template: keys.map(function (item) { return item.width; }).join(" ") };
   }
 
+  function isColumnMovable(key) {
+    // Служебные ячейки (галочка, имя/дерево, «Сила») остаются на месте.
+    return key !== "select" && key !== "name" && key !== "strength";
+  }
+
+  var columnDrag = null;
+
+  // Перетаскивание заголовков: как в оракуле, порядок столбцов вкладки
+  // хранится в ColumnsSettingsByTabs.Position и переживает перезапуск.
+  function moveColumn(tab, fromKey, toKey, after) {
+    var data = state.tabs[tab];
+    if (!data || !data.columns) return;
+    var visible = data.columns
+      .filter(function (col) { return col.visible; })
+      .sort(function (a, b) { return a.position - b.position; });
+    var keys = visible.map(function (col) { return col.key; });
+    var fromIndex = keys.indexOf(fromKey);
+    if (fromIndex === -1) return;
+    keys.splice(fromIndex, 1);
+    var targetIndex = keys.indexOf(toKey);
+    if (targetIndex === -1) return;
+    keys.splice(after ? targetIndex + 1 : targetIndex, 0, fromKey);
+    // Позиции: сначала видимые в новом порядке, затем скрытые как были.
+    var byKey = {};
+    data.columns.forEach(function (col) { byKey[col.key] = col; });
+    keys.forEach(function (key, index) {
+      if (byKey[key]) byKey[key].position = index;
+    });
+    var hidden = data.columns
+      .filter(function (col) { return !col.visible; })
+      .sort(function (a, b) { return a.position - b.position; });
+    hidden.forEach(function (col, index) { col.position = keys.length + index; });
+    renderHead(tab);
+    renderTab(tab);
+    if (readonly) return;
+    var tabId = data.tabId;
+    api("/api/workspace/column-order", {
+      method: "POST",
+      body: formData({ tab: tab, tab_id: tabId || "", order: keys.join(",") })
+    }).catch(function (err) {
+      setStatus("Ошибка сохранения порядка столбцов: " + err.message, true);
+    });
+  }
+
   function renderHead(tab) {
     var head = qs('[data-grid-head="' + tab + '"]');
     if (!head) return;
@@ -410,6 +454,59 @@
     head.textContent = "";
     layout.keys.forEach(function (col) {
       var span = el("span", col.key === "name" ? "ka-col-name" : (isNumericColumn(col.key) ? "ka-col-num" : ""));
+      span.dataset.colKey = col.key;
+      // Оракул: заголовок параметрического столбца тащат влево/вправо.
+      // Служебные (галочка/имя/сила) и вкладки только для чтения — нет.
+      if (!readonly && isColumnMovable(col.key)) {
+        span.draggable = true;
+        span.classList.add("ka-col-draggable");
+        span.title = "Перетащите, чтобы изменить порядок столбцов";
+        span.addEventListener("dragstart", function (event) {
+          // Кнопки Σ/воронки и ручка ширины перенос не начинают.
+          if (event.target.closest(".ka-col-btn, .ka-col-resize")) {
+            event.preventDefault();
+            return;
+          }
+          columnDrag = { tab: tab, key: col.key };
+          if (event.dataTransfer) {
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData("text/plain", col.key);
+          }
+          span.classList.add("ka-col-dragging");
+        });
+        span.addEventListener("dragend", function () {
+          columnDrag = null;
+          qsa('[data-grid-head="' + tab + '"] span').forEach(function (cell) {
+            cell.classList.remove("ka-col-dragging", "ka-col-drop-before", "ka-col-drop-after");
+          });
+        });
+        span.addEventListener("dragover", function (event) {
+          if (!columnDrag || columnDrag.tab !== tab || columnDrag.key === col.key) return;
+          event.preventDefault();
+          if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+          var rect = span.getBoundingClientRect();
+          var after = event.clientX > rect.left + rect.width / 2;
+          qsa('[data-grid-head="' + tab + '"] span').forEach(function (cell) {
+            cell.classList.remove("ka-col-drop-before", "ka-col-drop-after");
+          });
+          span.classList.add(after ? "ka-col-drop-after" : "ka-col-drop-before");
+        });
+        span.addEventListener("dragleave", function () {
+          span.classList.remove("ka-col-drop-before", "ka-col-drop-after");
+        });
+        span.addEventListener("drop", function (event) {
+          if (!columnDrag || columnDrag.tab !== tab || columnDrag.key === col.key) return;
+          event.preventDefault();
+          var rect = span.getBoundingClientRect();
+          var after = event.clientX > rect.left + rect.width / 2;
+          var from = columnDrag.key;
+          columnDrag = null;
+          qsa('[data-grid-head="' + tab + '"] span').forEach(function (cell) {
+            cell.classList.remove("ka-col-dragging", "ka-col-drop-before", "ka-col-drop-after");
+          });
+          moveColumn(tab, from, col.key, after);
+        });
+      }
       if (col.aggregate || col.filterable) {
         if (col.aggregate) {
           var sigma = el("button", "ka-col-btn" + (col.operation ? " active" : ""), "Σ");

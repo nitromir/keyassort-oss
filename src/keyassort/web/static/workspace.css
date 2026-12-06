@@ -1252,3 +1252,10 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
 .ka-notice-date { display: none; }
 .ka-notice-body { padding: 4px 10px 10px; font-size: 12px; line-height: 1.45; }
 .ka-notice-body p { margin: 0 0 8px; }
+
+/* Перетаскивание заголовков: порядок столбцов как в оракуле. */
+.ka-grid-head span.ka-col-draggable { cursor: grab; }
+.ka-grid-head span.ka-col-draggable:active { cursor: grabbing; }
+.ka-grid-head span.ka-col-dragging { opacity: 0.45; }
+.ka-grid-head span.ka-col-drop-before { box-shadow: inset 2px 0 0 #2e8b57; }
+.ka-grid-head span.ka-col-drop-after { box-shadow: inset -2px 0 0 #2e8b57; }

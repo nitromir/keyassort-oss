@@ -1938,6 +1938,48 @@ def _write_workspace_columns(
     conn.commit()
 
 
+def _write_workspace_column_order(
+    conn: sqlite3.Connection, tab_id: int, order: Sequence[str]
+) -> None:
+    """Persist the left-to-right order of one tab (drag of a header cell).
+
+    ``order`` lists the columns the operator dragged, left to right.  Keys
+    missing from it keep their current relative order after the moved ones,
+    so hidden columns do not jump around when the strip is reordered.
+    """
+    wanted = [key for key in order if key in COLUMN_KEYS]
+    # dedupe, keep first occurrence
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for key in wanted:
+        if key not in seen:
+            seen.add(key)
+            ordered.append(key)
+    rows = {
+        str(row[0]): int(row[1] or 0)
+        for row in conn.execute(
+            "SELECT NameIn, Position FROM ColumnsSettingsByTabs WHERE IdTab = ?",
+            (int(tab_id),),
+        )
+    }
+    remaining = [key for key in COLUMN_KEYS if key not in seen]
+    remaining.sort(key=lambda key: (rows.get(key, COLUMN_KEYS.index(key)), COLUMN_KEYS.index(key)))
+    final = ordered + remaining
+    for index, key in enumerate(final):
+        if key in rows:
+            conn.execute(
+                "UPDATE ColumnsSettingsByTabs SET Position = ? WHERE IdTab = ? AND NameIn = ?",
+                (index, int(tab_id), key),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO ColumnsSettingsByTabs (IdTab, NameIn, Visible, Position, "
+                "AdvancedColumnMode) VALUES (?, ?, ?, ?, 0)",
+                (int(tab_id), key, 1 if key in DEFAULT_COLUMNS else 0, index),
+            )
+    conn.commit()
+
+
 def _write_column_operation(
     conn: sqlite3.Connection, key: str, operation: str
 ) -> None:
@@ -2909,6 +2951,31 @@ def create_app(
                 raise WebError(f"Вкладка {tab_id} не найдена", 404)
             _call(_write_workspace_columns, conn, int(tab_id), keys)
         return {"ok": True, "tab_id": int(tab_id), "visible": keys}
+
+    @app.post("/api/workspace/column-order", dependencies=writable)
+    def workspace_column_order(
+        request: Request,
+        tab: str = Form("clusters"),
+        tab_id: int = Form(...),
+        order: str = Form(""),
+    ):
+        """Persist the drag-reordered header sequence of one tab.
+
+        Mirrors the vendor table where a header can be dragged left/right;
+        the order lands in ``ColumnsSettingsByTabs.Position``.
+        """
+        if tab not in TABS:
+            raise WebError(f"Неизвестная вкладка: {tab}", 400)
+        keys = [item.strip() for item in order.split(",") if item.strip()]
+        unknown = [key for key in keys if key not in COLUMN_KEYS]
+        if unknown:
+            raise WebError(f"Неизвестный столбец: {', '.join(unknown)}", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            conn = project.connection
+            if conn.execute("SELECT 1 FROM Tabs WHERE id = ?", (int(tab_id),)).fetchone() is None:
+                raise WebError(f"Вкладка {tab_id} не найдена", 404)
+            _write_workspace_column_order(conn, int(tab_id), keys)
+        return {"ok": True, "tab_id": int(tab_id), "order": keys}
 
     @app.post("/api/workspace/column-operation", dependencies=writable)
     def workspace_column_operation(

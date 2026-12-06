@@ -148,7 +148,8 @@ def test_params_settings_rejects_unknown_column(client: TestClient) -> None:
 
 def test_file_dialog_filters() -> None:
     html = (TEMPLATES / "workspace.html").read_text(encoding="utf-8")
-    assert 'accept=".kap"' in html
+    # .kap выбирается нативным диалогом: браузерный input не отдаёт полный путь.
+    assert 'data-browse-project' in html
     assert 'accept=".xlsx,.csv"' in html
     script = (STATIC / "workspace-import.js").read_text(encoding="utf-8")
     assert 'accept: ".csv,.txt,.tsv,.xlsx,.xlsm"' in script  # serp

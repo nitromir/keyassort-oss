@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sqlite3
+import types
 from pathlib import Path
 from typing import Iterator
 
@@ -2690,6 +2691,31 @@ def test_workspace_open_project_switches_server(
     assert target.name in overview.text
 
 
+def test_workspace_browse_project_returns_native_path(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, project_path: Path
+) -> None:
+    """«Обзор…» спрашивает путь у нативного диалога, а не у браузера."""
+    import keyassort.web.app as web_app
+
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append((args, kwargs))
+        return types.SimpleNamespace(
+            returncode=0, stdout=str(project_path) + "\n", stderr=""
+        )
+
+    monkeypatch.setattr(web_app.subprocess, "run", fake_run)
+    response = client.post("/api/workspace/browse-project")
+    assert response.status_code == 200, response.text
+    assert response.json()["path"] == str(project_path)
+    assert calls
+    command = calls[0][0][0]
+    assert command[0] == "powershell"
+    assert "OpenFileDialog" in command[-1]
+    assert "*.kap" in command[-1]
+
+
 def test_workspace_open_project_rejects_bad_files(
     client: TestClient, project_path: Path, tmp_path: Path
 ) -> None:
@@ -2889,3 +2915,34 @@ def test_workspace_column_order_ui_wiring() -> None:
         PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.css"
     ).read_text(encoding="utf-8")
     assert ".ka-col-draggable" in css
+
+
+def test_workspace_pane_visibility_handles_and_project_browse() -> None:
+    """Панели сворачиваются, ручки ширины видны, «Обзор…» — нативный."""
+    html = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "templates" / "workspace.html"
+    ).read_text(encoding="utf-8")
+    assert 'data-collapse-pane="clusters"' in html
+    assert 'data-collapse-pane="results"' in html
+    assert 'data-reveal-pane="clusters"' in html
+    assert 'data-reveal-pane="results"' in html
+    assert "data-browse-project" in html
+    assert "data-open-project-file" not in html
+
+    script = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.js"
+    ).read_text(encoding="utf-8")
+    assert "function initPaneVisibility" in script
+    assert "ka-hide-left" in script
+    assert "ka-hide-right" in script
+    assert "ka.hiddenPanes" in script
+    assert "function browseProjectFile" in script
+    assert "/api/workspace/browse-project" in script
+
+    css = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.css"
+    ).read_text(encoding="utf-8")
+    assert ".ka-workspace.ka-hide-left" in css
+    assert ".ka-workspace.ka-hide-right" in css
+    assert ".ka-col-resize::after" in css
+    assert "background: #a9a9a9" in css

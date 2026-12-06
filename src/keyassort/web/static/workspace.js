@@ -2641,6 +2641,34 @@
     setTimeout(function () { input.focus(); }, 0);
   }
 
+  // Браузер не отдаёт полный путь выбранного файла, поэтому «Обзор…»
+  // спрашивает нативный диалог у сервера (приложение локальное).
+  async function browseProjectFile() {
+    var overlay = qs('[data-modal="open-project"]');
+    var input = qs("[data-open-project-path]", overlay);
+    var hint = qs("[data-open-project-result]", overlay);
+    var button = qs("[data-browse-project]", overlay);
+    button.disabled = true;
+    hint.style.color = "";
+    hint.textContent = "Открываю диалог выбора файла…";
+    try {
+      var payload = await api("/api/workspace/browse-project", { method: "POST" });
+      if (payload.path) {
+        input.value = payload.path;
+        hint.textContent = "";
+        // Оракул грузит проект сразу после выбора в диалоге.
+        await runOpenProjectDialog();
+      } else {
+        hint.textContent = "Файл не выбран.";
+      }
+    } catch (err) {
+      hint.textContent = err.message;
+      hint.style.color = "#a5342a";
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   async function runOpenProjectDialog() {
     var overlay = qs('[data-modal="open-project"]');
     var input = qs("[data-open-project-path]", overlay);
@@ -3068,6 +3096,54 @@
     });
   }
 
+  /* --- одна панель на всю ширину --------------------------------------- */
+
+  function initPaneVisibility() {
+    var workspace = qs(".ka-workspace");
+    if (!workspace) return;
+    var hidden = { clusters: false, results: false };
+    try {
+      var saved = JSON.parse(localStorage.getItem("ka.hiddenPanes") || "{}");
+      hidden.clusters = !!saved.clusters;
+      hidden.results = !!saved.results;
+    } catch (err) {
+      hidden = { clusters: false, results: false };
+    }
+    if (hidden.clusters && hidden.results) hidden.results = false;
+    function apply() {
+      workspace.classList.toggle("ka-hide-left", hidden.clusters);
+      workspace.classList.toggle("ka-hide-right", hidden.results);
+      try {
+        localStorage.setItem("ka.hiddenPanes", JSON.stringify(hidden));
+      } catch (err) {
+        /* приватный режим — состояние только на сессию */
+      }
+    }
+    function hide(pane) {
+      var other = pane === "clusters" ? "results" : "clusters";
+      if (hidden[other]) hidden[other] = false;
+      hidden[pane] = true;
+      apply();
+      setStatus(pane === "clusters" ? "Левая панель скрыта" : "Правая панель скрыта");
+    }
+    function show(pane) {
+      hidden[pane] = false;
+      apply();
+      setStatus(pane === "clusters" ? "Левая панель показана" : "Правая панель показана");
+    }
+    qsa("[data-collapse-pane]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        hide(button.dataset.collapsePane === "results" ? "results" : "clusters");
+      });
+    });
+    qsa("[data-reveal-pane]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        show(button.dataset.revealPane === "results" ? "results" : "clusters");
+      });
+    });
+    apply();
+  }
+
   /* --- action dispatcher ---------------------------------------------- */
 
   var actions = {};
@@ -3190,14 +3266,9 @@
         if (event.key === "Enter") { event.preventDefault(); runOpenProjectDialog(); }
       });
     }
-    var openProjectFile = qs("[data-open-project-file]");
-    if (openProjectFile) {
-      openProjectFile.addEventListener("change", function () {
-        var file = openProjectFile.files && openProjectFile.files[0];
-        if (!file) return;
-        // Браузер отдаёт только имя; путь уточняют в поле ниже.
-        openProjectInput.value = file.path || file.name || "";
-      });
+    var browseProjectButton = qs("[data-browse-project]");
+    if (browseProjectButton) {
+      browseProjectButton.addEventListener("click", browseProjectFile);
     }
     var newProjectInput = qs("[data-new-project-path]");
     if (newProjectInput) {
@@ -3399,6 +3470,7 @@
     applyTooltips();
     bindEvents();
     initSplitter();
+    initPaneVisibility();
     restoreFilters();
     updateButtons();
     renderNotifications();

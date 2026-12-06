@@ -28,6 +28,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import tempfile
 import threading
 from pathlib import Path
@@ -3108,6 +3109,43 @@ def create_app(
         # need a project per session instead.
         request.app.state.kap_path = target
         return {"ok": True, "path": str(target)}
+
+    @app.post("/api/workspace/browse-project", dependencies=writable)
+    def workspace_browse_project(request: Request):
+        """Open the native Windows file dialog on the machine running the UI.
+
+        A browser ``<input type=file>`` intentionally hides the absolute path,
+        so the old dialog only received ``project.kap`` and the server could
+        not find it.  This local-only app can ask the OS directly and return
+        the real path for the normal «Открыть проект» call.
+        """
+        initial = str(Path(request.app.state.kap_path).parent).replace("'", "''")
+        script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+            "$d.Title = 'Открыть проект KeyAssort'; "
+            "$d.Filter = 'Проект KeyAssort (*.kap)|*.kap|Все файлы (*.*)|*.*'; "
+            f"$d.InitialDirectory = '{initial}'; "
+            "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }"
+        )
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-STA", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=300,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WebError(f"Не удалось открыть диалог: {exc}", 500) from exc
+        if result.returncode != 0:
+            message = (result.stderr or result.stdout or "").strip()
+            raise WebError(
+                "Не удалось открыть диалог выбора файла" + (f": {message}" if message else ""),
+                500,
+            )
+        return {"path": result.stdout.strip().strip('"')}
 
     @app.post("/api/workspace/open", dependencies=writable)
     def workspace_open(request: Request, path: str = Form(...)):

@@ -162,6 +162,13 @@ _SITE_PARAMS: tuple[tuple[str, str], ...] = (
     ("P_S4", "Vertical"),
 )
 
+
+def _excel_text(value: Any) -> Any:
+    """Keep user text as text: Excel must not execute formula-like phrases."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@"):
+        return "'" + value
+    return value
+
 #: Summary percent fill palette, red (0%) to green (100%).  The oracle uses one
 #: colour per ``percent // 10``: 0 -> ``FFFF0000``, 19 -> ``FFFF4000``,
 #: 25 -> ``FFFF8000``, 31 -> ``FFFFC000``, 50 -> ``FFC0FF00``,
@@ -1668,11 +1675,13 @@ class PositionStore:
                 worksheet.cell(row=9, column=column + 1, value=" ")
 
             for row_index, item in enumerate(payload["rows"], start=10):
-                worksheet.cell(row=row_index, column=1, value=item["phrase"])
-                worksheet.cell(row=row_index, column=2, value=item["category"])
+                worksheet.cell(row=row_index, column=1, value=_excel_text(item["phrase"]))
+                worksheet.cell(row=row_index, column=2, value=_excel_text(item["category"]))
                 for offset, value in enumerate(item["params"], start=3):
                     if value is not None:
-                        worksheet.cell(row=row_index, column=offset, value=value)
+                        worksheet.cell(
+                            row=row_index, column=offset, value=_excel_text(value)
+                        )
                 for date_index, day in enumerate(dates):
                     if day not in item["values"]:
                         continue

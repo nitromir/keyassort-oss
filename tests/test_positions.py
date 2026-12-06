@@ -776,6 +776,48 @@ def _second_day_rows(project: KapProject, values: dict[int, int], column: str = 
         )
 
 
+def test_site_report_keeps_formula_phrases_as_text(tmp_path: Path) -> None:
+    """EXP-07: a phrase like =1+1 must not become an executable formula."""
+    openpyxl = pytest.importorskip("openpyxl")
+    fixture = Path(__file__).parent / "fixtures" / "positions" / "pos-oracle.kap"
+    project_path = tmp_path / "formula.kap"
+    shutil.copy2(fixture, project_path)
+    with KapProject(project_path) as project:
+        parent = int(
+            project.connection.execute(
+                "SELECT parentID FROM ResTable WHERE isGroup = 0 LIMIT 1"
+            ).fetchone()[0]
+        )
+        row_id = project.add_phrase(parent, "=1+1")
+        phrase_id = int(
+            project.connection.execute(
+                "SELECT PhraseID FROM ResTable WHERE id = ?", (row_id,)
+            ).fetchone()[0]
+        )
+        project.connection.execute(
+            "INSERT INTO Positions (PhraseId, NameIn, Date, Value, SearchSystems, URLID) "
+            "VALUES (?, 'CPS_1', '2026-12-03 00:00:00', 5, 2, -1)",
+            (phrase_id,),
+        )
+        project.connection.commit()
+        output = tmp_path / "formula.xlsx"
+        PositionStore(project).site_report(output, ["CPS_1"])
+    workbook = openpyxl.load_workbook(output, data_only=False)
+    try:
+        sheet = workbook["G()"]
+        cells = {
+            str(cell.value): cell
+            for row in sheet.iter_rows()
+            for cell in row
+            if cell.value is not None
+        }
+        assert "'=1+1" in cells
+        assert cells["'=1+1"].data_type == "s"
+        assert "=1+1" not in cells
+    finally:
+        workbook.close()
+
+
 def test_site_report_matches_oracle_file_menu_exports(tmp_path: Path) -> None:
     """The File-menu «Позиций (*.xlsx)» workbook is reproduced cell-for-cell.
 

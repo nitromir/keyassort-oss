@@ -30,81 +30,91 @@ TEMPLATES = Path(__file__).resolve().parents[1] / "src" / "keyassort" / "web" / 
 # ----------------------------------------------------------------------
 # Разметка окна и проводка скрипта
 # ----------------------------------------------------------------------
-def test_tips_dialog_has_three_tabs_and_all_fields() -> None:
+def test_tips_dialog_has_oracle_layout() -> None:
     html = (TEMPLATES / "workspace.html").read_text(encoding="utf-8")
     start = html.index('data-modal="tips"')
     block = html[start : html.index('data-modal="geo"', start)]
 
     assert "Сбор поисковых подсказок Google" in block
-    for tab in ("general", "region", "settings"):
-        assert f'data-tips-tab="{tab}"' in block
-        assert f'data-tips-panel="{tab}"' in block
-    assert ">Общие</button>" in block
-    assert ">Регион</button>" in block
-    assert ">Настройки</button>" in block
+    # Оракул: полоса вкладок-получателей вместо бокового меню.
+    assert "data-tips-target-tabs" in block
+    assert "data-tips-tab" not in block
+    assert "data-tips-panel" not in block
 
-    # «Общие»: варианты и наборы перебора, язык, поле фраз.
-    assert "Варианты перебора" in block
-    for value in ("start", "space_end", "no_space_end", "inside"):
+    # Регион: ID + кнопка «Регион» + выбранное название.
+    assert "ID региона" in block
+    assert "data-tips-region-id" in block
+    assert "data-tips-region-open" in block
+    assert "Регион:" in block
+    assert "data-tips-region-name" in block
+
+    assert "Варианты переборов:" in block
+    for value in ("space_end", "no_space_end", "start_space", "start_nospace"):
         assert f'data-tips-position="{value}"' in block
-    for label in ("в начале", "с пробелом в конце", "без пробела в конце", "внутри фразы"):
+    for label in (
+        "Перебор с пробелом в конце",
+        "Перебор без пробела в конце",
+        "Перебор в начале фразы с пробелом",
+        "Перебор в начале фразы без пробела",
+    ):
         assert label in block
-    assert "Использование перебора" in block
-    for value in ("digits", "latin", "cyrillic", "custom"):
+    assert 'data-tips-position="inside"' not in block
+
+    assert "Использование переборов:" in block
+    for value in ("cyrillic", "latin", "digits", "custom"):
         assert f'data-tips-alphabet="{value}"' in block
-    for label in ("Цифры", "Латиница", "Кириллица", "Свой набор"):
+    for label in ("Кириллица", "Латиница", "Цифры", "Свой набор:"):
         assert label in block
     assert "data-tips-custom" in block
-    assert "data-tips-language" in block
+
+    # Язык браузера — выпадающий список, по умолчанию Russian.
+    assert "Язык:" in block
+    assert 'data-tips-language' in block
+    assert 'value="ru" selected>Russian</option>' in block
+
     assert "data-tips-phrases" in block
+    assert "Для группировки вводите фразы в формате: Группа:фраза." in block
+    # Полей SERP-сбора (домен/глубина/устройство) в окне оракула нет.
+    assert "data-tips-domain" not in block
+    assert "data-tips-depth" not in block
+    assert "data-tips-device" not in block
 
-    # «Регион».
-    assert "data-tips-region" in block
-
-    # «Настройки»: доменная зона, язык, глубина, устройство.
-    assert "Доменная зона google." in block
-    assert "data-tips-domain" in block
-    assert '<option value="com" selected>.com</option>' in block
-    assert "data-tips-settings-language" in block
-    assert "Глубина парсинга" in block
-    assert "data-tips-depth" in block
-    assert 'data-tips-depth value="1"' in block
-    assert "Устройство" in block
-    assert "data-tips-device" in block
-    assert '<option value="desktop" selected>desktop</option>' in block
-
-    # Кнопки окна.
     assert 'data-confirm="tips"' in block
-    assert "Собрать" in block
+    assert "Начать сбор" in block
 
 
 def test_tips_script_opens_dialog_and_posts_parameters() -> None:
     script = (STATIC / "workspace-tools.js").read_text(encoding="utf-8")
     assert 'KA.openModal("tips")' in script
     assert '"/api/workspace/collect"' in script
+    assert '"/api/workspace/import/text"' in script
     assert 'kind === "suggestions"' in script
     for field in (
         "tips_positions",
         "tips_alphabets",
         "tips_custom",
-        "depth",
+        "tab_id",
         "region",
-        "domain",
         "language",
-        "device",
     ):
         assert field + ":" in script
     assert "runTipsCollect" in script
-    assert "data-tips-tab" in script
-    assert "data-tips-panel" in script
+    assert "data-tips-target-tabs" in script
+    assert "data-tips-region-picker" in script
+    assert "data-tips-region-id" in script
+    assert "Начать сбор" in script
 
 
 # ----------------------------------------------------------------------
 # Генерация вариантов перебора (3.2)
 # ----------------------------------------------------------------------
 def test_variants_start_with_space_and_without() -> None:
-    variants = _tips_variants("слон", ("start",), ("digits",), depth=1)
-    assert variants[:3] == ["слон", "0 слон", "0слон"]
+    variants = _tips_variants(
+        "слон", ("start_space", "start_nospace"), ("digits",), depth=1
+    )
+    assert variants[0] == "слон"
+    assert "0 слон" in variants
+    assert "0слон" in variants
     assert len(variants) == 1 + 10 * 2
 
 
@@ -120,19 +130,17 @@ def test_variants_end_positions() -> None:
     assert len(joined) == 11
 
 
-def test_variants_inside_between_words() -> None:
-    variants = _tips_variants("купить окна", ("inside",), ("latin",), depth=1)
-    assert "купить a окна" in variants
-    assert "a купить окна" not in variants
-    assert "купить окна a" not in variants
-    # Одно слово — промежутков нет, остаётся только сама фраза.
-    assert _tips_variants("слон", ("inside",), ("latin",)) == ["слон"]
+def test_variants_inside_not_supported() -> None:
+    # В окне оракула только четыре позиции; «внутри фразы» нет.
+    assert _tips_variants("купить окна", ("inside",), ("latin",), depth=1) == [
+        "купить окна"
+    ]
 
 
 def test_variants_all_positions_together() -> None:
     variants = _tips_variants(
         "купить окна",
-        ("start", "space_end", "no_space_end", "inside"),
+        ("start_space", "start_nospace", "space_end", "no_space_end"),
         ("digits",),
         depth=1,
     )
@@ -142,10 +150,10 @@ def test_variants_all_positions_together() -> None:
         "0купить окна",
         "купить окна 0",
         "купить окна0",
-        "купить 0 окна",
     ):
         assert expected in variants
-    assert len(variants) == 1 + 10 * (2 + 1 + 1 + 1)
+    assert "купить 0 окна" not in variants
+    assert len(variants) == 1 + 10 * 4
 
 
 def test_variants_alphabets_and_custom_set() -> None:
@@ -228,7 +236,7 @@ def test_collect_route_passes_tip_parameters(
                 "language": "ru",
                 "device": "desktop",
                 "depth": "1",
-                "tips_positions": "start,no_space_end",
+                "tips_positions": "start_space,no_space_end",
                 "tips_alphabets": "digits",
                 "tips_custom": "",
             },
@@ -243,7 +251,7 @@ def test_collect_route_passes_tip_parameters(
     variants = call["variants"]
     assert variants[0] == "купить окна"
     assert "0 купить окна" in variants
-    assert "0купить окна" in variants
+    assert "0купить окна" not in variants
     assert "купить окна0" in variants
     assert "заказать окна" in variants
     assert call["region"] == "213"

@@ -1083,7 +1083,12 @@ _TIPS_ALPHABETS: dict[str, str] = {
 }
 
 #: Порядок вариантов перебора в выдаче — как в окне «Общие».
-_TIPS_POSITIONS: tuple[str, ...] = ("start", "space_end", "no_space_end", "inside")
+_TIPS_POSITIONS: tuple[str, ...] = (
+    "space_end",
+    "no_space_end",
+    "start_space",
+    "start_nospace",
+)
 
 
 def _tips_variants(
@@ -1095,10 +1100,11 @@ def _tips_variants(
 ) -> list[str]:
     """Чистая генерация вариантов перебора подсказок (3.2).
 
-    ``start`` ставит символ перед фразой (с пробелом и слитно), ``space_end``
-    и ``no_space_end`` — после, ``inside`` — между словами. Наборы: цифры,
-    латиница, кириллица и свой набор; ``depth`` — длина токена (1 — один
-    символ, 2 — пара и т.д.). Без позиций или наборов остаётся сама фраза.
+    Четыре позиции оракула: ``space_end`` / ``no_space_end`` — токен после
+    фразы с пробелом / слитно; ``start_space`` / ``start_nospace`` — перед
+    фразой. Наборы: цифры, латиница, кириллица и свой набор; ``depth`` —
+    длина токена (1 — один символ, 2 — пара и т.д.). Без позиций или
+    наборов остаётся сама фраза.
     """
     text = str(phrase).strip()
     if not text:
@@ -1116,24 +1122,19 @@ def _tips_variants(
         return [text]
     step = max(1, min(int(depth or 1), 3))
     tokens = ["".join(item) for item in itertools.product(chars, repeat=step)]
-    words = text.split()
     result = [text]
     for position in _TIPS_POSITIONS:
         if position not in position_set:
             continue
         for token in tokens:
-            if position == "start":
+            if position == "start_space":
                 result.append(f"{token} {text}")
+            elif position == "start_nospace":
                 result.append(f"{token}{text}")
             elif position == "space_end":
                 result.append(f"{text} {token}")
             elif position == "no_space_end":
                 result.append(f"{text}{token}")
-            elif len(words) > 1:
-                for index in range(len(words) - 1):
-                    left = " ".join(words[: index + 1])
-                    right = " ".join(words[index + 1 :])
-                    result.append(f"{left} {token} {right}")
     return list(dict.fromkeys(result))
 
 
@@ -2255,6 +2256,95 @@ def _expand_semantics(
 
 
 # ---------------------------------------------------------------------------
+# «Сравнение ТОП-ов»: матрица и экспорт (frmCompare ExportExcel_Page)
+# ---------------------------------------------------------------------------
+
+# DictColors оракула: 62 цвета, индекс назначается по URL.
+_COMPARE_COLORS = (
+    "f1c5c5", "c5d2f1", "dff1c5", "f1c5ec", "c5f1ea", "f1ddc5",
+    "d0c5f1", "c7f1c5", "f1c5d4", "c5e1f1", "eef1c5", "e8c5f1",
+    "c5f1db", "f1cec5", "c5c9f1", "d6f1c5", "f1c5e3", "c5f0f1",
+    "f1e6c5", "d9c5f1", "c5f1cc", "f1c5cb", "c5d8f1", "e5f1c5",
+    "f1c5f1", "c5f1e4", "f1d7c5", "cbc5f1", "cdf1c5", "f1c5da",
+    "c5e7f1", "f1efc5", "e2c5f1", "c5f1d6", "f1c9c5", "c5cff1",
+    "dcf1c5", "f1c5e8", "c5f1ee", "f1e1c5", "d4c5f1", "c5f1c7",
+    "f1c5d0", "c5ddf1", "eaf1c5", "ecc5f1", "c5f1df", "f1d2c5",
+    "c5c5f1", "d2f1c5", "f1c5df", "c5ecf1", "f1eac5", "ddc5f1",
+    "c5f1d0", "f1c5c7", "c5d4f1", "e1f1c5", "f1c5ee", "c5f1e8",
+    "f1dbc5", "cec5f1",
+)
+
+
+def _compare_host_of(url: str) -> str:
+    """Хост из URL — ключ подсветки совпадений (SprUrls/UrlsAll)."""
+    value = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", url.strip())
+    return value.split("/")[0].split("?")[0].split("#")[0].split(":")[0].lower()
+
+
+def _parse_compare_sources(sources: str) -> list[str]:
+    """Имена источников из поля ``sources``; неизвестное — ошибка 400."""
+    chosen: list[str] = []
+    for token in str(sources or "").replace(" ", "").split(","):
+        value = token.strip().casefold()
+        if not value or value in chosen:
+            continue
+        if value not in ("google", "yandex"):
+            raise WebError(f"Неизвестный источник сравнения: {token}", 400)
+        chosen.append(value)
+    return chosen
+
+
+def _build_compare_matrix(
+    engine_obj: Any,
+    phrase_ids: list[int],
+    depth: int,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    """Матрица позиций: строки 1..depth, столбцы — фразы, ячейки — URL."""
+    by_phrase = {int(entry["phrase_id"]): entry for entry in result.get("phrases", [])}
+    absent = [pid for pid in phrase_ids if pid not in by_phrase]
+    texts = engine_obj._phrase_texts(absent) if absent else {}
+    columns: list[dict[str, Any]] = []
+    for phrase_id in phrase_ids:
+        entry = by_phrase.get(phrase_id)
+        cells: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for url_entry in (entry or {}).get("urls", []):
+            position = int(url_entry.get("npp") or 0)
+            if position < 1 or position > depth or position in seen:
+                continue
+            seen.add(position)
+            url = str(url_entry.get("url") or "")
+            cells.append(
+                {
+                    "position": position,
+                    "url": url,
+                    "host": _compare_host_of(url),
+                    "color": -1,
+                }
+            )
+        columns.append(
+            {
+                "phrase_id": phrase_id,
+                "text": (entry or {}).get("text") or texts.get(phrase_id, ""),
+                "missing": entry is None,
+                "cells": cells,
+            }
+        )
+    # Один URL — один цвет во всей матрице; порядок первого появления.
+    url_colors: dict[str, int] = {}
+    for column in columns:
+        for cell in column["cells"]:
+            url = cell["url"]
+            if not url:
+                continue
+            if url not in url_colors:
+                url_colors[url] = len(url_colors) % 62
+            cell["color"] = url_colors[url]
+    return {"top_n": depth, "rows": depth, "columns": columns}
+
+
+# ---------------------------------------------------------------------------
 # application factory
 # ---------------------------------------------------------------------------
 
@@ -2975,21 +3065,30 @@ def create_app(
 
     @app.post("/api/workspace/import/text", dependencies=writable)
     def workspace_import_text(
-        request: Request, text: str = Form(""), clear: bool = Form(False)
+        request: Request,
+        text: str = Form(""),
+        clear: bool = Form(False),
+        tab_id: int = Form(0),
     ):
         """Import a pasted phrase list into the left pane.
 
         Mirrors ``frmImportFromBuffer``: one phrase per line, blank lines are
         skipped, duplicates are reported instead of inserted twice.  ``clear``
         is the oracle's «Да» (replace everything on the tab) and is only sent
-        after the user confirms the pre-import prompt.
+        after the user confirms the pre-import prompt.  ``tab_id`` is the
+        target left tab («Сбор подсказок» спрашивает вкладку).
         """
         lines = [line.strip() for line in text.splitlines()]
         lines = [line for line in lines if line]
         if not lines:
             raise WebError("Список фраз пуст", 400)
         with _open(request.app.state.kap_path, readonly=False) as project:
-            result = _call(project.add_left_phrases, lines, clear=bool(clear))
+            result = _call(
+                project.add_left_phrases,
+                lines,
+                clear=bool(clear),
+                tab_id=int(tab_id) if tab_id else None,
+            )
         return {"ok": True, **{k: result[k] for k in ("added", "skipped")}}
 
     @app.post("/api/workspace/import/phrases", dependencies=writable)
@@ -3670,68 +3769,7 @@ def create_app(
         if not 2 <= len(phrase_ids) <= 10:
             raise WebError("Фраз для сравнения должно быть минимум 2 и максимум 10.", 400)
         depth = max(1, min(int(top_n or 10), 100))
-
-        def _host_of(url: str) -> str:
-            """Хост из URL — ключ подсветки совпадений (SprUrls/UrlsAll)."""
-            value = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", url.strip())
-            return value.split("/")[0].split("?")[0].split("#")[0].split(":")[0].lower()
-
-        def _build_matrix(result: dict[str, Any]) -> dict[str, Any]:
-            """Матрица позиций: строки 1..depth, столбцы — фразы, ячейки — URL."""
-            by_phrase = {
-                int(entry["phrase_id"]): entry for entry in result.get("phrases", [])
-            }
-            absent = [pid for pid in phrase_ids if pid not in by_phrase]
-            texts = engine_obj._phrase_texts(absent) if absent else {}
-            columns: list[dict[str, Any]] = []
-            for phrase_id in phrase_ids:
-                entry = by_phrase.get(phrase_id)
-                cells: list[dict[str, Any]] = []
-                seen: set[int] = set()
-                for url_entry in (entry or {}).get("urls", []):
-                    position = int(url_entry.get("npp") or 0)
-                    if position < 1 or position > depth or position in seen:
-                        continue
-                    seen.add(position)
-                    url = str(url_entry.get("url") or "")
-                    cells.append(
-                        {
-                            "position": position,
-                            "url": url,
-                            "host": _host_of(url),
-                            "color": -1,
-                        }
-                    )
-                columns.append(
-                    {
-                        "phrase_id": phrase_id,
-                        "text": (entry or {}).get("text") or texts.get(phrase_id, ""),
-                        "missing": entry is None,
-                        "cells": cells,
-                    }
-                )
-            # DictColors оракула: один URL — один цвет во всей матрице.
-            # Назначение идёт по порядку первого появления URL и не зависит
-            # от хоста; палитра ограничена 62 цветами.
-            url_colors: dict[str, int] = {}
-            for column in columns:
-                for cell in column["cells"]:
-                    url = cell["url"]
-                    if not url:
-                        continue
-                    if url not in url_colors:
-                        url_colors[url] = len(url_colors) % 62
-                    cell["color"] = url_colors[url]
-            return {"top_n": depth, "rows": depth, "columns": columns}
-
-        chosen: list[str] = []
-        for token in str(sources or "").replace(" ", "").split(","):
-            value = token.strip().casefold()
-            if not value or value in chosen:
-                continue
-            if value not in ("google", "yandex"):
-                raise WebError(f"Неизвестный источник сравнения: {token}", 400)
-            chosen.append(value)
+        chosen = _parse_compare_sources(sources)
         with _open(request.app.state.kap_path, readonly=True) as project:
             engine_obj = ClusterEngine(project)
             if chosen:
@@ -3745,15 +3783,117 @@ def create_app(
                     "by_source": results,
                 }
                 for result in results.values():
-                    result["matrix"] = _build_matrix(result)
+                    result["matrix"] = _build_compare_matrix(
+                        engine_obj, phrase_ids, depth, result
+                    )
                 if len(chosen) == 1:
                     payload.update(results[chosen[0]])
                 return payload
             engine_filter = engine if engine in ("yandex", "google") else None
             result = engine_obj.compare_tops(phrase_ids, depth, engine=engine_filter)
-            result["matrix"] = _build_matrix(result)
+            result["matrix"] = _build_compare_matrix(
+                engine_obj, phrase_ids, depth, result
+            )
         result["sources"] = [engine_filter or "both"]
         return result
+
+    @app.get("/api/workspace/compare.xlsx")
+    def workspace_compare_export(
+        request: Request,
+        ids: str = "",
+        top_n: int = 10,
+        engine: str = "google",
+        sources: str = "",
+    ):
+        """Экспорт матрицы сравнения (frmCompare ``ExportExcel_Page``).
+
+        Один лист на источник; строка — позиция, столбец — фраза, ячейка —
+        URL с цветом из палитры DictColors (как в окне сравнения).
+        """
+        phrase_ids = [
+            int(item) for item in ids.replace(" ", "").split(",") if item.strip()
+        ]
+        phrase_ids = list(dict.fromkeys(phrase_ids))
+        if not 2 <= len(phrase_ids) <= 10:
+            raise WebError("Фраз для сравнения должно быть минимум 2 и максимум 10.", 400)
+        depth = max(1, min(int(top_n or 10), 100))
+        chosen = _parse_compare_sources(sources)
+        if not chosen:
+            chosen = [engine] if engine in ("google", "yandex") else ["google", "yandex"]
+
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill
+        from openpyxl.utils import get_column_letter
+
+        workbook = Workbook()
+        workbook.remove(workbook.active)
+        sheet_names = {"google": "Google", "yandex": "Yandex"}
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            engine_obj = ClusterEngine(project)
+            for name in chosen:
+                result = engine_obj.compare_tops(phrase_ids, depth, engine=name)
+                matrix = _build_compare_matrix(engine_obj, phrase_ids, depth, result)
+                sheet = workbook.create_sheet(sheet_names.get(name, name))
+                sheet.cell(row=1, column=1, value="Поз.").font = Font(bold=True)
+                for column_index, column in enumerate(matrix["columns"], start=2):
+                    cell = sheet.cell(
+                        row=1, column=column_index, value=column["text"]
+                    )
+                    cell.font = Font(bold=True)
+                    sheet.column_dimensions[
+                        get_column_letter(column_index)
+                    ].width = 60
+                sheet.column_dimensions["A"].width = 8
+                for position in range(1, depth + 1):
+                    row_index = position + 1
+                    sheet.cell(row=row_index, column=1, value=position)
+                    for column_index, column in enumerate(
+                        matrix["columns"], start=2
+                    ):
+                        cell_data = next(
+                            (
+                                item
+                                for item in column["cells"]
+                                if item["position"] == position
+                            ),
+                            None,
+                        )
+                        if not cell_data or not cell_data["url"]:
+                            continue
+                        cell = sheet.cell(
+                            row=row_index,
+                            column=column_index,
+                            value=cell_data["url"],
+                        )
+                        color_index = int(cell_data["color"])
+                        if color_index >= 0:
+                            rgb = _COMPARE_COLORS[color_index % len(_COMPARE_COLORS)]
+                            fill = PatternFill(
+                                start_color=f"FF{rgb}",
+                                end_color=f"FF{rgb}",
+                                fill_type="solid",
+                            )
+                            cell.fill = fill
+                sheet.freeze_panes = "B2"
+
+        fd, tmp_name = tempfile.mkstemp(prefix="keyassort-compare-", suffix=".xlsx")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            workbook.save(tmp_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+        stem = request.app.state.kap_path.stem
+        return FileResponse(
+            tmp_path,
+            media_type=(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ),
+            filename=f"{stem}-compare.xlsx",
+            background=BackgroundTask(_cleanup, tmp_path),
+        )
 
     @app.get("/api/workspace/positions")
     def workspace_positions(request: Request):

@@ -338,3 +338,60 @@ def test_compare_dialog_markup_and_script_wiring() -> None:
     assert "compareColors" in script
     assert "data-compare-engine" in script
     assert 'sources: "yandex,google"' in script
+
+
+def test_compare_export_xlsx_has_urls_and_colors(client, kap_path: Path) -> None:
+    """«Экспорт в Excel»: лист источника, URL по позициям, заливка DictColors."""
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    ids = _phrase_ids(kap_path, 2)
+    conn = sqlite3.connect(str(kap_path))
+    try:
+        _add_top(conn, ids[0], ["https://a.example/1", "https://b.example/2"])
+        _add_top(conn, ids[1], ["https://b.example/2", "https://a.example/1"])
+        conn.commit()
+    finally:
+        conn.close()
+
+    response = client.get(
+        "/api/workspace/compare.xlsx",
+        params={"ids": ",".join(str(item) for item in ids), "top_n": "5", "sources": "google"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    workbook = load_workbook(BytesIO(response.content))
+    assert workbook.sheetnames == ["Google"]
+    sheet = workbook["Google"]
+    assert sheet.cell(row=1, column=1).value == "Поз."
+    assert sheet.cell(row=1, column=2).value
+    assert sheet.cell(row=2, column=1).value == 1
+    assert sheet.cell(row=2, column=2).value == "https://a.example/1"
+    assert sheet.cell(row=3, column=2).value == "https://b.example/2"
+    assert sheet.cell(row=2, column=3).value == "https://b.example/2"
+    # Один URL — одна заливка во всех ячейках листа.
+    color_a = sheet.cell(row=2, column=2).fill.start_color.rgb
+    color_b = sheet.cell(row=2, column=3).fill.start_color.rgb
+    assert color_a != color_b
+    assert sheet.cell(row=3, column=2).fill.start_color.rgb == color_b
+    assert sheet.cell(row=3, column=3).fill.start_color.rgb == color_a
+
+
+def test_compare_export_xlsx_rejects_bad_phrase_count(client) -> None:
+    response = client.get(
+        "/api/workspace/compare.xlsx", params={"ids": "1", "sources": "google"}
+    )
+    assert response.status_code == 400
+    assert response.json()["error"] == MESSAGE
+
+
+def test_compare_export_button_markup_and_wiring() -> None:
+    html = (TEMPLATES / "workspace.html").read_text(encoding="utf-8")
+    assert "data-compare-export" in html
+    assert "Экспорт в Excel" in html
+    script = (STATIC / "workspace-tools.js").read_text(encoding="utf-8")
+    assert "/api/workspace/compare.xlsx" in script
+    assert "data-compare-export" in script

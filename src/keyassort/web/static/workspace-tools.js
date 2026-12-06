@@ -662,18 +662,43 @@
     });
   }
 
+  var tipsTargetTabId = 0;
+
+  function renderTipsTargetTabs() {
+    var host = qs("[data-tips-target-tabs]");
+    if (!host) return;
+    host.textContent = "";
+    var data = state.tabs.clusters || {};
+    var tabs = data.tabs || [];
+    if (!Number(tipsTargetTabId)) tipsTargetTabId = Number(data.tabId) || 0;
+    tabs.forEach(function (item) {
+      var button = el("button", "ka-topics-engine", item.name || "Вкладка");
+      button.type = "button";
+      button.dataset.tipsTarget = String(item.id);
+      button.setAttribute("role", "tab");
+      var active = Number(item.id) === Number(tipsTargetTabId);
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-selected", active ? "true" : "false");
+      host.appendChild(button);
+    });
+  }
+
   function openTips(engine) {
     collectContext = { kind: "suggestions", engine: engine || state.engine };
     var title = qs("[data-tips-title]");
     if (title) {
       title.textContent = "Сбор поисковых подсказок " + engineText(collectContext.engine);
     }
+    tipsTargetTabId = Number(KA.currentTabId ? KA.currentTabId() : 0) || 0;
+    renderTipsTargetTabs();
     var area = qs("[data-tips-phrases]");
     if (area) {
       area.value = KA.selectedEntries("phrase").map(function (entry) {
         return entry.text;
       }).join("\n");
     }
+    var picker = qs("[data-tips-region-picker]");
+    if (picker) picker.hidden = true;
     var result = qs("[data-tips-result]");
     if (result) result.textContent = "";
     KA.openModal("tips");
@@ -691,8 +716,7 @@
     }
     var positions = tipsChecked("data-tips-position");
     var alphabets = tipsChecked("data-tips-alphabet");
-    var language = qs("[data-tips-language]").value.trim() ||
-      qs("[data-tips-settings-language]").value.trim();
+    var language = qs("[data-tips-language]").value;
     button.disabled = true;
     button.textContent = "Сбор…";
     result.textContent = "Сбор выполняется…";
@@ -703,11 +727,9 @@
           kind: "suggestions",
           text: phrases.join("\n"),
           engine: collectContext.engine,
-          region: qs("[data-tips-region]").value.trim(),
-          domain: qs("[data-tips-domain]").value,
+          region: qs("[data-tips-region-id]").value.trim() || "0",
           language: language,
-          device: qs("[data-tips-device]").value,
-          depth: parseInt(qs("[data-tips-depth]").value, 10) || 1,
+          depth: 1,
           tips_positions: positions.join(","),
           tips_alphabets: alphabets.join(","),
           tips_custom: qs("[data-tips-custom]").value,
@@ -716,20 +738,32 @@
       });
       var items = payload.suggestions || [];
       result.textContent = "";
+      var added = 0;
       if (items.length) {
+        var imported = await api("/api/workspace/import/text", {
+          method: "POST",
+          body: formData({
+            text: items.join("\n"),
+            tab_id: String(tipsTargetTabId || "")
+          })
+        });
+        added = Number(imported.added || 0);
         var list = el("ul", "");
         items.forEach(function (item) { list.appendChild(el("li", "", item)); });
         result.appendChild(list);
+        if (String(tipsTargetTabId) === String(KA.currentTabId())) {
+          await KA.loadTree("clusters", { silent: false });
+        }
       } else {
         result.textContent = "Подсказок не найдено.";
       }
-      setStatus("Подсказок получено: " + items.length);
+      setStatus("Подсказок получено: " + items.length + ", добавлено: " + added);
     } catch (err) {
       result.textContent = err.message;
       setStatus("Ошибка сбора: " + err.message, true);
     } finally {
       button.disabled = false;
-      button.textContent = "Собрать";
+      button.textContent = "Начать сбор";
     }
   }
 
@@ -2317,6 +2351,54 @@
         if (compareIds.length >= 2) runCompare(compareIds);
       });
     }
+    qsa("[data-compare-export]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        if (compareIds.length < 2) return;
+        var depthNode = qs("[data-compare-depth]");
+        var depth = depthNode ? parseInt(depthNode.value, 10) || 10 : 10;
+        var params = new URLSearchParams({
+          ids: compareIds.join(","),
+          top_n: String(depth),
+          sources: compareEngine
+        });
+        window.location.href = "/api/workspace/compare.xlsx?" + params.toString();
+      });
+    });
+    var tipsTargets = qs("[data-tips-target-tabs]");
+    if (tipsTargets) {
+      tipsTargets.addEventListener("click", function (event) {
+        var button = event.target.closest("[data-tips-target]");
+        if (!button) return;
+        tipsTargetTabId = Number(button.dataset.tipsTarget) || 0;
+        renderTipsTargetTabs();
+      });
+    }
+    qsa("[data-tips-region-open]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        var picker = qs("[data-tips-region-picker]");
+        if (picker) picker.hidden = !picker.hidden;
+      });
+    });
+    qsa("[data-tips-region-apply]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        var checked = qs('[data-tips-region-picker] input[type="radio"]:checked');
+        if (checked) {
+          var idNode = qs("[data-tips-region-id]");
+          if (idNode) idNode.value = checked.dataset.tipsRegionValue;
+          var nameNode = qs("[data-tips-region-name]");
+          if (nameNode) nameNode.textContent = checked.dataset.tipsRegionLabel || "—";
+        }
+        var picker = qs("[data-tips-region-picker]");
+        if (picker) picker.hidden = true;
+      });
+    });
+    qsa("[data-tips-alphabet]").forEach(function (input) {
+      if (input.dataset.tipsAlphabet !== "custom") return;
+      input.addEventListener("change", function () {
+        var row = qs(".ka-tips-custom-row");
+        if (row) row.hidden = !input.checked;
+      });
+    });
     qsa('input[name="columns-pane"]').forEach(function (input) {
       input.addEventListener("change", function () {
         if (!input.checked) return;

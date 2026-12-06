@@ -2725,7 +2725,13 @@ class KapProject:
             result = self.add_phrases(group_id, phrases)
             return int(result["added"])
 
-    def add_left_phrases(self, texts: Iterable[str], *, clear: bool = False) -> dict[str, Any]:
+    def add_left_phrases(
+        self,
+        texts: Iterable[str],
+        *,
+        clear: bool = False,
+        tab_id: int | None = None,
+    ) -> dict[str, Any]:
         """Import phrases into the left pane (unclustered bucket).
 
         The reference ``Файл → Импорт → Список фраз`` writes only ``Phrases``
@@ -2733,10 +2739,14 @@ class KapProject:
         ``idTab = 1``, ``SortOrder`` 1..N and no ``ResTable`` leaf
         (``oracle-filled.kap``, 3 imported phrases).
 
+        ``tab_id`` выбирает левую вкладку-получатель (оракул спрашивает её
+        в «Сбор подсказок»); по умолчанию первая вкладка проекта.
+
         Args:
             texts: Phrase lines; blank lines are ignored.
             clear: Delete every phrase of the active left tab first (the
                 oracle's «Да» answer in the pre-import prompt).
+            tab_id: Target clusters tab; must exist and be a left tab.
 
         Returns:
             ``{"added": n, "added_row_ids": [...], "skipped": n,
@@ -2744,6 +2754,14 @@ class KapProject:
         """
         with self._lock:
             conn = self._require_write()
+            target_tab = int(tab_id or 1)
+            tab_row = conn.execute(
+                "SELECT TypeTab FROM Tabs WHERE id = ?", (target_tab,)
+            ).fetchone()
+            if tab_row is None:
+                raise KapError(f"tab {target_tab} not found")
+            if int(tab_row[0]) != TAB_TYPE_CLUSTERS:
+                raise KapError(f"tab {target_tab} is not a clusters tab")
             existing = {
                 crypto.decrypt_cached(str(row[0]))
                 for row in conn.execute("SELECT Phrase FROM Phrases")
@@ -2755,7 +2773,7 @@ class KapProject:
                     ids = [
                         int(row[0])
                         for row in conn.execute(
-                            "SELECT Id FROM Phrases WHERE idTab = 1"
+                            "SELECT Id FROM Phrases WHERE idTab = ?", (target_tab,)
                         ).fetchall()
                     ]
                     self._purge_phrases(ids)
@@ -2781,7 +2799,8 @@ class KapProject:
                         int(
                             conn.execute(
                                 "SELECT COALESCE(MAX(SortOrder), 0) FROM Phrases "
-                                "WHERE Cluster = 0"
+                                "WHERE Cluster = 0 AND idTab = ?",
+                                (target_tab,),
                             ).fetchone()[0]
                         )
                         + 1
@@ -2789,8 +2808,8 @@ class KapProject:
                     conn.execute(
                         "INSERT INTO Phrases (Id, Phrase, Cluster, Visible, Marker, "
                         "BackColor, Disabled, idTab, SortOrder) "
-                        "VALUES (?, ?, 0, 1, 0, -1, 0, 1, ?)",
-                        (next_id, encrypted, sort_order),
+                        "VALUES (?, ?, 0, 1, 0, -1, 0, ?, ?)",
+                        (next_id, encrypted, target_tab, sort_order),
                     )
                     conn.execute(
                         "INSERT INTO ParValueImp (ID, Phrase) VALUES (?, ?)",

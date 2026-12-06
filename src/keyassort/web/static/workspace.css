@@ -1042,3 +1042,63 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
 .ka-topics-table td.ka-topics-num { text-align: right; font-variant-numeric: tabular-nums; }
 .ka-topics-table a { color: #0a58a5; }
 .ka-export-count { color: #2b6f47; font-weight: 600; }
+
+/* «Сбор поисковых подсказок» — раскладка оракула (docs 3-11-2). */
+.ka-dialog-tips { width: min(880px, 94vw); }
+.ka-tips-tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 1px;
+  border-bottom: 1px solid #a8a8a8;
+  margin-bottom: 10px;
+  overflow-x: auto;
+}
+.ka-tips-region-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.ka-tips-region-row .ka-inline { flex-direction: row; align-items: center; gap: 6px; }
+.ka-tips-region-name { flex: 1; color: #222; font-size: 12px; }
+.ka-btn-dark {
+  background: #3c3c3c;
+  border-color: #2a2a2a;
+  color: #f5f5f5;
+}
+.ka-btn-dark:hover { background: #4a4a4a; }
+.ka-tips-options {
+  display: grid;
+  grid-template-columns: 38% 1fr;
+  gap: 10px 18px;
+  margin-bottom: 8px;
+}
+.ka-tips-fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.ka-tips-fieldset legend { padding: 0 0 3px; color: #333; font-size: 12px; }
+.ka-tips-fieldset .ka-check { display: flex; margin: 1px 0; }
+.ka-tips-alphabets {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1px 14px;
+}
+.ka-tips-lang { flex-direction: row; align-items: center; gap: 6px; margin-top: 10px; }
+.ka-tips-custom-row { flex-direction: row; align-items: center; gap: 6px; margin-top: 4px; }
+.ka-tips-custom-row[hidden] { display: none; }
+.ka-tips-phrases {
+  width: 100%;
+  min-height: 210px;
+  padding: 6px;
+  border: 1px solid #7a7a7a;
+  border-radius: 0;
+  background: #fff;
+  color: #1b1b1b;
+  font: inherit;
+  font-size: 12px;
+  resize: vertical;
+}
+.ka-tips-phrases::placeholder { color: #9a9a9a; }

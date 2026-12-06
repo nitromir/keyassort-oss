@@ -348,3 +348,16 @@ def test_import_positions_only_for_right_pane_phrases(project: KapProject) -> No
         for row in project.connection.execute("SELECT DISTINCT Date FROM Positions")
     }
     assert dates == {"2023-05-05"}
+
+
+def test_import_text_rejects_right_tab_as_target(
+    client: TestClient, kap_path: Path
+) -> None:
+    """Подсказки добавляются только в левую вкладку: правая — ошибка 400."""
+    response = client.post(
+        "/api/workspace/import/text",
+        data={"text": "подсказка вправо", "tab_id": "2"},
+    )
+    assert response.status_code == 400
+    assert "not a clusters tab" in response.json()["error"]
+    assert not _phrase_row(kap_path, "подсказка вправо")

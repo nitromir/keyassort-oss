@@ -842,6 +842,7 @@
         <div class="ka-compare-grid" data-compare-grid></div>
       </div>
       <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-compare-export>Экспорт в Excel</button>
         <button type="button" class="ka-btn" data-close>Закрыть</button>
       </div>
     </div>
@@ -1072,71 +1073,62 @@
   </div>
 
   <div class="ka-overlay" data-modal="tips" hidden>
-    <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-tips-title">
+    <div class="ka-dialog ka-dialog-tips" role="dialog" aria-modal="true" aria-labelledby="ka-tips-title">
       <div class="ka-dialog-head"><span id="ka-tips-title" data-tips-title>Сбор поисковых подсказок Google</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
-      <div class="ka-settings">
-        <nav class="ka-settings-nav" data-tips-nav>
-          <button type="button" class="active" data-tips-tab="general">Общие</button>
-          <button type="button" data-tips-tab="region">Регион</button>
-          <button type="button" data-tips-tab="settings">Настройки</button>
-        </nav>
-        <div class="ka-settings-body">
-          <section data-tips-panel="general">
-            <fieldset>
-              <legend>Варианты перебора</legend>
-              <label class="ka-check"><input type="checkbox" data-tips-position="start"> в начале</label>
-              <label class="ka-check"><input type="checkbox" data-tips-position="space_end"> с пробелом в конце</label>
-              <label class="ka-check"><input type="checkbox" data-tips-position="no_space_end"> без пробела в конце</label>
-              <label class="ka-check"><input type="checkbox" data-tips-position="inside"> внутри фразы</label>
-            </fieldset>
-            <fieldset>
-              <legend>Использование перебора</legend>
-              <label class="ka-check"><input type="checkbox" data-tips-alphabet="digits"> Цифры</label>
-              <label class="ka-check"><input type="checkbox" data-tips-alphabet="latin"> Латиница</label>
-              <label class="ka-check"><input type="checkbox" data-tips-alphabet="cyrillic"> Кириллица</label>
-              <label class="ka-check"><input type="checkbox" data-tips-alphabet="custom"> Свой набор</label>
-            </fieldset>
-            <label>Свой набор <input type="text" data-tips-custom placeholder="Например: .,-"></label>
-            <label>Язык <input type="text" data-tips-language placeholder="ru"></label>
-            <label>Фразы <textarea data-tips-phrases rows="6" placeholder="По одной фразе в строке"></textarea></label>
-          </section>
-          <section data-tips-panel="region" hidden>
-            <label>Регион <input type="text" data-tips-region value="-1"></label>
-            <p class="ka-hint">Код региона XMLRiver; -1 — все регионы.</p>
-          </section>
-          <section data-tips-panel="settings" hidden>
-            <label>Доменная зона google.
-              <select data-tips-domain>
-                <option value="com" selected>.com</option>
-                <option value="ru">.ru</option>
-                <option value="co.uk">.co.uk</option>
-                <option value="de">.de</option>
-                <option value="fr">.fr</option>
-              </select>
-            </label>
-            <label>Язык
-              <select data-tips-settings-language>
-                <option value="ru" selected>ru</option>
-                <option value="en">en</option>
-                <option value="de">de</option>
-                <option value="fr">fr</option>
-              </select>
-            </label>
-            <label>Глубина парсинга <input type="number" min="1" max="3" data-tips-depth value="1"></label>
-            <label>Устройство
-              <select data-tips-device>
-                <option value="desktop" selected>desktop</option>
-                <option value="mobile">mobile</option>
-                <option value="tablet">tablet</option>
-              </select>
-            </label>
-          </section>
-          <div class="ka-collect-result" data-tips-result></div>
+      <div class="ka-dialog-body">
+        <div class="ka-tips-tabs" data-tips-target-tabs role="tablist" aria-label="Вкладка для добавления подсказок"></div>
+        <div class="ka-tips-region-row">
+          <label class="ka-inline">ID региона
+            <input type="number" data-tips-region-id class="ka-num-sm" value="0">
+          </label>
+          <button type="button" class="ka-btn ka-btn-dark" data-tips-region-open>Регион</button>
+          <span class="ka-tips-region-name">Регион: <span data-tips-region-name>—</span></span>
         </div>
+        <div class="ka-tips-options">
+          <fieldset class="ka-tips-fieldset">
+            <legend>Варианты переборов:</legend>
+            <label class="ka-check"><input type="checkbox" data-tips-position="space_end"> Перебор с пробелом в конце</label>
+            <label class="ka-check"><input type="checkbox" data-tips-position="no_space_end"> Перебор без пробела в конце</label>
+            <label class="ka-check"><input type="checkbox" data-tips-position="start_space"> Перебор в начале фразы с пробелом</label>
+            <label class="ka-check"><input type="checkbox" data-tips-position="start_nospace"> Перебор в начале фразы без пробела</label>
+          </fieldset>
+          <fieldset class="ka-tips-fieldset">
+            <legend>Использование переборов:</legend>
+            <div class="ka-tips-alphabets">
+              <label class="ka-check"><input type="checkbox" data-tips-alphabet="cyrillic"> Кириллица</label>
+              <label class="ka-check"><input type="checkbox" data-tips-alphabet="latin"> Латиница</label>
+              <label class="ka-check"><input type="checkbox" data-tips-alphabet="digits"> Цифры</label>
+              <label class="ka-check"><input type="checkbox" data-tips-alphabet="custom"> Свой набор:</label>
+            </div>
+            <label class="ka-inline ka-tips-lang">Язык:
+              <select data-tips-language>
+                <option value="ru" selected>Russian</option>
+                <option value="en">English</option>
+                <option value="de">German</option>
+                <option value="fr">French</option>
+              </select>
+            </label>
+            <label class="ka-inline ka-tips-custom-row" hidden>Свой набор:
+              <input type="text" data-tips-custom>
+            </label>
+          </fieldset>
+        </div>
+        <div data-tips-region-picker hidden>
+          <div class="ka-region-list">
+            <label><input type="radio" name="tips-region" data-tips-region-value="0" data-tips-region-label="Все регионы"> Все регионы</label>
+            <label><input type="radio" name="tips-region" data-tips-region-value="213" data-tips-region-label="Moscow,Moscow,Russia"> Moscow, Moscow, Russia</label>
+            <label><input type="radio" name="tips-region" data-tips-region-value="2" data-tips-region-label="Saint Petersburg,Saint Petersburg,Russia"> Saint Petersburg, Saint Petersburg, Russia</label>
+            <label><input type="radio" name="tips-region" data-tips-region-value="65" data-tips-region-label="Novosibirsk,Novosibirsk,Russia"> Novosibirsk, Novosibirsk, Russia</label>
+            <label><input type="radio" name="tips-region" data-tips-region-value="54" data-tips-region-label="Yekaterinburg,Yekaterinburg,Russia"> Yekaterinburg, Yekaterinburg, Russia</label>
+            <label><input type="radio" name="tips-region" data-tips-region-value="43" data-tips-region-label="Kazan,Kazan,Russia"> Kazan, Kazan, Russia</label>
+          </div>
+          <button type="button" class="ka-btn" data-tips-region-apply>Выбрать</button>
+        </div>
+        <textarea class="ka-tips-phrases" data-tips-phrases rows="11" placeholder="Для группировки вводите фразы в формате: Группа:фраза.&#10;Пример:&#10;Группа1:фраза1&#10;Группа1:фраза2&#10;Группа2:фраза3&#10;&#10;Все фразы будут собраны в корень вкладки при формате:&#10;Фраза1&#10;Фраза2&#10;Фраза3"></textarea>
+        <div class="ka-collect-result" data-tips-result></div>
       </div>
       <div class="ka-dialog-foot">
-        <button type="button" class="ka-btn" data-close>Закрыть</button>
-        <button type="button" class="ka-btn ka-btn-primary" data-confirm="tips">Собрать</button>
+        <button type="button" class="ka-btn ka-btn-dark" data-confirm="tips">Начать сбор</button>
       </div>
     </div>
   </div>

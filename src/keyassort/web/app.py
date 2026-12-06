@@ -2061,7 +2061,8 @@ def _column_settings(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
     """
     try:
         rows = conn.execute(
-            "SELECT NameIn, ColumnType, ParamType, GrOper FROM ColumnsSettings"
+            "SELECT NameIn, ColumnType, ParamType, GrOper, ParamNameNew, ParamName "
+            "FROM ColumnsSettings"
         ).fetchall()
     except sqlite3.Error:
         return {}
@@ -2070,6 +2071,9 @@ def _column_settings(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
             "column_type": int(row[1] or 0),
             "param_type": str(row[2] or ""),
             "operation": str(row[3] or "").strip().lower(),
+            # Оракул рисует в шапке ParamNameNew проекта (например `ws`),
+            # а не фиксированную английскую подпись.
+            "param_name": str(row[4] or row[5] or "").strip(),
         }
         for row in rows
     }
@@ -2151,7 +2155,7 @@ def _workspace_columns(conn: sqlite3.Connection, tab_id: int | None) -> list[dic
         columns.append(
             {
                 "key": key,
-                "label": COLUMN_LABELS[key],
+                "label": meta.get("param_name") or COLUMN_LABELS[key],
                 "visible": bool(visible),
                 "position": int(position),
                 "aggregate": metric and meta.get("param_type") == "числовое",
@@ -2178,6 +2182,11 @@ def _workspace_columns(conn: sqlite3.Connection, tab_id: int | None) -> list[dic
                 "param_type": "числовое",
                 "position_column": True,
                 "target_url": str(row.get("URL") or ""),
+                # Сырые поля профиля: короткий заголовок сетки оракула —
+                # `G(Moscow)`/`Y(Москва)`, регион берётся из каталога движка.
+                "parsing_type": int(row.get("ParsingType") or 0),
+                "region_id": int(row.get("RegionId") or 0),
+                "device": int(row.get("Device") or 0),
             }
         )
     order = {key: index for index, key in enumerate(_managed_column_keys(conn))}

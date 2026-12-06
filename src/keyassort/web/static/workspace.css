@@ -1155,6 +1155,9 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
 }
 .ka-columns-list label { display: flex; flex-direction: row; align-items: center; gap: 7px; padding: 2px 4px; }
 .ka-columns-list label:hover { background: #eef6f1; }
+/* Оракул: системные столбцы — сплошной розовый блок. */
+.ka-columns-list label.ka-columns-system { background: #f7c6c7; }
+.ka-columns-list label.ka-columns-system:hover { background: #f3b6b7; }
 .ka-settings { display: grid; grid-template-columns: 170px 1fr; min-height: 380px; }
 .ka-settings-nav {
   display: flex;

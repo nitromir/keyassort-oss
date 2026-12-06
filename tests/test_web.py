@@ -1918,6 +1918,20 @@ def test_workspace_columns_roundtrip(client: TestClient, project_path: Path) -> 
     assert bad.status_code == 400
 
 
+def test_workspace_columns_use_project_param_names(
+    client: TestClient, project_path: Path
+) -> None:
+    """Шапка берёт ParamNameNew проекта: оракул показывает `ws`, не словарь."""
+    with KapProject(str(project_path), readonly=False) as project:
+        project.connection.execute(
+            "UPDATE ColumnsSettings SET ParamNameNew = 'ws' WHERE NameIn = 'P_N1'"
+        )
+        project.connection.commit()
+    payload = client.get("/api/workspace/columns", params={"tab": "results"}).json()
+    column = next(item for item in payload["columns"] if item["key"] == "P_N1")
+    assert column["label"] == "ws"
+
+
 def test_workspace_create_position_column(client: TestClient, project_path: Path) -> None:
     """The manager's «Добавить столбец» registers a configured position column."""
     payload = client.get("/api/workspace/columns", params={"tab": "results"}).json()
@@ -1975,6 +1989,10 @@ def test_workspace_create_position_column(client: TestClient, project_path: Path
     assert dynamic["label"] == body["label"]
     assert dynamic["position_column"] is True
     assert dynamic["target_url"] == "https://bozz.one"
+    # Сетка строит короткий `G(...)` по движку и региону (каталог в JS).
+    assert dynamic["parsing_type"] == 0
+    assert dynamic["region_id"] == 213
+    assert dynamic["device"] == 0
 
     saved = client.post(
         "/api/workspace/columns",
@@ -3040,6 +3058,22 @@ def test_workspace_columns_manager_matches_oracle_layout(client: TestClient) -> 
     assert "function savePositionColumn" in tools
     assert "function applyPickedRegion" in tools
     assert "создайте столбец через «Вид → Управление столбцами»" in tools
+    # Заголовок сетки — короткий `G(Moscow)`/`Y(Москва)`, не полная подпись.
+    assert "function positionShortLabel" in tools
+    assert "KA.positionShortLabel = positionShortLabel" in tools
+    # ILSpy DevicesYandexXMLEnum: desktop/mobile, без tablet.
+    assert "function syncPositionDevices" in tools
+    assert 'positionSource() === "yandex_xml"' in tools
+    # Розовый блок системных столбцов как в «Управлении столбцами» оракула.
+    assert "ka-columns-system" in tools
+    # Каталог Google: строки дерева регионов со скриншота S4.
+    assert '{ id: 2660, name: "Anguilla" }' in tools
+    assert '{ id: 2032, name: "Argentina" }' in tools
+    assert '{ id: 2070, name: "Bosnia and Herzegovina" }' in tools
+    css = (
+        PROJECT_ROOT / "src" / "keyassort" / "web" / "static" / "workspace.css"
+    ).read_text(encoding="utf-8")
+    assert ".ka-columns-list label.ka-columns-system" in css
 
     assert "data-advanced-positions" in body
     assert "Расширенный режим столбцов позиций" in body
@@ -3049,6 +3083,10 @@ def test_workspace_columns_manager_matches_oracle_layout(client: TestClient) -> 
     assert "function applyAdvancedPositionMode" in workspace_js
     assert "function historyPositionCell" in workspace_js
     assert "position_dates" in workspace_js
+    assert "KA.positionShortLabel" in workspace_js
+    assert "Собрано данных по " in workspace_js
+    # Даты расширенного режима — `01.09.2022` с точками.
+    assert 'parts[2] + "." + parts[1] + "." + parts[0]' in workspace_js
 
 
 def test_workspace_save_as_downloads_project_copy(

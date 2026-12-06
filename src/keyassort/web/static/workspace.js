@@ -398,9 +398,18 @@
     visible.forEach(function (col) {
       // Живой оракул: Σ и воронка есть на метрических столбцах ОБЕИХ
       // панелей (проверено на скриншоте главного окна 3.2.5).
+      // Заголовок профиля позиций — короткий `G(Moscow)`/`Y(Москва)`;
+      // полная подпись остаётся в менеджере столбцов и меню режима.
+      var label = col.label;
+      if (col.position_column && KA.positionShortLabel) {
+        label = KA.positionShortLabel(col);
+      }
       keys.push({
         key: col.key,
-        label: col.label,
+        label: label,
+        full_label: col.label,
+        parsing_type: col.parsing_type,
+        region_id: col.region_id,
         aggregate: !!col.aggregate,
         filterable: !!col.filterable,
         operation: col.operation || "",
@@ -646,7 +655,8 @@
     var dates = data.positionDates || [];
     data.columns = dates.map(function (date, index) {
       var parts = String(date).split("-");
-      var label = parts.length === 3 ? parts[2] + "-" + parts[1] + "-" + parts[0] : date;
+      // Оракул 3.2.5: даты расширенного режима — `01.09.2022`, точки.
+      var label = parts.length === 3 ? parts[2] + "." + parts[1] + "." + parts[0] : date;
       return {
         key: "HIST_" + date,
         label: label,
@@ -1118,7 +1128,9 @@
       status.textContent = "Фраз/групп: " + fmt(stats.phrases || 0) + "/" + fmt(stats.groups || 0);
     }
     if (collected) {
-      collected.textContent = "Собрано данных: " + fmt(pair.collected) + " из " + fmt(pair.phrases);
+      // Оракул 3.1/3.2: «Собрано данных по Yandex: 0 из 15» — движок в подписи.
+      collected.textContent = "Собрано данных по " + engineLabel(state.engine) +
+        ": " + fmt(pair.collected) + " из " + fmt(pair.phrases);
     }
     if (progress) {
       var percent = pair.phrases ? Math.round(pair.collected * 100 / pair.phrases) : 0;

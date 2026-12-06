@@ -223,6 +223,12 @@
 
   var columnsPane = "clusters";
 
+  // Оракул 3.x: розовая плашка в «Управлении столбцами» — системные столбцы.
+  var SYSTEM_COLUMN_KEYS = [
+    "CountItems", "Comment", "GeoMatchesYandex", "GeoMatchesGoogle",
+    "CntMainPage", "RelevantPage"
+  ];
+
   function fillColumnTabs() {
     var select = qs("[data-columns-tab]");
     if (!select) return;
@@ -247,6 +253,11 @@
       );
       (payload.columns || []).forEach(function (column) {
         var label = el("label", "");
+        // Оракул: системные столбцы подсвечены розовым блоком в менеджере
+        // (кол-во, URL/Комментарий, Я-Geo, G-Geo, Гл-х, Релевантная).
+        if (SYSTEM_COLUMN_KEYS.indexOf(column.key) !== -1) {
+          label.classList.add("ka-columns-system");
+        }
         var input = document.createElement("input");
         input.type = "checkbox";
         input.checked = !!column.visible;
@@ -262,20 +273,36 @@
 
   /* --- создание колонки сбора позиций --------------------------------- */
 
-  // Google geotarget ids are not Yandex region ids.  The control values from
-  // S4 (Afghanistan 2004 … Botswana 2072) and Moscow 1011969 from S6 are
-  // confirmed; the rest of the directory is deliberately not invented.
+  // Google geotarget ids are not Yandex region ids.  Values from the oracle
+  // region tree screenshot (Afghanistan 2004 … Botswana 2072) are confirmed;
+  // the rest of the directory is deliberately not invented.
   var googleRegions = [
     { id: 2004, name: "Afghanistan" },
     { id: 2008, name: "Albania" },
     { id: 2012, name: "Algeria" },
     { id: 2016, name: "American Samoa" },
     { id: 2020, name: "Andorra" },
+    { id: 2024, name: "Angola" },
+    { id: 2660, name: "Anguilla" },
+    { id: 2010, name: "Antarctica" },
+    { id: 2028, name: "Antigua and Barbuda" },
+    { id: 2032, name: "Argentina" },
+    { id: 2051, name: "Armenia" },
+    { id: 2533, name: "Aruba" },
     { id: 2036, name: "Australia" },
     { id: 2040, name: "Austria" },
+    { id: 2031, name: "Azerbaijan" },
+    { id: 2048, name: "Bahrain" },
     { id: 2050, name: "Bangladesh" },
+    { id: 2052, name: "Barbados" },
     { id: 2112, name: "Belarus" },
     { id: 2056, name: "Belgium" },
+    { id: 2084, name: "Belize" },
+    { id: 2204, name: "Benin" },
+    { id: 2060, name: "Bermuda" },
+    { id: 2064, name: "Bhutan" },
+    { id: 2068, name: "Bolivia" },
+    { id: 2070, name: "Bosnia and Herzegovina" },
     { id: 2072, name: "Botswana" },
     {
       id: 2643,
@@ -375,10 +402,54 @@
     return found ? found.name : (Number(id) ? "ID " + id : "—");
   }
 
+  // Оракул 3.2.5: заголовок столбца позиций короткий — `G(Moscow)` для
+  // Google, `Y(Москва)` для Yandex.  Без региона — `G()`/`Y()`, как
+  // ParamName в БД после создания колонки.
+  function positionShortLabel(column) {
+    var parsing = Number(column && column.parsing_type);
+    if (parsing !== 1 && parsing !== 2) parsing = 0;
+    var catalog = parsing === 0 ? googleRegions : yandexRegions;
+    var found = findRegion(catalog, column && column.region_id);
+    return (parsing === 0 ? "G" : "Y") + "(" + (found ? found.name : "") + ")";
+  }
+
+  KA.positionShortLabel = positionShortLabel;
+  // workspace.js мог отрисовать шапку до загрузки этого файла; перерисовываем,
+  // чтобы короткие подписи применились и при мгновенном ответе из кеша.
+  if (KA.renderHead) {
+    KA.renderHead("clusters");
+    KA.renderHead("results");
+  }
+
   function resetRegionSelection() {
     qs("[data-position-region-id]").value = "0";
     qs("[data-position-region-name]").textContent = "—";
     pickedRegion = { id: 0, name: "" };
+  }
+
+  // ILSpy: DevicesYandexXMLEnum = { desktop = 0, mobile = 2 } — у Yandex XML
+  // нет tablet; Google и живой Yandex — desktop/tablet/mobile.
+  function syncPositionDevices() {
+    var select = qs("[data-position-device]");
+    if (!select) return;
+    var xml = positionSource() === "yandex_xml";
+    var devices = xml
+      ? [{ value: "0", label: "desktop" }, { value: "2", label: "mobile" }]
+      : [
+        { value: "0", label: "desktop" },
+        { value: "1", label: "tablet" },
+        { value: "2", label: "mobile" }
+      ];
+    var current = select.value;
+    select.textContent = "";
+    devices.forEach(function (device) {
+      var option = el("option", "", device.label);
+      option.value = device.value;
+      select.appendChild(option);
+    });
+    select.value = devices.some(function (device) {
+      return device.value === current;
+    }) ? current : "0";
   }
 
   function resetPositionColumnDialog() {
@@ -389,6 +460,7 @@
     qs("[data-position-top]").value = "20";
     qs("[data-position-domain]").value = ".com";
     qs("[data-position-language]").value = "-";
+    syncPositionDevices();
     qs("[data-position-device]").value = "0";
     qs("[data-position-result]").textContent = "";
     expandedRegionCountries = {};
@@ -2792,6 +2864,7 @@
         // Google geotarget ids and Yandex region ids share no code space.
         resetRegionSelection();
         expandedRegionCountries = {};
+        syncPositionDevices();
       });
     });
     qsa("[data-position-legend]").forEach(function (button) {

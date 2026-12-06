@@ -254,3 +254,7 @@ def test_popup_markup_and_row_icon_wiring() -> None:
     assert '"/api/workspace/row-tops?"' in script
     assert "'[data-action=\"topics\"]'" in script
     assert "navigator.clipboard.writeText" in script
+    # Оракул: в группе только URL и «Кол-во фраз», счётчик слева от URL.
+    assert 'metricLabel = grouped ? "Кол-во фраз" : "Позиция"' in script
+    assert '[metricLabel, "URL"]' in script
+    assert "ka-row-tops-table" in script

@@ -177,8 +177,20 @@
             <span>Ключевые фразы</span>
           </button>
           <div class="ka-flyout" role="menu">
-            <button type="button" role="menuitem" data-action="collect" data-kind="suggestions">Сбор подсказок</button>
-            <button type="button" role="menuitem" data-action="collect" data-kind="questions">Сбор похожих вопросов</button>
+            <div class="ka-flyout-sub">
+              <button type="button" role="menuitem" aria-haspopup="true">Сбор подсказок ▸</button>
+              <div class="ka-flyout ka-flyout-nested" role="menu">
+                <button type="button" role="menuitem" data-action="collect" data-kind="suggestions" data-engine="google">Google</button>
+                <button type="button" role="menuitem" data-action="collect" data-kind="suggestions" data-engine="yandex">Яндекс</button>
+              </div>
+            </div>
+            <div class="ka-flyout-sub">
+              <button type="button" role="menuitem" aria-haspopup="true">Сбор похожих вопросов ▸</button>
+              <div class="ka-flyout ka-flyout-nested" role="menu">
+                <button type="button" role="menuitem" data-action="collect" data-kind="questions" data-engine="google">Google</button>
+                <button type="button" role="menuitem" data-action="collect" data-kind="questions" data-engine="yandex">Яндекс</button>
+              </div>
+            </div>
             <button type="button" role="menuitem" data-action="collect" data-kind="wordstat">Сбор фраз WS</button>
           </div>
         </div>
@@ -1204,7 +1216,7 @@
               <label class="ka-check"><input type="checkbox" data-tips-alphabet="cyrillic"> Кириллица</label>
               <label class="ka-check"><input type="checkbox" data-tips-alphabet="latin"> Латиница</label>
               <label class="ka-check"><input type="checkbox" data-tips-alphabet="digits"> Цифры</label>
-              <label class="ka-check"><input type="checkbox" data-tips-alphabet="custom"> Свой набор:</label>
+              <label class="ka-check ka-tips-custom-row"><input type="checkbox" data-tips-alphabet="custom"> Свой набор: <input type="text" data-tips-custom hidden></label>
             </div>
             <label class="ka-inline ka-tips-lang">Язык:
               <select data-tips-language>
@@ -1213,9 +1225,6 @@
                 <option value="de">German</option>
                 <option value="fr">French</option>
               </select>
-            </label>
-            <label class="ka-inline ka-tips-custom-row" hidden>Свой набор:
-              <input type="text" data-tips-custom>
             </label>
           </fieldset>
         </div>

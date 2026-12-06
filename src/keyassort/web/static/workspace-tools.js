@@ -2399,8 +2399,8 @@
     qsa("[data-tips-alphabet]").forEach(function (input) {
       if (input.dataset.tipsAlphabet !== "custom") return;
       input.addEventListener("change", function () {
-        var row = qs(".ka-tips-custom-row");
-        if (row) row.hidden = !input.checked;
+        var field = qs("[data-tips-custom]");
+        if (field) field.hidden = !input.checked;
       });
     });
     qsa('input[name="columns-pane"]').forEach(function (input) {

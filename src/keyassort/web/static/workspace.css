@@ -1088,7 +1088,8 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
 }
 .ka-tips-lang { flex-direction: row; align-items: center; gap: 6px; margin-top: 10px; }
 .ka-tips-custom-row { flex-direction: row; align-items: center; gap: 6px; margin-top: 4px; }
-.ka-tips-custom-row[hidden] { display: none; }
+.ka-tips-custom-row input[data-tips-custom] { height: 20px; width: 110px; }
+.ka-tips-custom-row input[hidden] { display: none; }
 .ka-tips-phrases {
   width: 100%;
   min-height: 210px;
@@ -1192,3 +1193,18 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
 .ka-dialog-settings { width: min(980px, 96vw); }
 .ka-dialog-settings .ka-settings { min-height: 460px; }
 .ka-dialog-settings .ka-settings-body { min-height: 440px; }
+
+/* Вложенное меню ленты: «Сбор подсказок ▸ Google/Яндекс». */
+.ka-flyout-sub { position: relative; }
+.ka-flyout-sub > .ka-flyout-nested {
+  top: 0;
+  left: 100%;
+  margin-left: -2px;
+  min-width: 150px;
+  display: none;
+}
+.ka-flyout-sub:hover > .ka-flyout-nested,
+.ka-flyout-sub:focus-within > .ka-flyout-nested { display: block; }
+.ka-flyout-host.open .ka-flyout-sub > .ka-flyout-nested { display: none; }
+.ka-flyout-host.open .ka-flyout-sub:hover > .ka-flyout-nested { display: block; }
+.ka-flyout .ka-flyout-sub > button { width: 100%; }

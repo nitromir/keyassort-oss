@@ -1823,10 +1823,13 @@ class TaskWorker:
             AuthoringError,
             BatchError,
             BudgetError,
+            ContentError,
             LLMError,
             LLMProfileError,
             OSError,
             RuntimeError,
+            TypeError,
+            ValueError,
         ) as exc:
             with _TASK_LOCK:
                 current = _read_json(path)

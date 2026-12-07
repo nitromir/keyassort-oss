@@ -93,6 +93,21 @@ def _json_object(text: str, stage: str) -> dict[str, Any]:
     return payload
 
 
+def _truth(value: Any) -> bool:
+    """A model may answer a boolean as text; never coerce arbitrary text to true."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "y")
+    return False
+
+
+def _integer(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("boolean is not an integer")
+    return int(value)
+
+
 def _chunks(text: str, limit: int = CHUNK_CHARS) -> list[dict[str, Any]]:
     chunks: list[dict[str, Any]] = []
     start = 0
@@ -185,6 +200,18 @@ class AuthoringPipeline:
             raise AuthoringError("authoring checkpoint belongs to another task")
         if state.get("inputSnapshotId") != self.snapshot_id:
             raise AuthoringError("authoring checkpoint belongs to another snapshot")
+        if str(state.get("promptVersion") or "") != self.prompt_version:
+            # A prompt change must not silently reuse earlier acceptances.
+            state["checkpoints"] = {}
+            state["evidence"] = []
+            state["assessments"] = {}
+            state["outline"] = None
+            state["map"] = None
+            state["briefSha256"] = None
+            state["sections"] = {}
+            state["draft"] = None
+            state["selfCheck"] = None
+            state["promptVersion"] = self.prompt_version
         return state
 
     def _save(self) -> None:
@@ -196,6 +223,15 @@ class AuthoringPipeline:
             return path.read_text(encoding="utf-8")
         except OSError as exc:
             raise AuthoringError(f"retained body is unreadable: {source_id}") from exc
+
+    def _output_limit(self, desired: int) -> int:
+        """Never ask for more than the pinned profile allows."""
+        profile = getattr(self.transport, "profile", None)
+        ceiling = getattr(profile, "max_output_tokens", None)
+        value = max(1, int(desired))
+        if isinstance(ceiling, int) and ceiling > 0:
+            return min(value, ceiling)
+        return value
 
     def _call(
         self,
@@ -261,6 +297,13 @@ class AuthoringPipeline:
             }
             if checkpoint.get("bodySha256") not in (None, body_digest):
                 accepted = {}
+                # Old quotes no longer resolve in the new body.
+                self.state["evidence"] = [
+                    item
+                    for item in evidence
+                    if item.get("sourceVersionId") != source_id
+                ]
+                evidence = self.state["evidence"]
             for chunk in chunks:
                 previous = accepted.get(chunk["index"])
                 if previous and previous.get("sha256") == chunk["sha256"]:
@@ -288,7 +331,7 @@ class AuthoringPipeline:
                     raise AuthoringError("reading response has no assessment")
                 if not isinstance(assessment.get("language"), str):
                     raise AuthoringError("assessment has no language")
-                assessment["comparable"] = bool(assessment.get("comparable"))
+                assessment["comparable"] = _truth(assessment.get("comparable"))
                 self.state["assessments"][source_id] = assessment
                 for item in payload.get("evidence") or []:
                     if not isinstance(item, dict):
@@ -427,7 +470,11 @@ class AuthoringPipeline:
                 raise AuthoringError("outline section must be an object")
             section_id = str(item.get("sectionId") or "")
             heading = str(item.get("heading") or "").strip()
-            if not section_id or not heading or int(item.get("level") or 2) not in (2, 3):
+            if (
+                not section_id
+                or not heading
+                or _integer(item.get("level") or 2) not in (2, 3)
+            ):
                 raise AuthoringError("outline section is missing identity/heading")
             if section_id in section_ids:
                 raise AuthoringError("outline section ids must be unique")
@@ -436,30 +483,38 @@ class AuthoringPipeline:
                 isinstance(key, str) and key.strip() for key in item.get("keys")
             ):
                 raise AuthoringError("outline section keys are invalid")
-            if int(item.get("targetWords") or 0) <= 0:
+            if _integer(item.get("targetWords") or 0) <= 0:
                 raise AuthoringError("outline section has no target length")
             for evidence_id in item.get("evidenceIds") or []:
                 if evidence_id not in {
                     item["evidenceId"] for item in self.state.get("evidence") or []
                 }:
                     raise AuthoringError("outline references unknown evidence")
-        master_ids = {int(value) for value in self.snapshot.get("masterPhraseIds") or []}
+        master_ids = {
+            _integer(value) for value in self.snapshot.get("masterPhraseIds") or []
+        }
         text_blob = " ".join(
             str(row.get("text") or row.get("masterText") or "")
             for row in self.snapshot.get("rows") or []
         ).casefold()
         disposed = set()
+        section_choices = {f"section:{item}" for item in section_ids}
         for item in payload.get("queries") or []:
             if not isinstance(item, dict):
                 raise AuthoringError("outline query must be an object")
             try:
-                phrase_id = int(item.get("phraseId"))
+                phrase_id = _integer(item.get("phraseId"))
             except (TypeError, ValueError) as exc:
                 raise AuthoringError("outline query has no phraseId") from exc
             if phrase_id not in master_ids:
                 raise AuthoringError("outline query is not a snapshot row")
-            if not str(item.get("disposition") or "").strip():
+            disposition = str(item.get("disposition") or "").strip()
+            if not disposition:
                 raise AuthoringError("outline query has no disposition")
+            if disposition.startswith("section:") and disposition not in section_choices:
+                raise AuthoringError("outline query points at a missing section")
+            if disposition == "excluded" and not str(item.get("reason") or "").strip():
+                raise AuthoringError("excluded query needs a reason")
             disposed.add(phrase_id)
         if master_ids - disposed:
             raise AuthoringError("outline does not dispose every query row")
@@ -507,7 +562,7 @@ class AuthoringPipeline:
             "evidence": self.state.get("evidence") or [],
             "reads": reads,
             "assessments": [
-                {"sourceVersionId": source_id, **assessment}
+                {**assessment, "sourceVersionId": source_id}
                 for source_id, assessment in self.state["assessments"].items()
             ],
             "queries": outline.get("queries") or [],
@@ -574,6 +629,9 @@ class AuthoringPipeline:
                     {
                         "brief": _digest(brief),
                         "map": _digest(_canonical(self.state["map"])),
+                        "evidence": _digest(
+                            _canonical(self.state.get("evidence") or [])
+                        ),
                         "section": section,
                         "previous": accepted,
                         "promptVersion": self.prompt_version,
@@ -602,7 +660,9 @@ class AuthoringPipeline:
                     f"Evidence:\n" + "\n".join(selected) +
                     ("\nPrevious sections for continuity:\n" + "\n\n".join(accepted) if accepted else "")
                 ),
-                max_output_tokens=max(400, int(section.get("targetWords") or 300) * 3),
+                max_output_tokens=self._output_limit(
+                    max(400, int(section.get("targetWords") or 300) * 3)
+                ),
             )
             text = str(payload.get("text") or "").strip()
             if not text:
@@ -683,6 +743,10 @@ class AuthoringPipeline:
 
     def run(self) -> dict[str, Any]:
         """Produce and register map/brief/(draft)/self-check."""
+        if self.task.get("goal") == "draft" and not (
+            self.task.get("plan") or {}
+        ).get("commissionDraft"):
+            raise AuthoringError("draft was not commissioned")
         self.read_all()
         map_payload, brief_text = self.brief()
         map_result = self.artifacts.register(

@@ -2021,12 +2021,19 @@
             <select data-positions-column></select>
           </label>
           <button type="button" class="ka-btn" data-positions-refresh>Обновить</button>
+          <button type="button" class="ka-btn" data-action="positions-check" data-positions-action>Проверить позиции…</button>
+          <button type="button" class="ka-btn" data-action="positions-import" data-positions-action>Импорт…</button>
+          <button type="button" class="ka-btn" data-action="columns" data-positions-action>Столбцы…</button>
+          <a class="ka-btn" href="/api/workspace/positions/export.xlsx">Экспорт *.xlsx</a>
           <span class="ka-hint" data-positions-status>Только сохранённые измерения. Проверка не запускается.</span>
         </div>
         <div data-positions-list></div>
       </div>
       <div class="ka-dialog-foot">
-        <span class="ka-hint">Показаны последние сохранённые значения, до 100 строк.</span>
+        <span class="ka-hint" data-positions-range>Показаны последние сохранённые значения.</span>
+        <span class="ka-spacer"></span>
+        <button type="button" class="ka-btn" data-positions-prev disabled>Назад</button>
+        <button type="button" class="ka-btn" data-positions-next disabled>Вперёд</button>
         <button type="button" class="ka-btn" data-close>Закрыть</button>
       </div>
     </div>

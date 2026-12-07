@@ -1035,3 +1035,37 @@ def test_task_http_routes_and_worker(
         ).json()
         assert blocked["canStart"] is False
         assert "not configured" in blocked["blockedReason"]
+
+
+def test_copywriting_entry_opens_existing_registry(kap_path: Path, tmp_path: Path) -> None:
+    """UI-01: «Копирайтинг» — существующий реестр, не второй экран."""
+    settings = tmp_path / "SettingsDB.db"
+    sqlite3.connect(settings).close()
+    app = create_app(kap_path, settings_db=settings)
+    with TestClient(app) as client:
+        body = client.get("/").text
+        assert 'data-action="content-pages"' in body
+        assert ">Копирайтинг<" in body
+        assert 'data-modal="content-pages"' in body
+        # Карточка и четыре раздела сохранены.
+        assert "Семантика" in body
+        assert "Референсы" in body
+        assert "Бриф и черновик" in body
+        assert "История" in body
+        # Профиль и пакет — только оболочка с чтением статуса.
+        assert "data-content-profile-status" in body
+        assert "data-content-batch-status" in body
+        assert "data-content-batch-prepare" in body
+        assert "data-content-batch-start" in body
+        assert client.get("/api/content/batches").status_code == 200
+
+    static = Path(__file__).resolve().parents[1] / "src" / "keyassort" / "web" / "static"
+    script = (static / "content.js").read_text(encoding="utf-8")
+    assert 'KA.registerAction("content-pages", openDialog)' in script
+    # Чтение списка пакетов при открытии, POST — через существующий CSRF api().
+    assert 'api("/api/content/batches")' in script
+    assert "loadBatches" in script
+    assert 'api("/api/content/batches/prepare"' in script
+    workspace_script = (static / "workspace.js").read_text(encoding="utf-8")
+    assert 'headers.set("X-KeyAssort-CSRF", token)' in workspace_script
+

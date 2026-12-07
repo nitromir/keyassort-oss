@@ -1096,9 +1096,11 @@
   }
 
   async function openPositionHistory(phraseId, columnKey) {
-    var meta = columnMeta("results", columnKey);
+    // Профиль может быть не виден в текущей раскладке правой панели;
+    // история всё равно читается по сохранённому NameIn.
+    var meta = columnMeta("results", columnKey) || { label: columnKey };
     var overlay = qs('[data-modal="position-history"]');
-    if (!meta || !overlay) return;
+    if (!overlay) return;
     qs("[data-position-history-profile]", overlay).textContent = meta.label || columnKey;
     qs("[data-position-history-table]", overlay).textContent = "";
     qs("[data-position-history-chart]", overlay).textContent = "";
@@ -4189,6 +4191,7 @@
     openPrompt: openPrompt,
     openModal: openModal,
     closeModal: closeModal,
+    openPositionHistory: openPositionHistory,
     showMenu: showMenu,
     hideMenu: hideMenu,
     setColor: setColor,

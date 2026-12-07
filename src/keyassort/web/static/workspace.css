@@ -102,12 +102,17 @@
   background: linear-gradient(#3c3c3c, #2b2b2b);
   border-bottom: 1px solid #1c1c1c;
   flex: none;
+  /* Узкое окно: группы не сжимаются, лента переносится на вторую строку —
+     кнопки остаются доступными, а не уходят молча за правую границу.
+     (overflow здесь нельзя: он обрезал бы выпадающие меню групп.) */
+  flex-wrap: wrap;
 }
 .ka-ribbon-group {
   display: flex;
   flex-direction: column;
   padding: 0 10px 2px;
   border-right: 1px solid #4a4a4a;
+  flex: none;
 }
 .ka-ribbon-buttons { display: flex; gap: 4px; align-items: flex-start; }
 .ka-ribbon-btn {
@@ -705,6 +710,7 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
   border-top: 1px solid #d2d2d2;
 }
 .ka-btn {
+  display: inline-block;
   min-width: 80px;
   padding: 3px 12px;
   border: 1px solid #adadad;
@@ -714,6 +720,7 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
   font: inherit;
   font-size: 12px;
   cursor: pointer;
+  text-decoration: none;
 }
 .ka-btn:hover { background: #e4efe7; border-color: #9dc7ac; }
 .ka-btn-primary { background: #e1e1e1; border-color: #7a7a7a; color: #111; font-weight: 600; }

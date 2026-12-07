@@ -1346,6 +1346,25 @@
     }
   }
 
+  async function loadBatches() {
+    // Чтение списка пакетов: открытие экрана не запускает ни Start, ни LLM.
+    try {
+      var payload = await api("/api/content/batches");
+      var latest = (payload.batches || [])[0];
+      if (!latest) {
+        setBatchStatus("Пакетов пока нет.");
+        return;
+      }
+      state.batchId = latest.batchId;
+      renderBatch(latest);
+      if (["succeeded", "failed", "cancelled"].indexOf(latest.state) < 0 && !state.batchTimer) {
+        state.batchTimer = setInterval(pollBatch, 1500);
+      }
+    } catch (err) {
+      setBatchStatus("Список пакетов недоступен: " + err.message, true);
+    }
+  }
+
   async function prepareBatch() {
     if (readonly || !state.pages.length) return;
     var start = qs("[data-content-batch-start]");
@@ -1429,6 +1448,7 @@
     loadProfile();
     loadPages(state.page ? state.page.pageId : "");
     if (state.batchId) pollBatch();
+    else loadBatches();
   }
 
   function bind() {

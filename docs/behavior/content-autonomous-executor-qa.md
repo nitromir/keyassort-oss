@@ -37,11 +37,11 @@ Playwright at 1280x900. Screenshots (outside the repository):
 
 | ID | Result | Evidence |
 |---|---|---|
-| QA01 | Verified by regression tests | `test_content_tasks.py`, `test_content_artifacts.py`, `test_content_registry.py`, `test_content_security.py` pass; independent verifier review still pending |
-| QA02 | Verified in UI | Ribbon screenshot: “Позиции” and “Копирайтинг” visible, keyboard-focusable buttons |
+| QA01 | **Independently verified** | Separate verifier agent on a read-only `git archive` of `8330804` plus a re-run on `c27bdda`: 46+22+5 and 41+8+5 tests passed; each of KA-CONTENT-01..05 reproduced with its own spot-checks. Gaps it named (partial/save_failed cancel race, replay-after-terminal, new-snapshot receipt, `/api/workspace/new`, wrong CSRF value, cross-site fetch) were checked independently and passed, but are still not in the repo suite |
+| QA02 | Verified in UI + tests | Ribbon screenshot: “Позиции” and “Копирайтинг” visible, keyboard-focusable buttons; ribbon now wraps on narrow widths instead of clipping. `test_positions_dialog.py` asserts markup and readonly wiring |
 | QA03 | Verified in UI | Both dialogs open on an empty registry with provider calls = 0 |
-| QA04 | Verified in UI | Overview showed 16 real saved rows, profile `CPS_1`, date `2026-12-03`; no fabricated values |
-| QA05 | Partial | Bounded `limit<=100`; empty/error states rendered; no dedicated large-response test |
+| QA04 | Verified in UI + tests | Overview showed 16 real saved rows, profile `CPS_1`, date `2026-12-03`; tests pin latest-measurement semantics, `0` = “not in TOP” (not first place), URL/date, offset, limit cap |
+| QA05 | Verified | Bounded pager, server cap 200; loading/error/empty are distinct states and an error never renders as empty |
 | QA06 | Verified | `test_positions.py`, `test_positions_dialog.py`, `test_positions_parity.py` pass; opening the overview issues GET only |
 | QA07 | Verified | `test_llm_profile_round_trip_never_returns_a_secret`; profile JSON has `secret_ref` only, no key |
 | QA08 | Verified | Profile validation tests: credentials URL, plain HTTP, query, private IP allowlist; redirects refused by transport |
@@ -53,8 +53,8 @@ Playwright at 1280x900. Screenshots (outside the repository):
 | QA14 | Verified | `test_brief_pipeline_registers_real_map_brief_and_self_check` (draft None, 7 calls) |
 | QA15 | Verified by task tests | Draft without commission is blocked before start; commissioned draft starts sections |
 | QA16 | Verified | `test_section_checkpoint_prevents_repeating_accepted_sections` |
-| QA17 | Partial | Section checkpoint key includes brief/map/evidence digests; no dedicated edit-then-resume test |
-| QA18 | Partial | Self-check is registered and a failed check leaves the task `waiting_user`; no dedicated foreign-artifact test |
+| QA17 | Partial | Section checkpoint key now includes the evidence digest as well as brief/map/previous; a changed prompt version drops earlier checkpoints. No dedicated edit-then-resume test |
+| QA18 | Partial | Self-check is registered and a failed check leaves the task `waiting_user`; outline queries pointing at a missing section and `excluded` without a reason are rejected. No dedicated foreign-artifact test |
 | QA19 | Verified | `test_local_failure_pauses_page_and_continues` (A/C done, B paused, outcome `completed_with_limits`) |
 | QA20 | Verified | `test_global_provider_failure_stops_the_batch` (auth error, next page stays pending) |
 | QA21 | Verified | `TokenLedger` budget exhaustion test; runner pauses on zero remaining |
@@ -77,5 +77,17 @@ Playwright at 1280x900. Screenshots (outside the repository):
 - Local page pause is durable and frees the queue; global provider/auth/rate
   failures pause the batch and require an explicit resume.
 - No automatic billable retry. Unknown delivery keeps the reservation.
+- The outline/section output limits are clamped to the pinned profile
+  `max_output_tokens`, so a small profile degrades to shorter sections instead
+  of failing with `invalid_request`.
+- Brief content is deliberately compact: it carries intent, sections,
+  evidence, reads, assessments, query dispositions and limitations, but not the
+  full research brief described in EX-04 (examples, entities, length rationale,
+  product boundaries). Sections receive heading/intent/keys/evidence/previous.
+- Deterministic self-check verifies structure (draft sections, brief text, map
+  queries); it does not yet score answer-first style, repetition, links or
+  invented prices.
+- Reading checkpoints are keyed by body digest and prompt version; when either
+  changes, the affected evidence is dropped instead of being reused.
 - Real Chat Completions/Jina calls, publication and live-project migration were
   deliberately not executed.

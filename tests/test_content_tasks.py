@@ -875,6 +875,96 @@ def test_project_switch_rebinds_content_worker(
         assert final_a["progress"]["captured"] == 5
 
 
+def test_switch_keeps_inflight_result_in_original_project(
+    project: KapProject, tmp_path: Path
+) -> None:
+    from _kap_fixture import build_project
+
+    class BlockingSuccess:
+        def __init__(self) -> None:
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def capture(self, url: str) -> dict:
+            self.entered.set()
+            self.release.wait(5)
+            return FakeReaderProvider(delay=0).capture(url)
+
+    page_a = _page_with_candidates(project, "https://example.com/inflight-a")
+    second_path = build_project(tmp_path / "second.kap")
+    with KapProject(second_path) as second:
+        page_b = _page_with_candidates(second, "https://example.com/inflight-b")
+    settings = tmp_path / "SettingsDB.db"
+    sqlite3.connect(settings).close()
+    app = create_app(project.path, settings_db=settings)
+    with TestClient(app) as client:
+        provider = BlockingSuccess()
+        app.state.content_task_worker.provider = provider
+        prepared = client.post(
+            "/api/content/tasks/prepare",
+            data={"page_id": page_a, "provider": "fake"},
+        ).json()
+        plan = prepared["plan"]
+        task_a = client.post(
+            "/api/content/tasks",
+            data={
+                "page_id": page_a,
+                "provider": "fake",
+                "plan_digest": plan["planDigest"],
+                "input_snapshot_id": plan["inputSnapshotId"],
+                "page_record_revision": plan["pageRecordRevision"],
+            },
+        ).json()
+        assert provider.entered.wait(5)
+        opened: dict = {}
+
+        def switch() -> None:
+            opened["response"] = client.post(
+                "/api/workspace/open", data={"path": str(second_path)}
+            )
+
+        thread = threading.Thread(target=switch)
+        thread.start()
+        time.sleep(0.2)
+        provider.release.set()
+        thread.join(8)
+        assert not thread.is_alive()
+        assert opened["response"].status_code == 200, opened["response"].text
+
+        with KapProject(project.path) as original:
+            stored_a = TaskService(original).get_task(task_a["taskId"])
+        assert stored_a["state"] == "succeeded", stored_a
+        assert stored_a["progress"]["captured"] == 5
+
+        prepared_b = client.post(
+            "/api/content/tasks/prepare",
+            data={"page_id": page_b, "provider": "fake"},
+        ).json()
+        plan_b = prepared_b["plan"]
+        task_b = client.post(
+            "/api/content/tasks",
+            data={
+                "page_id": page_b,
+                "provider": "fake",
+                "plan_digest": plan_b["planDigest"],
+                "input_snapshot_id": plan_b["inputSnapshotId"],
+                "page_record_revision": plan_b["pageRecordRevision"],
+            },
+        ).json()
+        deadline = time.monotonic() + 8
+        final_b = {}
+        while time.monotonic() < deadline:
+            tasks = client.get("/api/content/tasks").json()
+            final_b = next(
+                item for item in tasks["tasks"] if item["taskId"] == task_b["taskId"]
+            )
+            if final_b["state"] == "succeeded":
+                break
+            time.sleep(0.05)
+        assert final_b["state"] == "succeeded", final_b
+        assert final_b["progress"]["captured"] == 5
+
+
 def test_task_http_routes_and_worker(
     kap_path: Path, tmp_path: Path, monkeypatch
 ) -> None:

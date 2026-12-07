@@ -102,7 +102,7 @@ FileVersion 3.1; бинарника 3.2.5 на машине нет) — собс
 ## Проверки
 
 - Полный прогон: `uv run pytest` → **776 passed, 1 skipped, 0 failed**
-  (227 с), JUnit `D:/Temp/ka-ui-test/full-2026-12-07-final4.xml`.
+  (227 с), JUnit `D:/Temp/ka-ui-test/full-2026-12-07-final5.xml`.
 - `ruff check src tests` → без замечаний; `node --check` для
   `workspace-tools.js`.
 - Живой E2E на копиях `D:/Temp/ka-ui-test/import-options-e2e2.kap` и

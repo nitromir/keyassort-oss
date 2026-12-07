@@ -182,7 +182,10 @@ class ArtifactService:
                     check["current"] is not None
                     and latest["brief"]
                     and latest["map"]
-                    and (expected != ["brief", "map"] or latest["draft"])
+                    and (
+                        (task is None or task.get("goal") != "draft")
+                        or latest["draft"]
+                    )
                 ),
             },
         }

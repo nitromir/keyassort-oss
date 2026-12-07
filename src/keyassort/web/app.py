@@ -54,6 +54,7 @@ from keyassort.collect import (
 )
 from keyassort.content import ContentError, ContentService
 from keyassort.content_artifacts import ArtifactService
+from keyassort.content_export import ExportService
 from keyassort.content_sources import SourceStore
 from keyassort.content_tasks import TaskService, TaskWorker
 from keyassort.kap import KapProject
@@ -3310,6 +3311,33 @@ def create_app(
                 version_id,
                 offset=offset,
                 limit=limit,
+            )
+
+    @app.post("/api/content/pages/{page_id}/export", dependencies=writable)
+    def content_page_export(
+        request: Request,
+        page_id: str,
+        destination: str = Form(...),
+        mode: str = Form("full"),
+        task_id: str = Form(""),
+        input_snapshot_id: str = Form(""),
+    ):
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            return _call(
+                ExportService(project).export_page,
+                page_id,
+                destination,
+                mode=mode,
+                task_id=task_id.strip(),
+                input_snapshot_id=input_snapshot_id.strip(),
+            )
+
+    @app.get("/api/content/exports")
+    def content_exports(request: Request, page_id: str = ""):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(
+                ExportService(project).list_exports,
+                page_id.strip(),
             )
 
     @app.get("/api/content/tasks/{task_id}")

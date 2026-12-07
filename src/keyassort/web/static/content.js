@@ -695,6 +695,83 @@
       registerArtifact(fileInput, kindSelect, commissionInput, formError, register);
     });
     syncCommission();
+
+    var exportBox = elem("div", "ka-content-artifact-form");
+    exportBox.appendChild(elem("h4", "", "Приватный экспорт пакета"));
+    exportBox.appendChild(elem(
+      "p",
+      "ka-hint",
+      "ZIP собирается только из зарегистрированных файлов и версий тел. "
+        + "CLI: ka content export. MCP-адаптер в этой сборке не установлен."
+    ));
+    var destinationLabel = elem("label", "ka-inline-label", "ZIP-файл ");
+    var destinationInput = document.createElement("input");
+    destinationInput.type = "text";
+    destinationInput.placeholder = "D:\\exports\\page-pack.zip";
+    destinationLabel.appendChild(destinationInput);
+    exportBox.appendChild(destinationLabel);
+    var modeLabel = elem("label", "ka-inline-label", "Режим ");
+    var modeSelect = elem("select");
+    var fullOption = elem("option", "", "full: тела и артефакты");
+    fullOption.value = "full";
+    var metaOption = elem("option", "", "metadata: только manifest и снимок");
+    metaOption.value = "metadata";
+    modeSelect.appendChild(fullOption);
+    modeSelect.appendChild(metaOption);
+    modeLabel.appendChild(modeSelect);
+    exportBox.appendChild(modeLabel);
+    var exportButton = elem("button", "ka-btn", "Экспорт");
+    exportButton.type = "button";
+    exportBox.appendChild(exportButton);
+    var exportError = elem("p", "ka-content-error-text");
+    exportError.hidden = true;
+    exportBox.appendChild(exportError);
+    var exportResult = elem("p", "ka-hint");
+    exportBox.appendChild(exportResult);
+    host.appendChild(exportBox);
+    exportButton.addEventListener("click", function () {
+      exportPack(destinationInput, modeSelect, exportButton, exportError, exportResult);
+    });
+  }
+
+  async function exportPack(
+    destinationInput, modeSelect, button, errorHost, resultHost
+  ) {
+    if (readonly || state.busy || !state.page || !state.artifacts) return;
+    var destination = String(destinationInput.value || "").trim();
+    errorHost.hidden = true;
+    resultHost.textContent = "";
+    if (!destination) {
+      errorHost.textContent = "Укажите путь к .zip.";
+      errorHost.hidden = false;
+      return;
+    }
+    button.disabled = true;
+    try {
+      var task = state.artifactTask;
+      var payload = await api(
+        "/api/content/pages/" + encodeURIComponent(state.page.pageId) + "/export",
+        {
+          method: "POST",
+          body: formData({
+            destination: destination,
+            mode: modeSelect.value,
+            task_id: task ? task.taskId : "",
+            input_snapshot_id: state.artifacts.inputSnapshotId || ""
+          })
+        }
+      );
+      resultHost.textContent =
+        "Записано: " + payload.path + " · " + payload.entryCount
+        + " файлов · " + payload.bytes + " байт · sha256 "
+        + String(payload.sha256).slice(0, 16) + "…";
+      setStatus("Пакет экспортирован: " + payload.path);
+    } catch (err) {
+      errorHost.textContent = "Экспорт отклонён: " + err.message;
+      errorHost.hidden = false;
+    } finally {
+      button.disabled = false;
+    }
   }
 
   function renderHistory() {

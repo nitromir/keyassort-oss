@@ -22,6 +22,9 @@ from . import __version__, crypto, formats, languages
 from .cleaning import CleaningTools
 from .clustering import DEFAULT_ENGINE, ClusterEngine, apply_clusters
 from .collect import CollectionSettings, CollectionWriter, XmlRiverCollector
+from .content import ContentError, ContentService
+from .content_artifacts import ArtifactService
+from .content_export import ExportService
 from .db import CLUSTER_TAB, RESULT_TAB, KapError
 from .kap import KapProject
 from .models import Group
@@ -161,16 +164,22 @@ def cmd_info(args: argparse.Namespace) -> int:
         print(f"modified:  {info.modified}")
         print(f"version:   {info.version or '-'}")
         print(f"readonly:  {info.readonly}")
-        print(f"groups:    {stats['groups']} (top level: {stats['top_level_groups']}, "
-              f"max depth: {stats['max_depth']}, empty: {stats['empty_groups']})")
-        print(f"phrases:   {stats['phrases']} in the results tree, {stats['phrases_table']} in Phrases")
+        print(
+            f"groups:    {stats['groups']} (top level: {stats['top_level_groups']}, "
+            f"max depth: {stats['max_depth']}, empty: {stats['empty_groups']})"
+        )
+        print(
+            f"phrases:   {stats['phrases']} in the results tree, {stats['phrases_table']} in Phrases"
+        )
         print(
             f"clusters:  {stats['clusters']} ({stats['clustered_phrases']} clustered phrases, "
             f"{stats['unclustered_phrases']} in the not-grouped bucket)"
         )
         print(f"urls:      {stats['urls']}")
         if stats["languages"]:
-            langs = ", ".join(f"{code}={count}" for code, count in stats["languages"].items())
+            langs = ", ".join(
+                f"{code}={count}" for code, count in stats["languages"].items()
+            )
             print(f"languages: {langs}")
         for tab in info.tabs:
             print(f"tab {tab['id']}: {tab['name']} (type {tab['type']})")
@@ -192,7 +201,9 @@ def cmd_tree(args: argparse.Namespace) -> int:
 
 def cmd_groups(args: argparse.Namespace) -> int:
     with _open(args, readonly=True) as project:
-        groups = project.groups(parent_id=args.parent, tab=args.tab, language=args.language)
+        groups = project.groups(
+            parent_id=args.parent, tab=args.tab, language=args.language
+        )
         if args.json:
             _print_json([group.to_dict(include_children=False) for group in groups])
             return 0
@@ -222,10 +233,64 @@ def cmd_export(args: argparse.Namespace) -> int:
     with _open(args, readonly=True) as project:
         destination = Path(args.output)
         if args.format == "xlsx":
-            count = project.export_xlsx(destination, args.group, recursive=not args.no_recursive)
+            count = project.export_xlsx(
+                destination, args.group, recursive=not args.no_recursive
+            )
         else:
-            count = project.export_csv(destination, args.group, recursive=not args.no_recursive)
+            count = project.export_csv(
+                destination, args.group, recursive=not args.no_recursive
+            )
         print(f"exported {count} phrase(s) to {destination}")
+    return 0
+
+
+def cmd_content_pages(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        payload = ContentService(project).list_pages()
+    if args.json:
+        _print_json(payload)
+        return 0
+    if not payload["pages"]:
+        print("no planned pages")
+        return 0
+    for page in payload["pages"]:
+        latest = page.get("latestSnapshot") or {}
+        print(
+            f"{page['pageId']}  {page['workingTitle']}  {page['targetUrl']}  "
+            f"groups={len(page.get('assignments') or [])}  "
+            f"snapshot={latest.get('inputSnapshotId') or '-'}"
+        )
+    return 0
+
+
+def cmd_content_artifacts(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        payload = ArtifactService(project).read_page(
+            args.page,
+            input_snapshot_id=args.snapshot or "",
+            task_id=args.task or "",
+        )
+    _print_json(payload)
+    return 0
+
+
+def cmd_content_export(args: argparse.Namespace) -> int:
+    with _open(args, readonly=False) as project:
+        receipt = ExportService(project).export_page(
+            args.page,
+            args.output,
+            mode=args.mode,
+            task_id=args.task or "",
+            input_snapshot_id=args.snapshot or "",
+        )
+    _print_json(receipt)
+    return 0
+
+
+def cmd_content_exports(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        payload = ExportService(project).list_exports(args.page or "")
+    _print_json(payload)
     return 0
 
 
@@ -314,7 +379,9 @@ def cmd_split_lang(args: argparse.Namespace) -> int:
         if summary.get("created_categories"):
             print(f"categories created: {summary['created_categories']}")
         for plan in summary["plans"]:
-            targets = ", ".join(f"{code}={count}" for code, count in plan["targets"].items())
+            targets = ", ".join(
+                f"{code}={count}" for code, count in plan["targets"].items()
+            )
             print(f"  {plan['group_id']}: {plan['group_name']} -> {targets}")
         if summary.get("backup"):
             print(f"backup: {summary['backup']}")
@@ -355,10 +422,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
         print(f"invalid PhraseID: {report['invalid_phrase_ids']}")
         print(f"empty groups: {report['empty_groups']}")
         counts = report["counts"]
-        print(
-            "counts: "
-            + ", ".join(f"{key}={value}" for key, value in counts.items())
-        )
+        print("counts: " + ", ".join(f"{key}={value}" for key, value in counts.items()))
         if report["problems"]:
             print("problems:")
             for problem in report["problems"]:
@@ -380,8 +444,10 @@ def cmd_vacuum(args: argparse.Namespace) -> int:
         project.vacuum()
         after = project.path.stat().st_size
         saved = (before - after) / 1024 / 1024
-        print(f"vacuumed: {before / 1024 / 1024:.2f} MiB -> {after / 1024 / 1024:.2f} MiB "
-              f"(saved {saved:.2f} MiB)")
+        print(
+            f"vacuumed: {before / 1024 / 1024:.2f} MiB -> {after / 1024 / 1024:.2f} MiB "
+            f"(saved {saved:.2f} MiB)"
+        )
         report = project.validate()
         print(f"integrity_check: {report['integrity_check']}")
     return 0
@@ -420,7 +486,10 @@ def cmd_serp_top(args: argparse.Namespace) -> int:
 
 
 def cmd_stopwords(args: argparse.Namespace) -> int:
-    with _open(args, readonly=not (args.create or args.add is not None or args.apply is not None)) as project:
+    with _open(
+        args,
+        readonly=not (args.create or args.add is not None or args.apply is not None),
+    ) as project:
         tools = CleaningTools(project)
         if args.create:
             list_id = tools.create_stop_word_list(args.create)
@@ -498,9 +567,7 @@ def cmd_find(args: argparse.Namespace) -> int:
 
 def cmd_replace(args: argparse.Namespace) -> int:
     with _open(args) as project:
-        if not _confirm(
-            f"replace {args.query!r} with {args.replacement!r}?", args.yes
-        ):
+        if not _confirm(f"replace {args.query!r} with {args.replacement!r}?", args.yes):
             print("aborted")
             return 1
         count = CleaningTools(project).replace(
@@ -637,9 +704,7 @@ def cmd_cluster(args: argparse.Namespace) -> int:
                     crypto.decrypt_text(row[0]) if row is not None else "?"
                 )
         for result in results[:20]:
-            print(
-                f"{len(result.phrase_ids):>5}  {tops.get(result.top_phrase, '?')}"
-            )
+            print(f"{len(result.phrase_ids):>5}  {tops.get(result.top_phrase, '?')}")
         if len(results) > 20:
             print(f"... and {len(results) - 20} more")
     return 0
@@ -789,7 +854,9 @@ def cmd_positions_duplicate(args: argparse.Namespace) -> int:
         rowid = PositionStore(project).duplicate_column(
             args.name, args.new_name, copy_history=args.copy_history
         )
-    print(f"duplicated position column {args.name!r} as {args.new_name!r} (rowid {rowid})")
+    print(
+        f"duplicated position column {args.name!r} as {args.new_name!r} (rowid {rowid})"
+    )
     return 0
 
 
@@ -1074,7 +1141,9 @@ def cmd_collect_wordstat(args: argparse.Namespace) -> int:
     )
     data, edges = collector.collect_wordstat_with_edges(
         args.phrase,
-        region=args.region if args.region is not None else settings.wordstat_region or None,
+        region=args.region
+        if args.region is not None
+        else settings.wordstat_region or None,
         pages=args.pages or settings.ws_pages,
         depth=args.depth if args.depth is not None else settings.ws_depth,
         column=args.column_side,
@@ -1111,8 +1180,7 @@ def cmd_collect_wordstat(args: argparse.Namespace) -> int:
                 writer.write_wordstat_edges(seed, children)
             conn.commit()
     print(
-        f"collected {len(data)} frequencies, updated {updated}, "
-        f"skipped {len(skipped)}"
+        f"collected {len(data)} frequencies, updated {updated}, skipped {len(skipped)}"
     )
     for text in skipped:
         print(f"skipped: {text}")
@@ -1231,7 +1299,9 @@ def cmd_web(args: argparse.Namespace) -> int:
 # parser
 # ----------------------------------------------------------------------
 def _add_tab(parser: argparse.ArgumentParser, default: str = RESULT_TAB) -> None:
-    parser.add_argument("--tab", choices=_TAB_CHOICES, default=default, help="tree to operate on")
+    parser.add_argument(
+        "--tab", choices=_TAB_CHOICES, default=default, help="tree to operate on"
+    )
 
 
 def _add_readonly(parser: argparse.ArgumentParser) -> None:
@@ -1255,7 +1325,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="ka",
         description="Inspect and edit KeyAssort .kap keyword projects.",
     )
-    parser.add_argument("--version", action="version", version=f"keyassort-oss {__version__}")
+    parser.add_argument(
+        "--version", action="version", version=f"keyassort-oss {__version__}"
+    )
     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
 
     new = subparsers.add_parser("new", help="create a new empty project")
@@ -1277,7 +1349,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     groups = subparsers.add_parser("groups", help="list groups")
     groups.add_argument("project")
-    groups.add_argument("--parent", type=int, default=None, help="only children of this group")
+    groups.add_argument(
+        "--parent", type=int, default=None, help="only children of this group"
+    )
     groups.add_argument("--language", default=None, help="filter by language code")
     groups.add_argument("--json", action="store_true")
     _add_tab(groups)
@@ -1300,8 +1374,43 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("-o", "--output", required=True)
     export.add_argument("--group", type=int, default=None)
     export.add_argument("--format", choices=("csv", "xlsx"), default="csv")
-    export.add_argument("--no-recursive", action="store_true", help="only the given group")
+    export.add_argument(
+        "--no-recursive", action="store_true", help="only the given group"
+    )
     export.set_defaults(func=cmd_export)
+
+    content = subparsers.add_parser(
+        "content", help="planned pages, artifacts and private page-pack export"
+    )
+    content_sub = content.add_subparsers(dest="content_command", required=True)
+    content_pages = content_sub.add_parser("pages", help="list planned pages")
+    content_pages.add_argument("project")
+    content_pages.add_argument("--json", action="store_true")
+    content_pages.set_defaults(func=cmd_content_pages)
+    content_artifacts = content_sub.add_parser(
+        "artifacts", help="show registered artifacts for a page"
+    )
+    content_artifacts.add_argument("project")
+    content_artifacts.add_argument("--page", required=True)
+    content_artifacts.add_argument("--snapshot", default="")
+    content_artifacts.add_argument("--task", default="")
+    content_artifacts.set_defaults(func=cmd_content_artifacts)
+    content_export = content_sub.add_parser(
+        "export", help="export registered page-pack data to a zip"
+    )
+    content_export.add_argument("project")
+    content_export.add_argument("--page", required=True)
+    content_export.add_argument("-o", "--output", required=True)
+    content_export.add_argument("--mode", choices=("metadata", "full"), default="full")
+    content_export.add_argument("--task", default="")
+    content_export.add_argument("--snapshot", default="")
+    content_export.set_defaults(func=cmd_content_export)
+    content_exports = content_sub.add_parser(
+        "exports", help="list durable export receipts"
+    )
+    content_exports.add_argument("project")
+    content_exports.add_argument("--page", default="")
+    content_exports.set_defaults(func=cmd_content_exports)
 
     imp = subparsers.add_parser("import", help="import phrases from CSV or XLSX")
     imp.add_argument("project")
@@ -1313,7 +1422,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="right-pane group id; omit to import into the left pane",
     )
     imp.add_argument("--column", default="0", help="column index or header name")
-    imp.add_argument("--format", default=None, help="csv, tsv or xlsx (default: by suffix)")
+    imp.add_argument(
+        "--format", default=None, help="csv, tsv or xlsx (default: by suffix)"
+    )
     imp.add_argument("--sheet", default=None, help="worksheet name for XLSX")
     imp.add_argument(
         "--clear",
@@ -1348,15 +1459,23 @@ def build_parser() -> argparse.ArgumentParser:
     delete.add_argument("project")
     target = delete.add_mutually_exclusive_group(required=True)
     target.add_argument("--group", type=int, default=None)
-    target.add_argument("--phrase", type=int, default=None, help="ResTable row id of a phrase")
-    delete.add_argument("--recursive", action="store_true", help="delete the whole subtree")
-    delete.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    target.add_argument(
+        "--phrase", type=int, default=None, help="ResTable row id of a phrase"
+    )
+    delete.add_argument(
+        "--recursive", action="store_true", help="delete the whole subtree"
+    )
+    delete.add_argument(
+        "-y", "--yes", action="store_true", help="do not ask for confirmation"
+    )
     _add_tab(delete)
     delete.set_defaults(func=cmd_delete)
 
     split = subparsers.add_parser("split-lang", help="split mixed-language groups")
     split.add_argument("project")
-    split.add_argument("--min", type=int, default=5, help="minimum phrases per subgroup")
+    split.add_argument(
+        "--min", type=int, default=5, help="minimum phrases per subgroup"
+    )
     split.add_argument("--json", action="store_true")
     split.set_defaults(func=cmd_split_lang)
 
@@ -1450,9 +1569,7 @@ def build_parser() -> argparse.ArgumentParser:
     find.add_argument("--query", required=True)
     find.add_argument("--regex", action="store_true")
     find.add_argument("--case-sensitive", action="store_true")
-    find.add_argument(
-        "--scope", choices=("all", "results", "clusters"), default="all"
-    )
+    find.add_argument("--scope", choices=("all", "results", "clusters"), default="all")
     find.add_argument("--json", action="store_true")
     find.set_defaults(func=cmd_find)
 
@@ -1481,7 +1598,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     filter_params.add_argument("project")
     filter_params.add_argument("--expression", required=True)
-    filter_params.add_argument("--tab", choices=("results", "clusters"), default="results")
+    filter_params.add_argument(
+        "--tab", choices=("results", "clusters"), default="results"
+    )
     filter_params.add_argument("--json", action="store_true")
     filter_params.set_defaults(func=cmd_filter_params)
 
@@ -1496,7 +1615,9 @@ def build_parser() -> argparse.ArgumentParser:
     find_groups = subparsers.add_parser("find-groups", help="search group headings")
     find_groups.add_argument("project")
     find_groups.add_argument("--query", required=True)
-    find_groups.add_argument("--tab", choices=("results", "clusters"), default="results")
+    find_groups.add_argument(
+        "--tab", choices=("results", "clusters"), default="results"
+    )
     find_groups.add_argument("--json", action="store_true")
     find_groups.set_defaults(func=cmd_find_groups)
 
@@ -1574,7 +1695,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="existing position column (default: the first configured one)",
     )
-    positions_import.add_argument("--column-name", dest="column", help=argparse.SUPPRESS)
+    positions_import.add_argument(
+        "--column-name", dest="column", help=argparse.SUPPRESS
+    )
     positions_import.add_argument(
         "--search-system", type=int, choices=(1, 2), default=None
     )
@@ -1587,7 +1710,9 @@ def build_parser() -> argparse.ArgumentParser:
     positions_add.add_argument("--name", required=True)
     positions_add.add_argument("--url", default="")
     positions_add.add_argument("--top", type=int, default=10)
-    positions_add.add_argument("--engine", choices=("google", "yandex"), default="google")
+    positions_add.add_argument(
+        "--engine", choices=("google", "yandex"), default="google"
+    )
     positions_add.add_argument("--subdomain", action="store_true")
     positions_add.add_argument("--domain", default="")
     positions_add.add_argument("--region", type=int, default=0)
@@ -1650,9 +1775,7 @@ def build_parser() -> argparse.ArgumentParser:
     niche_urls.add_argument("--json", action="store_true")
     niche_urls.set_defaults(func=cmd_niche_urls)
 
-    niche_phrase = subparsers.add_parser(
-        "niche-phrase", help="top URLs for one phrase"
-    )
+    niche_phrase = subparsers.add_parser("niche-phrase", help="top URLs for one phrase")
     niche_phrase.add_argument("project")
     niche_phrase.add_argument("--phrase", type=int, required=True)
     niche_phrase.add_argument(
@@ -1667,7 +1790,9 @@ def build_parser() -> argparse.ArgumentParser:
     kc4_read.add_argument("--json", action="store_true")
     kc4_read.set_defaults(func=cmd_kc4_read)
 
-    kc4_import = subparsers.add_parser("kc4-import", help="import a Key Collector 4 file")
+    kc4_import = subparsers.add_parser(
+        "kc4-import", help="import a Key Collector 4 file"
+    )
     kc4_import.add_argument("project")
     kc4_import.add_argument("file")
     kc4_import.add_argument("--parent", type=int, default=0)
@@ -1833,6 +1958,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except KapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except ContentError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except FileNotFoundError as exc:

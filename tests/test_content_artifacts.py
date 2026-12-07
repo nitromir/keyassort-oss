@@ -242,6 +242,7 @@ def test_brief_requires_reading_map_and_self_check(
     )
     assert passed["task"]["state"] == "succeeded"
     assert passed["task"]["result"]["goalCompleted"] is True
+    assert passed["page"]["readiness"]["goalCompleted"] is True
     assert len(passed["task"]["result"]["artifacts"]) == 2
     assert passed["task"]["result"]["selfCheckId"]
     assert passed["task"]["result"]["artifacts"] == sorted(
@@ -430,6 +431,7 @@ def test_draft_goal_completes_only_with_commission(project: KapProject) -> None:
     )
     assert passed["task"]["state"] == "succeeded"
     assert passed["task"]["result"]["goal"] == "draft"
+    assert passed["page"]["readiness"]["goalCompleted"] is True
     assert len(passed["task"]["result"]["artifacts"]) == 3
 
 

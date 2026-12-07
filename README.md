@@ -62,8 +62,19 @@ ka duplicates project.kap --mode general
 ka export-vendor project.kap -o report.xlsx
 ka validate project.kap
 ka vacuum project.kap
+ka content pages project.kap --json
+ka content artifacts project.kap --page PAGE_ID --task TASK_ID
+ka content export project.kap --page PAGE_ID --task TASK_ID -o page-pack.zip --mode full
+ka content exports project.kap --page PAGE_ID
 ka web project.kap --port 8765
 ```
+
+The content commands read and write only the `<project.kap>.content/` sidecar.
+`content export` accepts registered snapshots, artifacts and immutable source
+versions; `metadata` mode omits retained bodies. The Jina reader is enabled
+only when `JINA_API_KEY` is present. The same service backs the HTTP routes and
+the web UI. A scoped MCP adapter is not installed in this build; MCP parity is
+therefore explicitly unsupported, while CLI and HTTP share one operation layer.
 
 ## Web UI
 

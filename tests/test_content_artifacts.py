@@ -323,6 +323,18 @@ def test_new_brief_version_invalidates_old_self_check(project: KapProject) -> No
     )
     assert state["selfCheck"]["state"] == "stale"
     assert state["readiness"]["selfCheckPassed"] is False
+    updated = _self_check(
+        artifacts,
+        page_id,
+        task,
+        [
+            state["latest"]["map"]["artifactVersionId"],
+            state["latest"]["brief"]["artifactVersionId"],
+        ],
+    )
+    assert updated["task"]["state"] == "succeeded"
+    assert updated["page"]["selfCheck"]["state"] == "passed"
+    assert updated["page"]["readiness"]["selfCheckPassed"] is True
 
 
 def test_language_shortfall_needs_its_own_limitation(project: KapProject) -> None:

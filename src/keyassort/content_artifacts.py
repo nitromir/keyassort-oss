@@ -183,8 +183,7 @@ class ArtifactService:
                     and latest["brief"]
                     and latest["map"]
                     and (
-                        (task is None or task.get("goal") != "draft")
-                        or latest["draft"]
+                        (task is None or task.get("goal") != "draft") or latest["draft"]
                     )
                 ),
             },
@@ -327,7 +326,12 @@ class ArtifactService:
         # meta.json is the commit marker: content is durable before the receipt.
         _atomic_json(meta_path, meta)
         completed_task = None
-        if kind == "self_check" and meta.get("result") == "passed" and task_id:
+        if (
+            kind == "self_check"
+            and meta.get("result") == "passed"
+            and task_id
+            and self.tasks.get_task(task_id).get("state") == "waiting_agent"
+        ):
             completed_task = self.tasks.complete_authoring(
                 task_id,
                 parsed.get("artifactVersionIds") or [],

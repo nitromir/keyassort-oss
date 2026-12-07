@@ -117,7 +117,7 @@ def test_registry_starts_empty_and_has_explicit_project_binding(
     payload = client.get("/api/content/pages").json()
     assert payload["pages"] == []
     assert payload["projectId"] is None
-    assert not sidecar.exists()
+    assert not (sidecar / "registry.json").exists()
 
     page = _create_page(client, "https://example.com/blog/crm", "CRM guide")
     assert page["pageId"]
@@ -356,6 +356,9 @@ def test_content_screen_markup_uses_real_sidecar_api() -> None:
     script = (root / "src" / "keyassort" / "web" / "static" / "content.js").read_text(
         encoding="utf-8"
     )
+    task_script = (
+        root / "src" / "keyassort" / "web" / "static" / "content-tasks.js"
+    ).read_text(encoding="utf-8")
     for marker in (
         'data-action="content-pages"',
         'data-modal="content-pages"',
@@ -369,6 +372,10 @@ def test_content_screen_markup_uses_real_sidecar_api() -> None:
         "data-content-n",
         "data-content-migration",
         "data-content-migration-panel",
+        "data-content-task-prepare",
+        "data-task-strip",
+        'data-modal="content-tasks"',
+        "/static/content-tasks.js",
         "/static/content.js",
     ):
         assert marker in html, marker
@@ -384,5 +391,15 @@ def test_content_screen_markup_uses_real_sidecar_api() -> None:
         "[data-content-n]",
         "/api/content/migration/preview",
         "только просмотр",
+        "/api/content/tasks/prepare",
+        "/api/content/tasks",
     ):
         assert marker in script, marker
+    for marker in (
+        "/api/content/tasks",
+        "request_reserved",
+        "worker unknown",
+        "ожидает подтверждения worker",
+        "content-tasks",
+    ):
+        assert marker in task_script, marker

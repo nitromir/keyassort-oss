@@ -444,6 +444,10 @@
     <span data-total-collected>Собрано всего: —</span>
     <span class="ka-bottom-sep"></span>
     <span data-balance>Баланс XMLRiver: —</span>
+    <button type="button" class="ka-task-strip" data-action="content-tasks" data-task-strip data-tip="Глобальный монитор контент-задач">
+      <span class="ka-task-dot" data-task-dot aria-hidden="true"></span>
+      <span data-task-strip-text>Контент-задачи: —</span>
+    </button>
     <span class="ka-spacer"></span>
     <span data-ready>Готово.</span>
   </div>
@@ -1904,6 +1908,17 @@
             <div data-content-semantics></div>
           </section>
           <section data-content-panel="references" hidden>
+            <div class="ka-content-task-box">
+              <div class="ka-content-task-head">
+                <strong>Сбор референсов</strong>
+                <span class="ka-hint">fake provider · сеть не используется · 0 платных запросов</span>
+              </div>
+              <div class="ka-content-task-actions">
+                <button type="button" class="ka-btn" data-content-task-prepare>Подготовить задачу</button>
+                <button type="button" class="ka-btn ka-btn-primary" data-content-task-start disabled>Старт</button>
+              </div>
+              <div class="ka-hint" data-content-task-plan>Подготовка покажет точные URL, бюджет и привязку к снимку.</div>
+            </div>
             <div data-content-references></div>
           </section>
           <section data-content-panel="brief" hidden>
@@ -1930,6 +1945,31 @@
           </label>
         </div>
         <button type="button" class="ka-btn ka-btn-primary" data-content-snapshot disabled>Зафиксировать вход</button>
+        <button type="button" class="ka-btn" data-close>Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="content-tasks" hidden>
+    <div class="ka-dialog ka-dialog-wide ka-dialog-tasks" role="dialog" aria-modal="true" aria-labelledby="ka-content-tasks-title">
+      <div class="ka-dialog-head"><span id="ka-content-tasks-title">Контент-задачи</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <p class="ka-hint" data-task-monitor-summary>Загрузка задач…</p>
+        <div class="ka-task-layout">
+          <div class="ka-task-list" data-task-list></div>
+          <div class="ka-task-detail">
+            <div data-task-detail><p class="ka-hint">Задача не выбрана.</p></div>
+            <div class="ka-task-controls">
+              <button type="button" class="ka-btn" data-task-control="resume" hidden>Продолжить</button>
+              <button type="button" class="ka-btn" data-task-control="pause" hidden>Пауза</button>
+              <button type="button" class="ka-btn ka-btn-danger" data-task-control="cancel" hidden>Отмена</button>
+            </div>
+            <div class="ka-task-events" data-task-events></div>
+          </div>
+        </div>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-task-refresh>Обновить</button>
         <button type="button" class="ka-btn" data-close>Закрыть</button>
       </div>
     </div>
@@ -1984,4 +2024,5 @@
 <script src="/static/workspace-import.js?v={{ asset_version }}" defer></script>
 <script src="/static/workspace-find.js?v={{ asset_version }}" defer></script>
 <script src="/static/content.js?v={{ asset_version }}" defer></script>
+<script src="/static/content-tasks.js?v={{ asset_version }}" defer></script>
 {% endblock %}

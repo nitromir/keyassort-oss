@@ -28,7 +28,10 @@
     groupsError: "",
     resultsTabId: null,
     pageToken: 0,
-    busy: false
+    busy: false,
+    taskPlan: null,
+    taskKey: "",
+    taskId: null
   };
 
   function clear(node) {
@@ -216,6 +219,10 @@
     state.page = page;
     state.snapshot = null;
     state.snapshotError = "";
+    state.taskPlan = null;
+    state.taskKey = "";
+    state.taskId = null;
+    resetTaskPanel();
     state.loading = true;
     setDetailError("");
     setSnapshotInputs(page);
@@ -532,6 +539,96 @@
     host.appendChild(wrap);
   }
 
+  function resetTaskPanel(message) {
+    var plan = qs("[data-content-task-plan]");
+    var start = qs("[data-content-task-start]");
+    if (plan) {
+      plan.textContent = message
+        || "Подготовка покажет точные URL, бюджет и привязку к снимку.";
+    }
+    if (start) start.disabled = true;
+  }
+
+  async function prepareTask() {
+    if (readonly || state.busy || !state.page) return;
+    var planHost = qs("[data-content-task-plan]");
+    var start = qs("[data-content-task-start]");
+    var button = qs("[data-content-task-prepare]");
+    if (button) button.disabled = true;
+    if (planHost) planHost.textContent = "Подготовка задачи…";
+    if (start) start.disabled = true;
+    state.taskPlan = null;
+    try {
+      var prepared = await api("/api/content/tasks/prepare", {
+        method: "POST",
+        body: formData({ page_id: state.page.pageId, goal: "references", provider: "fake" })
+      });
+      if (!prepared.canStart) {
+        state.taskPlan = null;
+        if (planHost) {
+          planHost.textContent = "Старт недоступен: " + (prepared.blockedReason || "нет плана");
+        }
+        if (prepared.existingTaskId) {
+          setStatus("У страницы уже есть незавершённая задача: " + prepared.existingTaskId);
+        }
+        return;
+      }
+      state.taskPlan = prepared.plan;
+      state.taskKey =
+        prepared.plan.planDigest + ":" + Date.now().toString(36)
+        + Math.random().toString(36).slice(2, 8);
+      if (planHost) {
+        planHost.textContent =
+          "Снимок " + prepared.plan.inputSnapshotId
+          + " · engine " + prepared.plan.engine
+          + " · глубина " + prepared.plan.depth
+          + " · URL " + prepared.plan.selectedUrls.length
+          + " из " + prepared.plan.candidateCount
+          + " · бюджет " + prepared.plan.requestBudget
+          + " · fake provider, сеть не используется";
+      }
+      if (start) start.disabled = false;
+    } catch (err) {
+      if (planHost) planHost.textContent = "Ошибка подготовки: " + err.message;
+      setStatus("Ошибка подготовки задачи: " + err.message, true);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  async function startTask() {
+    if (readonly || state.busy || !state.page) return;
+    if (!state.taskPlan) {
+      setDetailError("Сначала подготовьте задачу.");
+      return;
+    }
+    var planHost = qs("[data-content-task-plan]");
+    var start = qs("[data-content-task-start]");
+    if (start) start.disabled = true;
+    try {
+      var task = await api("/api/content/tasks", {
+        method: "POST",
+        body: formData({
+          page_id: state.page.pageId,
+          goal: "references",
+          provider: "fake",
+          idempotency_key: state.taskKey || state.taskPlan.planDigest
+        })
+      });
+      state.taskId = task.taskId;
+      if (planHost) {
+        planHost.textContent =
+          "Задача " + task.taskId + " · state: " + task.state
+          + " · ожидает worker";
+      }
+      setStatus("Задача поставлена: " + task.taskId);
+      if (typeof KA.runAction === "function") KA.runAction("content-tasks");
+    } catch (err) {
+      if (planHost) planHost.textContent = "Ошибка старта: " + err.message;
+      setStatus("Ошибка старта задачи: " + err.message, true);
+    }
+  }
+
   function showCreateForm(show) {
     var form = qs("[data-content-create]");
     if (!form) return;
@@ -703,6 +800,9 @@
       await loadPages(pageId);
       if (!state.page || state.page.pageId !== pageId) return;
       state.snapshot = built;
+      state.taskPlan = null;
+      state.taskKey = "";
+      resetTaskPanel("Снимок обновлён. Подготовьте задачу заново.");
       renderPage();
       if (built.status === "BLOCKED_NO_SEMANTICS") {
         setStatus("Вход не зафиксирован: нет назначенной семантики.", true);
@@ -774,6 +874,14 @@
     if (assignButton) assignButton.addEventListener("click", assignGroup);
     var snapshotButton = qs("[data-content-snapshot]");
     if (snapshotButton) snapshotButton.addEventListener("click", buildSnapshot);
+    var prepareButton = qs("[data-content-task-prepare]");
+    if (prepareButton) prepareButton.addEventListener("click", prepareTask);
+    var startButton = qs("[data-content-task-start]");
+    if (startButton) startButton.addEventListener("click", startTask);
+    if (readonly) {
+      if (prepareButton) prepareButton.disabled = true;
+      if (startButton) startButton.disabled = true;
+    }
     var assign = qs("[data-content-assign]");
     if (assign) assign.hidden = true;
   }

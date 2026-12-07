@@ -1,0 +1,369 @@
+/* Global content-task strip and monitor.
+ *
+ * Polling is the only transport.  The strip is part of the application shell,
+ * so it keeps reporting the last durable job state when another page or card
+ * is open.  Offline/unknown is not rendered as stopped.
+ */
+(function () {
+  "use strict";
+
+  var KA = window.KA;
+  if (!KA) return;
+
+  var qs = KA.qs;
+  var qsa = KA.qsa;
+  var el = KA.el;
+  var api = KA.api;
+  var formData = KA.formData;
+  var setStatus = KA.setStatus;
+
+  var state = {
+    tasks: [],
+    worker: null,
+    selectedId: "",
+    detail: null,
+    events: [],
+    polling: false,
+    timer: null
+  };
+
+  var STATE_LABELS = {
+    queued: "в очереди",
+    collecting: "сбор",
+    waiting_agent: "ожидает исполнителя",
+    running: "выполняется",
+    waiting_user: "нужно решение",
+    pausing: "пауза запрошена",
+    cancelling: "отмена запрошена",
+    paused: "пауза",
+    succeeded: "готово",
+    failed: "ошибка",
+    cancelled: "отменено",
+    stale: "устарело"
+  };
+
+  var EVENT_LABELS = {
+    task_queued: "задача принята",
+    worker_started: "worker принял",
+    request_reserved: "запрос зарезервирован",
+    capture_saved: "ответ сохранён",
+    capture_failed: "ошибка ответа",
+    capture_unknown: "доставка неизвестна",
+    pause_requested: "пауза запрошена",
+    task_paused: "пауза подтверждена",
+    cancel_requested: "отмена запрошена",
+    task_cancelled: "отмена подтверждена",
+    task_resumed: "продолжение",
+    task_waiting_user: "нужно решение",
+    task_succeeded: "цель завершена"
+  };
+
+  function clear(node) {
+    while (node && node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function elem(tag, className, value) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (value !== undefined && value !== null) node.textContent = String(value);
+    return node;
+  }
+
+  function label(value) {
+    return STATE_LABELS[value] || value || "—";
+  }
+
+  function findTask(taskId) {
+    return state.tasks.find(function (task) { return task.taskId === taskId; }) || null;
+  }
+
+  function selectedTask() {
+    return findTask(state.selectedId);
+  }
+
+  function summaryCounts() {
+    var active = 0;
+    var attention = 0;
+    state.tasks.forEach(function (task) {
+      if (["succeeded", "failed", "cancelled", "stale"].indexOf(task.state) === -1) {
+        active += 1;
+      }
+      if (["waiting_user", "failed", "stale"].indexOf(task.state) !== -1) {
+        attention += 1;
+      }
+    });
+    return { active: active, attention: attention };
+  }
+
+  function updateStrip(error) {
+    var dot = qs("[data-task-dot]");
+    var text = qs("[data-task-strip-text]");
+    if (!dot || !text) return;
+    dot.className = "ka-task-dot";
+    if (error) {
+      text.textContent = "Контент-задачи: нет связи";
+      dot.classList.add("unknown");
+      return;
+    }
+    var counts = summaryCounts();
+    if (!state.tasks.length) {
+      text.textContent = "Контент-задачи: нет";
+      return;
+    }
+    var worker = state.worker && state.worker.status === "online" ? "online" : "unknown";
+    text.textContent =
+      "Задачи: активных " + counts.active + " · внимание " + counts.attention
+      + " · worker " + worker;
+    if (counts.attention) dot.classList.add("attention");
+    else if (counts.active) dot.classList.add("active");
+    else dot.classList.add("unknown");
+  }
+
+  async function refresh(forceSelect) {
+    if (state.polling) return;
+    state.polling = true;
+    try {
+      var payload = await api("/api/content/tasks");
+      state.tasks = payload.tasks || [];
+      state.worker = payload.worker || null;
+      updateStrip("");
+      if (state.selectedId && !findTask(state.selectedId)) {
+        state.selectedId = "";
+      }
+      if (!state.selectedId && (forceSelect || !qs('[data-modal="content-tasks"]').hidden)) {
+        var preferred = state.tasks.find(function (task) {
+          return ["succeeded", "failed", "cancelled", "stale"].indexOf(task.state) === -1;
+        }) || state.tasks[0];
+        if (preferred) state.selectedId = preferred.taskId;
+      }
+      render();
+      if (state.selectedId && !qs('[data-modal="content-tasks"]').hidden) {
+        await loadEvents(state.selectedId);
+      }
+    } catch (err) {
+      updateStrip(err.message);
+      var summary = qs("[data-task-monitor-summary]");
+      if (summary) summary.textContent = "Монитор недоступен: " + err.message;
+    } finally {
+      state.polling = false;
+    }
+  }
+
+  function render() {
+    renderSummary();
+    renderList();
+    renderDetail();
+  }
+
+  function renderSummary() {
+    var host = qs("[data-task-monitor-summary]");
+    if (!host) return;
+    var counts = summaryCounts();
+    var worker = state.worker || {};
+    var health = worker.status === "online"
+      ? "worker online"
+      : ("worker unknown" + (worker.lastHeartbeatAt
+        ? " · последний heartbeat " + worker.lastHeartbeatAt
+        : " · heartbeat не получен"));
+    host.textContent =
+      "Активных: " + counts.active + " · требуют внимания: " + counts.attention
+      + " · " + health + " · " + state.tasks.length + " записей";
+    host.classList.toggle("ka-task-unknown", worker.status !== "online");
+  }
+
+  function renderList() {
+    var host = qs("[data-task-list]");
+    if (!host) return;
+    clear(host);
+    if (!state.tasks.length) {
+      host.appendChild(elem("p", "ka-hint", "Задач нет."));
+      return;
+    }
+    state.tasks.slice().reverse().forEach(function (task) {
+      var button = elem("button", "ka-task-item");
+      button.type = "button";
+      if (task.taskId === state.selectedId) button.classList.add("active");
+      button.appendChild(elem(
+        "span",
+        "ka-task-item-title",
+        task.pageTitle || task.pageId
+      ));
+      button.appendChild(elem(
+        "span",
+        "ka-task-item-meta",
+        label(task.state) + " · " + task.phase
+          + " · " + task.progress.captured + "/" + task.progress.selected
+      ));
+      button.addEventListener("click", function () {
+        state.selectedId = task.taskId;
+        state.events = [];
+        render();
+        loadEvents(task.taskId);
+      });
+      host.appendChild(button);
+    });
+  }
+
+  function renderDetail() {
+    var host = qs("[data-task-detail]");
+    var controls = {
+      pause: qs('[data-task-control="pause"]'),
+      cancel: qs('[data-task-control="cancel"]'),
+      resume: qs('[data-task-control="resume"]')
+    };
+    if (!host) return;
+    clear(host);
+    var task = selectedTask();
+    if (!task) {
+      host.appendChild(elem("p", "ka-hint", "Задача не выбрана."));
+      Object.keys(controls).forEach(function (key) { controls[key].hidden = true; });
+      return;
+    }
+    host.appendChild(elem("h3", "ka-content-title", task.pageTitle || task.pageId));
+    host.appendChild(elem("p", "ka-hint", "pageId: " + task.pageId + " · taskId: " + task.taskId));
+    host.appendChild(elem("p", "", "Состояние: " + label(task.state) + " · фаза: " + task.phase));
+    if (task.requestedState) {
+      host.appendChild(elem(
+        "p",
+        "ka-content-warning",
+        "Запрошено: " + label(task.requestedState) + " · ожидает подтверждения worker"
+      ));
+    }
+    if (task.failureReason) {
+      host.appendChild(elem("p", "ka-task-error", "Причина: " + task.failureReason));
+    }
+    host.appendChild(elem(
+      "p",
+      "ka-hint",
+      "Снимок: " + task.plan.inputSnapshotId
+        + " · engine: " + task.plan.engine
+        + " · глубина: " + task.plan.depth
+        + " · N: " + task.plan.referencesRequested
+    ));
+    host.appendChild(elem(
+      "p",
+      "",
+      "URL: " + task.progress.captured + " сохранено из " + task.progress.selected
+        + " · reserved: " + task.progress.reserved
+        + " · in-flight: " + task.progress.inFlight
+        + " · remaining: " + task.progress.remaining
+    ));
+    if (task.result) {
+      host.appendChild(elem(
+        "p",
+        "",
+        "Результат: " + (task.result.goalCompleted ? "цель выполнена" : "не выполнена")
+          + " · captured " + task.result.captured
+          + " · failed " + task.result.failed
+      ));
+    }
+    if ((task.captures || []).length) {
+      var list = elem("ul", "ka-task-captures");
+      task.captures.forEach(function (capture) {
+        list.appendChild(elem(
+          "li",
+          "",
+          (capture.title || "(без заголовка)") + " · " + capture.url
+            + (capture.truncated ? " · truncated" : "")
+        ));
+      });
+      host.appendChild(list);
+    }
+
+    var terminal = ["succeeded", "failed", "cancelled", "stale"].indexOf(task.state) !== -1;
+    controls.pause.hidden = terminal
+      || ["paused", "pausing", "cancelling", "waiting_user"].indexOf(task.state) !== -1;
+    controls.cancel.hidden = terminal || task.state === "cancelling";
+    controls.resume.hidden = task.state !== "paused";
+    controls.pause.disabled = !!task.requestedState;
+    controls.cancel.disabled = task.state === "cancelling";
+    controls.resume.disabled = !!task.requestedState;
+  }
+
+  async function loadEvents(taskId) {
+    if (!taskId || taskId !== state.selectedId) return;
+    try {
+      var payload = await api(
+        "/api/content/tasks/" + encodeURIComponent(taskId) + "/events?after=0&limit=200"
+      );
+      if (taskId !== state.selectedId) return;
+      state.events = payload.events || [];
+      renderEvents();
+    } catch (err) {
+      var host = qs("[data-task-events]");
+      if (!host) return;
+      clear(host);
+      host.appendChild(elem("p", "ka-task-error", "События недоступны: " + err.message));
+    }
+  }
+
+  function renderEvents() {
+    var host = qs("[data-task-events]");
+    if (!host) return;
+    clear(host);
+    if (!state.events.length) {
+      host.appendChild(elem("p", "ka-hint", "Событий пока нет."));
+      return;
+    }
+    state.events.slice().reverse().forEach(function (event) {
+      var row = elem("div", "ka-task-event");
+      row.appendChild(elem("span", "ka-task-event-seq", event.sequence));
+      row.appendChild(elem(
+        "span",
+        "ka-task-event-type",
+        EVENT_LABELS[event.type] || event.type
+      ));
+      var data = [];
+      if (event.url) data.push(event.url);
+      if (event.title) data.push(event.title);
+      if (event.reason) data.push(event.reason);
+      if (event.error) data.push(event.error);
+      if (event.bytes !== undefined) data.push(event.bytes + " байт");
+      if (!data.length && event.at) data.push(event.at);
+      row.appendChild(elem("span", "ka-task-event-data", data.join(" · ")));
+      host.appendChild(row);
+    });
+  }
+
+  async function controlTask(action) {
+    var task = selectedTask();
+    if (!task) return;
+    var buttons = qsa("[data-task-control]");
+    buttons.forEach(function (button) { button.disabled = true; });
+    try {
+      await api(
+        "/api/content/tasks/" + encodeURIComponent(task.taskId) + "/" + action,
+        { method: "POST", body: formData({}) }
+      );
+      setStatus("Команда отправлена: " + action + " · подтверждение придёт от worker");
+      await refresh();
+    } catch (err) {
+      setStatus("Ошибка команды: " + err.message, true);
+    } finally {
+      buttons.forEach(function (button) { button.disabled = false; });
+      renderDetail();
+    }
+  }
+
+  function openMonitor() {
+    KA.openModal("content-tasks");
+    refresh(true);
+  }
+
+  function bind() {
+    qsa("[data-task-control]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        controlTask(button.dataset.taskControl);
+      });
+    });
+    var refreshButton = qs("[data-task-refresh]");
+    if (refreshButton) refreshButton.addEventListener("click", function () { refresh(); });
+    state.timer = setInterval(function () {
+      if (!document.hidden) refresh();
+    }, 1500);
+  }
+
+  KA.registerAction("content-tasks", openMonitor);
+  bind();
+  refresh();
+})();

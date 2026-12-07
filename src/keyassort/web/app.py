@@ -53,6 +53,7 @@ from keyassort.collect import (
     XmlRiverCollector,
 )
 from keyassort.content import ContentError, ContentService
+from keyassort.content_tasks import TaskService, TaskWorker
 from keyassort.kap import KapProject
 from keyassort.niche import NicheAnalysis
 from keyassort.positions import PositionColumn, PositionStore
@@ -2711,11 +2712,16 @@ def create_app(
     @contextlib.asynccontextmanager
     async def lifespan(application: FastAPI):  # noqa: ANN202
         daemon = getattr(application.state, "autocheck_daemon", None)
+        worker = getattr(application.state, "content_task_worker", None)
         if daemon is not None:
             await daemon.start()
+        if worker is not None:
+            worker.start()
         try:
             yield
         finally:
+            if worker is not None:
+                worker.stop()
             if daemon is not None:
                 await daemon.stop()
 
@@ -2754,6 +2760,7 @@ def create_app(
             (STATIC_DIR / "workspace-tools.js").stat().st_mtime,
             (STATIC_DIR / "workspace-import.js").stat().st_mtime,
             (STATIC_DIR / "content.js").stat().st_mtime,
+            (STATIC_DIR / "content-tasks.js").stat().st_mtime,
         )
         app.state.asset_version = str(int(asset_mtime))
     except OSError:
@@ -2808,6 +2815,12 @@ def create_app(
         collector_for=autocheck_collector_for,
         interval=daemon_interval,
         enabled=not readonly and daemon_flag not in ("0", "false", "no", "off"),
+    )
+    worker_flag = os.environ.get("KEYASSORT_CONTENT_WORKER", "1").strip().lower()
+    app.state.content_task_worker = (
+        TaskWorker(project_path)
+        if not readonly and worker_flag not in ("0", "false", "no", "off")
+        else None
     )
 
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -3199,6 +3212,74 @@ def create_app(
     def content_snapshot(request: Request, snapshot_id: str):
         with _open(request.app.state.kap_path, readonly=True) as project:
             return _call(ContentService(project).read_snapshot, snapshot_id)
+
+    @app.get("/api/content/tasks")
+    def content_tasks(request: Request, page_id: str = ""):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(
+                TaskService(project).list_tasks, page_id.strip() or None
+            )
+
+    @app.get("/api/content/tasks/{task_id}")
+    def content_task(request: Request, task_id: str):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(TaskService(project).get_task, task_id)
+
+    @app.get("/api/content/tasks/{task_id}/events")
+    def content_task_events(
+        request: Request, task_id: str, after: int = 0, limit: int = 200
+    ):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(
+                TaskService(project).read_events, task_id, after, limit
+            )
+
+    @app.post("/api/content/tasks/prepare")
+    def content_task_prepare(
+        request: Request,
+        page_id: str = Form(...),
+        goal: str = Form("references"),
+        provider: str = Form("fake"),
+    ):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(
+                TaskService(project).prepare,
+                page_id,
+                goal=goal,
+                provider=provider,
+            )
+
+    @app.post("/api/content/tasks", dependencies=writable)
+    def content_task_start(
+        request: Request,
+        page_id: str = Form(...),
+        goal: str = Form("references"),
+        provider: str = Form("fake"),
+        idempotency_key: str = Form(""),
+    ):
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            return _call(
+                TaskService(project).start,
+                page_id,
+                goal=goal,
+                provider=provider,
+                idempotency_key=idempotency_key,
+            )
+
+    @app.post("/api/content/tasks/{task_id}/pause", dependencies=writable)
+    def content_task_pause(request: Request, task_id: str):
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            return _call(TaskService(project).request_pause, task_id)
+
+    @app.post("/api/content/tasks/{task_id}/cancel", dependencies=writable)
+    def content_task_cancel(request: Request, task_id: str):
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            return _call(TaskService(project).request_cancel, task_id)
+
+    @app.post("/api/content/tasks/{task_id}/resume", dependencies=writable)
+    def content_task_resume(request: Request, task_id: str):
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            return _call(TaskService(project).resume, task_id)
 
     @app.get("/api/workspace/phrases")
     def workspace_phrases(

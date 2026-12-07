@@ -1587,6 +1587,14 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
 .ka-content-task-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .ka-content-task-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0; align-items: flex-end; }
 .ka-content-task-actions select { min-width: 150px; }
+.ka-content-artifact-intro h3 { margin: 4px 0; }
+.ka-content-artifact-table { border-collapse: collapse; width: 100%; margin: 8px 0; font-size: 12px; }
+.ka-content-artifact-table th,
+.ka-content-artifact-table td { border: 1px solid #d8ded9; padding: 4px 7px; text-align: left; vertical-align: top; }
+.ka-content-artifact-table th { background: #f3f6f3; font-weight: 600; }
+.ka-content-artifact-form { border-top: 1px solid #d8ded9; padding-top: 8px; display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+.ka-content-artifact-form h4 { flex-basis: 100%; margin: 0; }
+.ka-content-artifact-form input[type="text"] { min-width: 220px; }
 .ka-dialog-source { width: min(900px, 96vw); }
 .ka-source-body {
   margin: 0;

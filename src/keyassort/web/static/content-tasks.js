@@ -43,8 +43,23 @@
     stale: "устарело"
   };
 
+  var GOAL_LABELS = {
+    references: "референсы",
+    brief: "бриф",
+    draft: "бриф + черновик"
+  };
+
+  var PHASE_LABELS = {
+    queued: "очередь",
+    capture: "сохранение тел",
+    authoring: "ожидает brief/map и self-check",
+    done: "завершено",
+    cancelled: "отменено"
+  };
+
   var EVENT_LABELS = {
     task_queued: "задача принята",
+    authoring_requested: "референсы сохранены · ожидается автор",
     worker_started: "worker принял",
     request_reserved: "запрос зарезервирован",
     capture_saved: "ответ сохранён",
@@ -74,6 +89,14 @@
 
   function label(value) {
     return STATE_LABELS[value] || value || "—";
+  }
+
+  function phaseLabel(value) {
+    return PHASE_LABELS[value] || value || "—";
+  }
+
+  function goalLabel(value) {
+    return GOAL_LABELS[value] || value || "—";
   }
 
   function findTask(taskId) {
@@ -194,7 +217,8 @@
       button.appendChild(elem(
         "span",
         "ka-task-item-meta",
-        label(task.state) + " · " + task.phase
+        label(task.state) + " · " + goalLabel(task.goal)
+          + " · " + phaseLabel(task.phase)
           + " · " + task.progress.captured + "/" + task.progress.selected
       ));
       button.addEventListener("click", function () {
@@ -224,7 +248,7 @@
     }
     host.appendChild(elem("h3", "ka-content-title", task.pageTitle || task.pageId));
     host.appendChild(elem("p", "ka-hint", "pageId: " + task.pageId + " · taskId: " + task.taskId));
-    host.appendChild(elem("p", "", "Состояние: " + label(task.state) + " · фаза: " + task.phase));
+    host.appendChild(elem("p", "", "Состояние: " + label(task.state) + " · фаза: " + phaseLabel(task.phase)));
     if (task.requestedState) {
       host.appendChild(elem(
         "p",
@@ -289,7 +313,7 @@
 
     var terminal = ["succeeded", "failed", "cancelled", "stale"].indexOf(task.state) !== -1;
     controls.pause.hidden = terminal
-      || ["paused", "pausing", "cancelling", "waiting_user"].indexOf(task.state) !== -1;
+      || ["paused", "pausing", "cancelling", "waiting_user", "waiting_agent"].indexOf(task.state) !== -1;
     controls.cancel.hidden = terminal || task.state === "cancelling";
     controls.resume.hidden = task.state !== "paused";
     controls.pause.disabled = !!task.requestedState;

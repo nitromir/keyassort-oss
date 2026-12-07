@@ -1,0 +1,724 @@
+"""Validated brief, map, draft and self-check artifacts.
+
+Artifacts are stored beside the project in ``<project.kap>.content/artifacts``.
+Registration is the only write path: the server checks the file bytes, the
+artifact schema, the page/snapshot/pack binding and the referenced immutable
+source versions before it records a receipt.  Old versions are never replaced;
+a correction creates a new version and makes an older self-check stale.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .content import ContentError, ContentService
+from .content_sources import SourceError, SourceStore
+from .content_tasks import TaskService
+
+__all__ = ["ArtifactError", "ArtifactService", "ARTIFACT_SCHEMA_VERSION"]
+
+ARTIFACT_SCHEMA_VERSION = 1
+MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
+KINDS = {
+    "brief": "brief.md",
+    "map": "map.json",
+    "draft": "draft.md",
+    "self_check": "self-check.json",
+}
+AUTHORING_GOALS = ("brief", "draft")
+_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_HEADING_RE = re.compile(r"^#{1,3} \S", re.MULTILINE)
+
+
+class ArtifactError(ContentError):
+    """Artifact bytes, schema or binding are not acceptable."""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(
+        dir=str(path.parent), prefix=".tmp-", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _atomic_json(path: Path, payload: Any) -> None:
+    _atomic_write(
+        path,
+        (
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8"),
+    )
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        with path.open(encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ArtifactError(f"cannot read artifact {path.name}: {exc}") from exc
+
+
+def _clean_text(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _version_summary(meta: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: meta.get(key)
+        for key in (
+            "artifactVersionId",
+            "kind",
+            "file",
+            "originalName",
+            "pageId",
+            "inputSnapshotId",
+            "taskId",
+            "packId",
+            "packVersion",
+            "contentDigest",
+            "bytes",
+            "registeredAt",
+            "sourceVersionIds",
+            "commission",
+            "result",
+            "artifactVersionIds",
+        )
+    }
+
+
+class ArtifactService:
+    """Immutable, version-bound registration of authoring results."""
+
+    def __init__(self, project: Any) -> None:
+        self.project = project
+        self.content = ContentService(project)
+        self.sources = SourceStore(project.path)
+        self.tasks = TaskService(project)
+        self.root = Path(str(project.path) + ".content") / "artifacts"
+
+    # ------------------------------------------------------------------
+    # read
+    # ------------------------------------------------------------------
+    def read_page(
+        self,
+        page_id: str,
+        *,
+        input_snapshot_id: str = "",
+        task_id: str = "",
+    ) -> dict[str, Any]:
+        page = self.content.get_page(page_id)
+        snapshot = self._snapshot(page_id, input_snapshot_id)
+        task = self.tasks.get_task(task_id) if task_id else None
+        if task is not None:
+            if task.get("pageId") != page_id:
+                raise ArtifactError("task belongs to another page")
+            if task.get("plan", {}).get("inputSnapshotId") != snapshot.get(
+                "inputSnapshotId"
+            ):
+                raise ArtifactError("task belongs to another input snapshot")
+        source_ids = self._source_ids(page_id, snapshot, task)
+        versions = self._versions(
+            page_id, str(snapshot.get("inputSnapshotId")), task_id
+        )
+        latest = {
+            kind: (items[0] if items else None) for kind, items in versions.items()
+        }
+        expected = (
+            ["brief", "map", "draft"]
+            if task is not None and task.get("goal") == "draft"
+            else ["brief", "map"]
+        )
+        check = self._current_check(latest, expected)
+        stale = int(page.get("recordRevision") or 0) != int(
+            snapshot.get("pageRecordRevision") or 0
+        )
+        return {
+            "schemaVersion": ARTIFACT_SCHEMA_VERSION,
+            "pageId": page_id,
+            "pageTitle": page.get("workingTitle"),
+            "language": page.get("language"),
+            "inputSnapshotId": snapshot.get("inputSnapshotId"),
+            "pageRecordRevision": snapshot.get("pageRecordRevision"),
+            "stale": stale,
+            "taskId": task_id or None,
+            "goal": task.get("goal") if task else None,
+            "pack": {
+                "packId": self._pack_id(task, str(snapshot.get("inputSnapshotId"))),
+                "packVersion": 1,
+                "sourceVersionIds": source_ids,
+            },
+            "versions": versions,
+            "latest": latest,
+            "selfCheck": check,
+            "readiness": {
+                "brief": bool(latest["brief"] and latest["map"]),
+                "draft": bool(latest["draft"]),
+                "selfCheckPassed": check["current"] is not None,
+                "goalCompleted": bool(
+                    check["current"] is not None
+                    and latest["brief"]
+                    and latest["map"]
+                    and (expected != ["brief", "map"] or latest["draft"])
+                ),
+            },
+        }
+
+    def read_content(
+        self, version_id: str, *, offset: int = 0, limit: int = 4000
+    ) -> dict[str, Any]:
+        meta = self._meta(version_id)
+        path = self._version_dir(meta) / str(meta["file"])
+        if not path.exists():
+            raise ArtifactError("artifact body is missing")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ArtifactError(f"cannot read artifact body: {exc}") from exc
+        offset_value = max(0, int(offset))
+        limit_value = max(500, min(int(limit), 10000))
+        chunk = text[offset_value : offset_value + limit_value]
+        next_offset = offset_value + len(chunk)
+        return {
+            "artifactVersionId": version_id,
+            "meta": meta,
+            "offset": offset_value,
+            "limit": limit_value,
+            "totalChars": len(text),
+            "content": chunk,
+            "nextOffset": next_offset if next_offset < len(text) else None,
+            "done": next_offset >= len(text),
+        }
+
+    # ------------------------------------------------------------------
+    # register
+    # ------------------------------------------------------------------
+    def register(
+        self,
+        page_id: str,
+        kind: str,
+        filename: str,
+        content: bytes | str,
+        *,
+        input_snapshot_id: str = "",
+        task_id: str = "",
+        commission: str = "",
+    ) -> dict[str, Any]:
+        if kind not in KINDS:
+            raise ArtifactError(f"unsupported artifact kind: {kind}")
+        page = self.content.get_page(page_id)
+        snapshot = self._snapshot(page_id, input_snapshot_id)
+        if snapshot.get("status") != "ready":
+            raise ArtifactError("input snapshot is not ready")
+        try:
+            snapshot_id = str(snapshot["inputSnapshotId"])
+        except KeyError as exc:
+            raise ArtifactError("input snapshot has no identity") from exc
+        task = self.tasks.get_task(task_id) if task_id else None
+        if task is not None and task.get("pageId") != page_id:
+            raise ArtifactError("task belongs to another page")
+        if (
+            task is not None
+            and task.get("plan", {}).get("inputSnapshotId") != snapshot_id
+        ):
+            raise ArtifactError("task belongs to another input snapshot")
+        source_ids = self._source_ids(page_id, snapshot, task)
+        if kind == "draft":
+            self._require_draft_commission(task, commission)
+        elif task is not None and kind in ("brief", "map", "self_check"):
+            if task.get("goal") not in AUTHORING_GOALS:
+                raise ArtifactError("task goal does not include authoring")
+        raw, text = self._decode(content)
+        parsed: Any = None
+        if kind == "brief":
+            self._require_heading(text, "brief.md")
+            self._validate_brief_dependencies(
+                page, snapshot, task, source_ids, snapshot_id
+            )
+        elif kind == "map":
+            parsed = self._validate_map(text, page_id, snapshot_id, task, source_ids)
+        elif kind == "draft":
+            if not text.strip():
+                raise ArtifactError("draft.md is empty")
+        else:
+            parsed = self._validate_self_check(
+                text, page, snapshot_id, task, source_ids
+            )
+        digest = hashlib.sha256(raw).hexdigest()
+        version_id = hashlib.sha256(
+            (f"{kind}\0{page_id}\0{snapshot_id}\0{digest}\0{task_id}").encode("utf-8")
+        ).hexdigest()[:32]
+        directory = self.root / page_id / snapshot_id / kind / version_id
+        meta_path = directory / "meta.json"
+        if meta_path.exists():
+            existing = _read_json(meta_path)
+            completed_task = None
+            if (
+                kind == "self_check"
+                and existing.get("result") == "passed"
+                and task_id
+                and self.tasks.get_task(task_id).get("state") == "waiting_agent"
+            ):
+                completed_task = self.tasks.complete_authoring(
+                    task_id,
+                    existing.get("artifactVersionIds") or [],
+                    version_id,
+                )
+            return {
+                "artifact": existing,
+                "page": self.read_page(
+                    page_id,
+                    input_snapshot_id=snapshot_id,
+                    task_id=task_id,
+                ),
+                "task": completed_task
+                or (self.tasks.get_task(task_id) if task_id else None),
+            }
+        file_name = KINDS[kind]
+        _atomic_write(directory / file_name, raw)
+        safe_name = Path(str(filename or file_name)).name[:128] or file_name
+        meta = {
+            "schemaVersion": ARTIFACT_SCHEMA_VERSION,
+            "artifactVersionId": version_id,
+            "kind": kind,
+            "file": file_name,
+            "originalName": safe_name,
+            "pageId": page_id,
+            "inputSnapshotId": snapshot_id,
+            "taskId": task_id,
+            "packId": self._pack_id(task, snapshot_id),
+            "packVersion": 1,
+            "sourceVersionIds": source_ids,
+            "contentDigest": digest,
+            "bytes": len(raw),
+            "registeredAt": _now(),
+            "commission": _clean_text(commission) or None,
+            "result": parsed.get("result") if isinstance(parsed, dict) else None,
+            "artifactVersionIds": (
+                parsed.get("artifactVersionIds") if isinstance(parsed, dict) else None
+            ),
+        }
+        # meta.json is the commit marker: content is durable before the receipt.
+        _atomic_json(meta_path, meta)
+        completed_task = None
+        if kind == "self_check" and meta.get("result") == "passed" and task_id:
+            completed_task = self.tasks.complete_authoring(
+                task_id,
+                parsed.get("artifactVersionIds") or [],
+                version_id,
+            )
+        return {
+            "artifact": meta,
+            "page": self.read_page(
+                page_id,
+                input_snapshot_id=snapshot_id,
+                task_id=task_id,
+            ),
+            "task": completed_task
+            or (self.tasks.get_task(task_id) if task_id else None),
+        }
+
+    # ------------------------------------------------------------------
+    # binding helpers
+    # ------------------------------------------------------------------
+    def _snapshot(self, page_id: str, snapshot_id: str) -> dict[str, Any]:
+        if snapshot_id:
+            snapshot = self.content.read_snapshot(snapshot_id)
+        else:
+            snapshot = self.content.latest_snapshot(page_id)
+        if snapshot is None:
+            raise ArtifactError("input snapshot is missing")
+        if snapshot.get("pageId") != page_id:
+            raise ArtifactError("input snapshot belongs to another page")
+        return snapshot
+
+    @staticmethod
+    def _pack_id(task: dict[str, Any] | None, snapshot_id: str) -> str:
+        if task is not None:
+            return str(task.get("planDigest") or task.get("taskId") or snapshot_id)
+        return f"snapshot:{snapshot_id}"
+
+    @staticmethod
+    def _task_sources(task: dict[str, Any] | None) -> list[str]:
+        if task is None:
+            return []
+        return sorted(
+            {
+                str(item.get("sourceVersionId"))
+                for item in task.get("captures") or []
+                if item.get("sourceVersionId")
+            }
+        )
+
+    def _source_ids(
+        self,
+        page_id: str,
+        snapshot: dict[str, Any],
+        task: dict[str, Any] | None,
+    ) -> list[str]:
+        if task is not None:
+            return self._task_sources(task)
+        listed = self.sources.list_sources(page_id=page_id, limit=200)
+        snapshot_id = str(snapshot.get("inputSnapshotId") or "")
+        found = []
+        for item in listed["sources"]:
+            source_id = str(item["sourceVersionId"])
+            try:
+                meta = self.sources.get_meta(source_id)
+            except SourceError:
+                continue
+            if meta.get("inputSnapshotId") != snapshot_id:
+                continue
+            found.append(source_id)
+        return sorted(set(found))
+
+    def _versions(
+        self, page_id: str, snapshot_id: str, task_id: str
+    ) -> dict[str, list[dict[str, Any]]]:
+        versions: dict[str, list[dict[str, Any]]] = {kind: [] for kind in KINDS}
+        base = self.root / page_id / snapshot_id
+        if not base.is_dir():
+            return versions
+        for kind in KINDS:
+            directory = base / kind
+            if not directory.is_dir():
+                continue
+            for path in directory.glob("*/meta.json"):
+                if not _ID_RE.fullmatch(path.parent.name):
+                    continue
+                try:
+                    meta = _read_json(path)
+                except ArtifactError:
+                    continue
+                if task_id and meta.get("taskId") != task_id:
+                    continue
+                versions[kind].append(_version_summary(meta))
+        for items in versions.values():
+            items.sort(
+                key=lambda item: (
+                    str(item.get("registeredAt") or ""),
+                    str(item.get("artifactVersionId") or ""),
+                ),
+                reverse=True,
+            )
+        return versions
+
+    def _current_check(
+        self, latest: dict[str, Any], expected: list[str]
+    ) -> dict[str, Any]:
+        check = latest.get("self_check")
+        if check is None:
+            return {"current": None, "state": "missing"}
+        ids = {str(value) for value in check.get("artifactVersionIds") or []}
+        wanted = {
+            str(latest[kind]["artifactVersionId"])
+            for kind in expected
+            if latest.get(kind)
+        }
+        if check.get("result") != "passed":
+            return {"current": None, "state": "blocked", "version": check}
+        if len(wanted) != len(expected) or ids != wanted:
+            return {"current": None, "state": "stale", "version": check}
+        return {"current": check, "state": "passed", "version": check}
+
+    def _meta(self, version_id: str) -> dict[str, Any]:
+        if not _ID_RE.fullmatch(str(version_id or "")):
+            raise ArtifactError("invalid artifact version id")
+        if not self.root.exists():
+            raise ArtifactError("artifact version not found")
+        for path in self.root.glob(f"*/*/*/{version_id}/meta.json"):
+            version = path.parent
+            kind = version.parent
+            snapshot = kind.parent
+            page = snapshot.parent
+            if version.name != version_id or kind.name not in KINDS:
+                continue
+            if not _ID_RE.fullmatch(page.name) or not _ID_RE.fullmatch(snapshot.name):
+                continue
+            return _read_json(path)
+        raise ArtifactError("artifact version not found")
+
+    def _version_dir(self, meta: dict[str, Any]) -> Path:
+        return (
+            self.root
+            / str(meta["pageId"])
+            / str(meta["inputSnapshotId"])
+            / str(meta["kind"])
+            / str(meta["artifactVersionId"])
+        )
+
+    # ------------------------------------------------------------------
+    # validation
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _decode(content: bytes | str) -> tuple[bytes, str]:
+        if isinstance(content, str):
+            raw = content.encode("utf-8")
+        elif isinstance(content, (bytes, bytearray)):
+            raw = bytes(content)
+        else:
+            raise ArtifactError("artifact content must be text")
+        if not raw:
+            raise ArtifactError("artifact file is empty")
+        if len(raw) > MAX_ARTIFACT_BYTES:
+            raise ArtifactError("artifact file is too large")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ArtifactError("artifact file is not valid UTF-8") from exc
+        if "\x00" in text:
+            raise ArtifactError("artifact file contains NUL bytes")
+        return raw, text
+
+    @staticmethod
+    def _require_heading(text: str, name: str) -> None:
+        if not text.strip():
+            raise ArtifactError(f"{name} is empty")
+        if _HEADING_RE.search(text) is None:
+            raise ArtifactError(f"{name} has no H1/H2/H3 heading")
+
+    def _require_draft_commission(
+        self, task: dict[str, Any] | None, commission: str
+    ) -> None:
+        if task is None:
+            raise ArtifactError("draft.md requires a commissioned draft task")
+        if task.get("goal") != "draft":
+            raise ArtifactError("draft.md requires a separately commissioned draft")
+        if not (task.get("plan") or {}).get("commissionDraft"):
+            raise ArtifactError("draft.md was not commissioned by this task")
+        if not _clean_text(commission):
+            raise ArtifactError("draft commission reason is required")
+
+    def _require_source(
+        self, source_id: str, page_id: str, snapshot_id: str
+    ) -> dict[str, Any]:
+        try:
+            meta = self.sources.get_meta(source_id)
+        except SourceError as exc:
+            raise ArtifactError(f"unknown source version: {source_id}") from exc
+        if meta.get("pageId") != page_id:
+            raise ArtifactError("source version belongs to another page")
+        if meta.get("inputSnapshotId") != snapshot_id:
+            raise ArtifactError("source version belongs to another input snapshot")
+        return meta
+
+    def _validate_map(
+        self,
+        text: str,
+        page_id: str,
+        snapshot_id: str,
+        task: dict[str, Any] | None,
+        source_ids: list[str],
+    ) -> dict[str, Any]:
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ArtifactError(f"map.json is not valid JSON: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ArtifactError("map.json must be an object")
+        if payload.get("schemaVersion") != ARTIFACT_SCHEMA_VERSION:
+            raise ArtifactError("map.json schemaVersion is unsupported")
+        if payload.get("pageId") != page_id:
+            raise ArtifactError("map.json belongs to another page")
+        if payload.get("inputSnapshotId") != snapshot_id:
+            raise ArtifactError("map.json belongs to another input snapshot")
+        reads = payload.get("reads")
+        if not isinstance(reads, list):
+            raise ArtifactError("map.json reads must be a list")
+        for item in reads:
+            if not isinstance(item, dict):
+                raise ArtifactError("map.json read entry must be an object")
+            source_id = str(item.get("sourceVersionId") or "")
+            if not source_id:
+                raise ArtifactError("map.json read has no sourceVersionId")
+            self._require_source(source_id, page_id, snapshot_id)
+        assessments = payload.get("assessments") or []
+        if not isinstance(assessments, list):
+            raise ArtifactError("map.json assessments must be a list")
+        for item in assessments:
+            if not isinstance(item, dict):
+                raise ArtifactError("map.json assessment must be an object")
+            self._require_source(
+                str(item.get("sourceVersionId") or ""), page_id, snapshot_id
+            )
+        queries = payload.get("queries") or []
+        if not isinstance(queries, list):
+            raise ArtifactError("map.json queries must be a list")
+        for item in queries:
+            if not isinstance(item, dict) or not item.get("disposition"):
+                raise ArtifactError("map.json query needs a disposition")
+            try:
+                int(item.get("phraseId"))
+            except (TypeError, ValueError) as exc:
+                raise ArtifactError("map.json query has no phraseId") from exc
+        limitations = payload.get("limitations") or []
+        if not isinstance(limitations, list):
+            raise ArtifactError("map.json limitations must be a list")
+        for item in limitations:
+            if not isinstance(item, dict) or not _clean_text(item.get("reason")):
+                raise ArtifactError("map.json limitation needs a reason")
+            if item.get("kind") not in ("transport", "language"):
+                raise ArtifactError("map.json limitation kind is unsupported")
+        return payload
+
+    def _validate_brief_dependencies(
+        self,
+        page: dict[str, Any],
+        snapshot: dict[str, Any],
+        task: dict[str, Any] | None,
+        source_ids: list[str],
+        snapshot_id: str,
+    ) -> None:
+        versions = self._versions(
+            str(snapshot["pageId"]),
+            snapshot_id,
+            str(task.get("taskId") or "") if task else "",
+        )
+        maps = versions["map"]
+        if not maps:
+            raise ArtifactError(
+                "map.json checkpoint must be registered before brief.md"
+            )
+        meta = self._meta(str(maps[0]["artifactVersionId"]))
+        path = self._version_dir(meta) / str(meta["file"])
+        payload = self._read_map(path)
+        reads = {
+            str(item.get("sourceVersionId")): item
+            for item in payload.get("reads") or []
+            if item.get("complete") is True
+        }
+        assessments = {
+            str(item.get("sourceVersionId")): item
+            for item in payload.get("assessments") or []
+        }
+        for source_id in source_ids:
+            if source_id not in reads:
+                raise ArtifactError(
+                    "brief.md requires a complete reading checkpoint for every saved source"
+                )
+            if source_id not in assessments:
+                raise ArtifactError(
+                    "brief.md requires a separate assessment for every saved source"
+                )
+            self._require_source(source_id, str(snapshot["pageId"]), snapshot_id)
+        master_ids = {int(value) for value in snapshot.get("masterPhraseIds") or []}
+        disposed = {
+            int(item.get("phraseId"))
+            for item in payload.get("queries") or []
+            if item.get("phraseId") is not None
+        }
+        if master_ids - disposed:
+            raise ArtifactError("map.json does not dispose every result row")
+        comparable = 0
+        language = str(page.get("language") or "")
+        for item in assessments.values():
+            if (
+                item.get("comparable") is True
+                and str(item.get("language") or "") == language
+            ):
+                comparable += 1
+        limitations = payload.get("limitations") or []
+        if comparable < 5 and not any(
+            item.get("kind") == "language" for item in limitations
+        ):
+            raise ArtifactError(
+                "fewer than five comparable bodies need an explicit language limitation"
+            )
+        selected = (
+            len((task.get("plan") or {}).get("selectedUrls") or []) if task else 0
+        )
+        if (
+            task is not None
+            and len(source_ids) < selected
+            and not any(item.get("kind") == "transport" for item in limitations)
+        ):
+            raise ArtifactError(
+                "a transport shortfall needs a separate transport limitation reason"
+            )
+
+    @staticmethod
+    def _read_map(path: Path) -> dict[str, Any]:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ArtifactError(f"cannot read map.json checkpoint: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ArtifactError("map.json checkpoint is not an object")
+        return payload
+
+    def _validate_self_check(
+        self,
+        text: str,
+        page: dict[str, Any],
+        snapshot_id: str,
+        task: dict[str, Any] | None,
+        source_ids: list[str],
+    ) -> dict[str, Any]:
+        if task is None:
+            raise ArtifactError("self-check requires an authoring task")
+        if task.get("state") not in ("waiting_agent", "succeeded"):
+            raise ArtifactError("self-check requires a task waiting for authoring")
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ArtifactError(f"self-check.json is not valid JSON: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ArtifactError("self-check.json must be an object")
+        if payload.get("schemaVersion") != ARTIFACT_SCHEMA_VERSION:
+            raise ArtifactError("self-check.json schemaVersion is unsupported")
+        if payload.get("pageId") != page.get("pageId"):
+            raise ArtifactError("self-check.json belongs to another page")
+        if payload.get("inputSnapshotId") != snapshot_id:
+            raise ArtifactError("self-check.json belongs to another input snapshot")
+        if payload.get("result") not in ("passed", "blocked"):
+            raise ArtifactError("self-check.json result must be passed or blocked")
+        ids = payload.get("artifactVersionIds")
+        if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
+            raise ArtifactError("self-check.json artifactVersionIds must be a list")
+        if not _clean_text(payload.get("note")):
+            raise ArtifactError("self-check.json needs a note")
+        expected_kinds = ["brief", "map"]
+        if task.get("goal") == "draft":
+            expected_kinds.append("draft")
+        versions = self._versions(
+            str(page["pageId"]), snapshot_id, str(task.get("taskId") or "")
+        )
+        wanted = []
+        for kind in expected_kinds:
+            if not versions[kind]:
+                raise ArtifactError(f"self-check requires a registered {KINDS[kind]}")
+            wanted.append(versions[kind][0]["artifactVersionId"])
+        if sorted(ids) != sorted(wanted):
+            raise ArtifactError(
+                "self-check does not reference the current artifact versions"
+            )
+        for version_id in ids:
+            meta = self._meta(version_id)
+            if meta.get("taskId") != task.get("taskId"):
+                raise ArtifactError("self-check references another task's artifact")
+            if meta.get("sourceVersionIds") != source_ids:
+                raise ArtifactError("self-check references another pack's sources")
+        return payload

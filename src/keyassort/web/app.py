@@ -53,6 +53,7 @@ from keyassort.collect import (
     XmlRiverCollector,
 )
 from keyassort.content import ContentError, ContentService
+from keyassort.content_artifacts import ArtifactService
 from keyassort.content_sources import SourceStore
 from keyassort.content_tasks import TaskService, TaskWorker
 from keyassort.kap import KapProject
@@ -3258,6 +3259,59 @@ def create_app(
                 limit=limit,
             )
 
+    @app.get("/api/content/pages/{page_id}/artifacts")
+    def content_page_artifacts(
+        request: Request,
+        page_id: str,
+        input_snapshot_id: str = "",
+        task_id: str = "",
+    ):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(
+                ArtifactService(project).read_page,
+                page_id,
+                input_snapshot_id=input_snapshot_id.strip(),
+                task_id=task_id.strip(),
+            )
+
+    @app.post("/api/content/pages/{page_id}/artifacts", dependencies=writable)
+    def content_page_artifact_register(
+        request: Request,
+        page_id: str,
+        kind: str = Form(...),
+        filename: str = Form(""),
+        content: str = Form(...),
+        input_snapshot_id: str = Form(""),
+        task_id: str = Form(""),
+        commission: str = Form(""),
+    ):
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            return _call(
+                ArtifactService(project).register,
+                page_id,
+                kind,
+                filename,
+                content,
+                input_snapshot_id=input_snapshot_id.strip(),
+                task_id=task_id.strip(),
+                commission=commission,
+            )
+
+    @app.get("/api/content/artifacts/{version_id}")
+    def content_artifact(
+        request: Request,
+        version_id: str,
+        offset: int = 0,
+        limit: int = 4000,
+    ):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(
+                ArtifactService(project).read_content,
+                version_id,
+                offset=offset,
+                limit=limit,
+            )
+
     @app.get("/api/content/tasks/{task_id}")
     def content_task(request: Request, task_id: str):
         with _open(request.app.state.kap_path, readonly=True) as project:
@@ -3278,6 +3332,7 @@ def create_app(
         page_id: str = Form(...),
         goal: str = Form("references"),
         provider: str = Form("fake"),
+        commission: str = Form(""),
     ):
         with _open(request.app.state.kap_path, readonly=True) as project:
             return _call(
@@ -3285,6 +3340,8 @@ def create_app(
                 page_id,
                 goal=goal,
                 provider=provider,
+                commission_draft=commission.strip().lower()
+                in ("1", "true", "on", "yes"),
             )
 
     @app.post("/api/content/tasks", dependencies=writable)
@@ -3293,6 +3350,7 @@ def create_app(
         page_id: str = Form(...),
         goal: str = Form("references"),
         provider: str = Form("fake"),
+        commission: str = Form(""),
         idempotency_key: str = Form(""),
     ):
         with _open(request.app.state.kap_path, readonly=False) as project:
@@ -3301,6 +3359,8 @@ def create_app(
                 page_id,
                 goal=goal,
                 provider=provider,
+                commission_draft=commission.strip().lower()
+                in ("1", "true", "on", "yes"),
                 idempotency_key=idempotency_key,
             )
 

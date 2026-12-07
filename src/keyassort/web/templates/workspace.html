@@ -1910,14 +1910,25 @@
           <section data-content-panel="references" hidden>
             <div class="ka-content-task-box">
               <div class="ka-content-task-head">
-                <strong>Сбор референсов</strong>
-                <span class="ka-hint">fake provider · сеть не используется · 0 платных запросов</span>
+                <strong>Сбор и авторская задача</strong>
+                <span class="ka-hint">executor не запускается приложением · файлы принимаются только после проверки</span>
               </div>
               <div class="ka-content-task-actions">
+                <label class="ka-inline-label">Результат
+                  <select data-content-goal>
+                    <option value="references">Сохранённые референсы</option>
+                    <option value="brief">Бриф: brief.md + map.json</option>
+                    <option value="draft">Бриф + заказанный черновик</option>
+                  </select>
+                </label>
                 <label class="ka-inline-label">Reader
                   <select data-content-provider>
                     <option value="fake">fake (без сети)</option>
                   </select>
+                </label>
+                <label class="ka-inline-label" data-content-commission-wrap hidden>
+                  <input type="checkbox" data-content-commission>
+                  Отдельно заказываю черновик
                 </label>
                 <button type="button" class="ka-btn" data-content-task-prepare>Подготовить задачу</button>
                 <button type="button" class="ka-btn ka-btn-primary" data-content-task-start disabled>Старт</button>

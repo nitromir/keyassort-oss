@@ -374,6 +374,8 @@ def test_content_screen_markup_uses_real_sidecar_api() -> None:
         "data-content-migration-panel",
         "data-content-task-prepare",
         "data-content-provider",
+        "data-content-goal",
+        "data-content-commission",
         'data-modal="content-source"',
         "data-source-body",
         "data-source-more",
@@ -398,6 +400,10 @@ def test_content_screen_markup_uses_real_sidecar_api() -> None:
         "/api/content/tasks/prepare",
         "/api/content/tasks",
         "/api/content/reader/capabilities",
+        "/artifacts",
+        "manual-registration",
+        "self-check",
+        "Регистрация отклонена",
     ):
         assert marker in script, marker
     for marker in (

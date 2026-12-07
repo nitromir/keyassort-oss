@@ -34,7 +34,7 @@ __all__ = [
 ]
 
 TASK_SCHEMA_VERSION = 1
-SUPPORTED_GOALS = ("references",)
+SUPPORTED_GOALS = ("references", "brief", "draft")
 SUPPORTED_PROVIDERS = ("fake", "jina")
 TERMINAL_STATES = ("succeeded", "failed", "cancelled", "stale")
 NONTERMINAL_STATES = (
@@ -314,6 +314,7 @@ class TaskService:
                 "candidateCount": plan.get("candidateCount"),
                 "requestBudget": plan.get("requestBudget"),
                 "selectedUrls": plan.get("selectedUrls") or [],
+                "commissionDraft": bool(plan.get("commissionDraft")),
             },
             "progress": {
                 "selected": len(plan.get("selectedUrls") or []),
@@ -402,6 +403,7 @@ class TaskService:
         *,
         goal: str = "references",
         provider: str = "fake",
+        commission_draft: bool = False,
     ) -> dict[str, Any]:
         if goal not in SUPPORTED_GOALS:
             raise TaskError(f"unsupported task goal: {goal}")
@@ -459,6 +461,7 @@ class TaskService:
             "requestBudget": len(selected),
             "goal": goal,
             "provider": provider,
+            "commissionDraft": goal == "draft" and bool(commission_draft),
         }
         digest = hashlib.sha256(_canonical(plan_core).encode("utf-8")).hexdigest()[:32]
         plan = {
@@ -478,7 +481,9 @@ class TaskService:
         )
         reader_ready = provider == "fake" or JinaReaderProvider.from_env() is not None
         blocked = None
-        if not reader_ready:
+        if goal == "draft" and not commission_draft:
+            blocked = "draft requires a separate commission"
+        elif not reader_ready:
             blocked = f"{provider} reader is not configured"
         elif not selected:
             blocked = "input candidate set is empty"
@@ -490,6 +495,11 @@ class TaskService:
             "executor": False,
             "paidRequests": len(selected) if provider == "jina" else 0,
         }
+        if goal in ("brief", "draft"):
+            # No LLM is started by the application.  Files produced by an
+            # external author are accepted only through validated registration.
+            capabilities["executor"] = "manual-registration"
+            capabilities["automaticExecutor"] = False
         if provider == "jina":
             capabilities["available"] = reader_ready
         return {
@@ -510,6 +520,7 @@ class TaskService:
         *,
         goal: str = "references",
         provider: str = "fake",
+        commission_draft: bool = False,
         idempotency_key: str = "",
     ) -> dict[str, Any]:
         with _TASK_LOCK:
@@ -517,6 +528,7 @@ class TaskService:
                 page_id,
                 goal=goal,
                 provider=provider,
+                commission_draft=commission_draft,
                 idempotency_key=idempotency_key,
             )
 
@@ -526,9 +538,15 @@ class TaskService:
         *,
         goal: str = "references",
         provider: str = "fake",
+        commission_draft: bool = False,
         idempotency_key: str = "",
     ) -> dict[str, Any]:
-        prepared = self.prepare(page_id, goal=goal, provider=provider)
+        prepared = self.prepare(
+            page_id,
+            goal=goal,
+            provider=provider,
+            commission_draft=commission_draft,
+        )
         plan = prepared.get("plan")
         if plan is None or not prepared.get("canStart"):
             if plan is None:
@@ -590,6 +608,72 @@ class TaskService:
         self._save(task)
         return self._summary(task)
 
+    def complete_authoring(
+        self,
+        task_id: str,
+        artifact_version_ids: list[str],
+        self_check_version_id: str,
+    ) -> dict[str, Any]:
+        """Record the final durable receipt after validated registration.
+
+        Only :class:`~keyassort.content_artifacts.ArtifactService` calls this
+        after it has checked the files, schemas and version bindings.  HTTP and
+        UI clients never submit a completion receipt directly.
+        """
+        with _TASK_LOCK:
+            task = self._load(task_id)
+            if task.get("goal") not in ("brief", "draft"):
+                raise TaskError("task goal does not include authoring")
+            if task.get("state") == "succeeded":
+                result = task.get("result") or {}
+                if result.get("selfCheckId") == self_check_version_id:
+                    return self._summary(task)
+                raise TaskError("task is already completed with another receipt")
+            if task.get("state") != "waiting_agent":
+                raise TaskError("task is not waiting for authoring")
+            if task.get("goal") == "draft" and not (task.get("plan") or {}).get(
+                "commissionDraft"
+            ):
+                raise TaskError("draft task was not commissioned")
+            expected = 3 if task.get("goal") == "draft" else 2
+            versions = sorted(
+                {
+                    str(value)
+                    for value in artifact_version_ids or []
+                    if _clean_text(value)
+                }
+            )
+            if len(versions) != expected:
+                raise TaskError("final receipt does not cover every artifact")
+            if not _clean_text(self_check_version_id):
+                raise TaskError("final receipt requires a self-check version")
+            task["state"] = "succeeded"
+            task["phase"] = "done"
+            task["requestedState"] = None
+            task["lease"] = None
+            task["finishedAt"] = _now()
+            task["updatedAt"] = _now()
+            task["result"] = {
+                "goal": task.get("goal"),
+                "goalCompleted": True,
+                "requested": len((task.get("plan") or {}).get("selectedUrls") or []),
+                "captured": sum(
+                    1
+                    for item in task.get("attempts") or []
+                    if item.get("status") == "captured"
+                ),
+                "artifacts": versions,
+                "selfCheckId": self_check_version_id,
+                "note": (
+                    "validated brief/map registration and self-check recorded; "
+                    "publication and delivery are not included"
+                ),
+            }
+            task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+            self._append_event(task, "task_succeeded", task["result"])
+            self._save(task)
+            return self._summary(task)
+
     # ------------------------------------------------------------------
     # controls
     # ------------------------------------------------------------------
@@ -607,6 +691,8 @@ class TaskService:
             return self._summary(task)
         if task.get("state") in ("waiting_user", "failed", "stale"):
             raise TaskError("task waits for an explicit user decision")
+        if task.get("state") == "waiting_agent":
+            raise TaskError("task waits for authoring registration")
         task["requestedState"] = "pause"
         task["updatedAt"] = _now()
         self._append_event(task, "pause_requested", {})
@@ -1145,12 +1231,29 @@ class TaskWorker:
     def _finish_success(self, task: dict[str, Any]) -> None:
         attempts = task.get("attempts") or []
         captured = [item for item in attempts if item.get("status") == "captured"]
-        task["state"] = "succeeded"
-        task["phase"] = "done"
         task["requestedState"] = None
         task["lease"] = None
-        task["finishedAt"] = _now()
         task["updatedAt"] = _now()
+        if task.get("goal") in ("brief", "draft"):
+            task["state"] = "waiting_agent"
+            task["phase"] = "authoring"
+            task["result"] = {
+                "goal": task.get("goal"),
+                "goalCompleted": False,
+                "requested": len((task.get("plan") or {}).get("selectedUrls") or []),
+                "captured": len(captured),
+                "note": (
+                    "references captured; brief/map and self-check must be "
+                    "registered by the server before the goal completes"
+                ),
+            }
+            task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+            TaskService._append_event(task, "authoring_requested", task["result"])
+            self._save(task)
+            return
+        task["state"] = "succeeded"
+        task["phase"] = "done"
+        task["finishedAt"] = _now()
         task["result"] = {
             "goal": task.get("goal"),
             "goalCompleted": True,

@@ -32,7 +32,13 @@
     taskPlan: null,
     taskKey: "",
     taskProvider: "",
-    taskId: null
+    taskGoal: "references",
+    taskCommission: false,
+    taskId: null,
+    artifacts: null,
+    artifactsError: "",
+    artifactTask: null,
+    artifactToken: 0
   };
 
   function clear(node) {
@@ -217,6 +223,7 @@
       return;
     }
     var token = ++state.pageToken;
+    state.artifactToken += 1;
     state.page = page;
     state.snapshot = null;
     state.snapshotError = "";
@@ -224,6 +231,9 @@
     state.taskKey = "";
     state.taskProvider = "";
     state.taskId = null;
+    state.artifacts = null;
+    state.artifactsError = "";
+    state.artifactTask = null;
     resetTaskPanel();
     state.loading = true;
     setDetailError("");
@@ -244,8 +254,50 @@
       if (token === state.pageToken) {
         state.loading = false;
         renderPage();
+        loadArtifacts();
       }
     }
+  }
+
+  async function loadArtifacts() {
+    if (!state.page) return;
+    var pageId = state.page.pageId;
+    var token = ++state.artifactToken;
+    try {
+      var listed = await api(
+        "/api/content/tasks?page_id=" + encodeURIComponent(pageId)
+      );
+      if (token !== state.artifactToken) return;
+      var authoring = (listed.tasks || [])
+        .filter(function (task) {
+          return task.goal === "brief" || task.goal === "draft";
+        })
+        .sort(function (a, b) {
+          return String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""));
+        })[0] || null;
+      state.artifactTask = authoring;
+      var url = "/api/content/pages/" + encodeURIComponent(pageId) + "/artifacts";
+      var params = [];
+      if (authoring) {
+        params.push("task_id=" + encodeURIComponent(authoring.taskId));
+        if (authoring.plan && authoring.plan.inputSnapshotId) {
+          params.push(
+            "input_snapshot_id="
+              + encodeURIComponent(authoring.plan.inputSnapshotId)
+          );
+        }
+      }
+      if (params.length) url += "?" + params.join("&");
+      var payload = await api(url);
+      if (token !== state.artifactToken) return;
+      state.artifacts = payload;
+      state.artifactsError = "";
+    } catch (err) {
+      if (token !== state.artifactToken) return;
+      state.artifacts = null;
+      state.artifactsError = err.message;
+    }
+    renderBrief();
   }
 
   function renderEmpty() {
@@ -483,6 +535,23 @@
     }
   }
 
+  function versionLabel(item) {
+    if (!item) return "не зарегистрирован";
+    return "зарегистрирован · " + String(item.artifactVersionId).slice(0, 8)
+      + " · " + fmt(item.registeredAt);
+  }
+
+  function artifactCheckLabel(artifacts) {
+    if (!artifacts || !artifacts.selfCheck) return "нет записи";
+    var entry = artifacts.selfCheck;
+    if (entry.state === "passed") return "пройдена · " + String(
+      entry.current.artifactVersionId
+    ).slice(0, 8);
+    if (entry.state === "blocked") return "blocked: результат не принят";
+    if (entry.state === "stale") return "устарела: версии файлов изменились";
+    return "нет записи";
+  }
+
   function renderBrief() {
     var host = qs("[data-content-brief]");
     if (!host) return;
@@ -491,12 +560,141 @@
       note(host, "Страница не выбрана.");
       return;
     }
-    note(
-      host,
-      "Бриф и черновик не созданы. Этот срез фиксирует вход и референсы; "
-        + "захват тел, чтение и авторский бриф ещё не выполнялись.",
-      "ka-hint"
+    if (state.artifactsError) {
+      note(host, "Регистрации недоступны: " + state.artifactsError, "ka-content-error-text");
+      return;
+    }
+    if (!state.artifacts) {
+      note(host, "Загрузка регистраций…");
+      return;
+    }
+    var artifacts = state.artifacts;
+    var latest = artifacts.latest || {};
+    var task = state.artifactTask;
+    var intro = elem("div", "ka-content-artifact-intro");
+    intro.appendChild(elem("h3", "", "Бриф и черновик"));
+    intro.appendChild(elem(
+      "p",
+      "ka-hint",
+      "Приложение не запускает LLM. Готовые файлы принимаются сервером только "
+        + "после проверки UTF-8, схемы, чтения источников и привязки к снимку."
+    ));
+    if (artifacts.stale) {
+      intro.appendChild(elem(
+        "p",
+        "ka-content-warning",
+        "Назначения изменились после этого снимка. Регистрации остаются "
+          + "привязанными к старому входу и не становятся текущими для нового."
+      ));
+    }
+    intro.appendChild(elem(
+      "p",
+      "",
+      (task
+        ? "Задача " + String(task.taskId).slice(0, 8) + " · цель " + task.goal
+          + " · сохранено " + ((task.captures || []).length)
+        : "Авторская задача не запускалась; доступна ручная привязка к снимку")
+        + " · источников в пакете: " + ((artifacts.pack || {}).sourceVersionIds || []).length
+    ));
+    host.appendChild(intro);
+
+    var table = elem("table", "ka-content-artifact-table");
+    var head = elem("thead");
+    var headRow = elem("tr");
+    ["Файл", "Состояние", "Что проверяет сервер"]
+      .forEach(function (title) { headRow.appendChild(elem("th", "", title)); });
+    head.appendChild(headRow);
+    table.appendChild(head);
+    var body = elem("tbody");
+    [
+      ["brief.md", latest.brief, "непустой UTF-8, заголовок, чтение и оценки каждого источника"],
+      ["map.json", latest.map, "схема, строки запросов, sourceVersionId только этого пакета"],
+      ["draft.md", latest.draft, "только по отдельному заказу задачи"],
+      ["self-check", null, "ссылки на текущие версии brief/map/draft"]
+    ].forEach(function (row) {
+      var tr = elem("tr");
+      tr.appendChild(elem("td", "mono", row[0]));
+      var stateCell;
+      if (row[0] === "self-check") {
+        stateCell = elem("td", "", artifactCheckLabel(artifacts));
+      } else {
+        stateCell = elem("td", "", versionLabel(row[1]));
+      }
+      tr.appendChild(stateCell);
+      tr.appendChild(elem("td", "ka-hint", row[2]));
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+    host.appendChild(table);
+
+    var summary = elem("p", "ka-hint",
+      "Готовность: бриф " + (artifacts.readiness.brief ? "зарегистрирован" : "нет")
+        + " · черновик " + (artifacts.readiness.draft ? "зарегистрирован" : "нет")
+        + " · self-check " + (artifacts.readiness.selfCheckPassed ? "пройдена" : "не пройдена")
+        + " · цель " + (artifacts.readiness.goalCompleted ? "выполнена" : "не выполнена")
     );
+    host.appendChild(summary);
+
+    if (readonly) return;
+    var form = elem("div", "ka-content-artifact-form");
+    form.appendChild(elem("h4", "", "Регистрация файла"));
+    var kindLabel = elem("label", "ka-inline-label", "Тип ");
+    var kindSelect = elem("select");
+    [
+      ["brief", "brief.md"],
+      ["map", "map.json"],
+      ["draft", "draft.md"],
+      ["self_check", "self-check.json"]
+    ].forEach(function (entry) {
+      var option = elem("option", "", entry[1]);
+      option.value = entry[0];
+      kindSelect.appendChild(option);
+    });
+    kindLabel.appendChild(kindSelect);
+    form.appendChild(kindLabel);
+
+    var fileLabel = elem("label", "ka-inline-label", "Файл ");
+    var fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.accept = ".md,.json,text/markdown,application/json";
+    fileLabel.appendChild(fileInput);
+    form.appendChild(fileLabel);
+
+    var commissionLabel = elem("label", "ka-inline-label", "Причина заказа черновика ");
+    var commissionInput = document.createElement("input");
+    commissionInput.type = "text";
+    commissionInput.placeholder = "кто и зачем заказал draft.md";
+    commissionLabel.appendChild(commissionInput);
+    commissionLabel.hidden = true;
+    form.appendChild(commissionLabel);
+
+    var register = elem("button", "ka-btn ka-btn-primary", "Зарегистрировать");
+    register.type = "button";
+    form.appendChild(register);
+    var formError = elem("p", "ka-content-error-text");
+    formError.hidden = true;
+    form.appendChild(formError);
+    host.appendChild(form);
+
+    function syncKindFromFile() {
+      var file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      var name = String(file.name || "").toLowerCase();
+      if (name === "brief.md") kindSelect.value = "brief";
+      else if (name === "map.json") kindSelect.value = "map";
+      else if (name === "draft.md") kindSelect.value = "draft";
+      else if (name.indexOf("self-check") >= 0) kindSelect.value = "self_check";
+      syncCommission();
+    }
+    function syncCommission() {
+      commissionLabel.hidden = kindSelect.value !== "draft";
+    }
+    fileInput.addEventListener("change", syncKindFromFile);
+    kindSelect.addEventListener("change", syncCommission);
+    register.addEventListener("click", function () {
+      registerArtifact(fileInput, kindSelect, commissionInput, formError, register);
+    });
+    syncCommission();
   }
 
   function renderHistory() {
@@ -580,6 +778,52 @@
     }
   }
 
+  async function registerArtifact(
+    fileInput, kindSelect, commissionInput, errorHost, button
+  ) {
+    if (readonly || state.busy || !state.page || !state.artifacts) return;
+    var file = fileInput.files && fileInput.files[0];
+    errorHost.hidden = true;
+    if (!file) {
+      errorHost.textContent = "Выберите файл.";
+      errorHost.hidden = false;
+      return;
+    }
+    button.disabled = true;
+    try {
+      var content = await file.text();
+      var task = state.artifactTask;
+      var payload = await api(
+        "/api/content/pages/" + encodeURIComponent(state.page.pageId) + "/artifacts",
+        {
+          method: "POST",
+          body: formData({
+            kind: kindSelect.value,
+            filename: file.name,
+            content: content,
+            input_snapshot_id: state.artifacts.inputSnapshotId || "",
+            task_id: task ? task.taskId : "",
+            commission: commissionInput.value
+          })
+        }
+      );
+      state.artifacts = payload.page;
+      state.artifactTask = payload.task || state.artifactTask;
+      renderBrief();
+      setStatus(
+        "Файл зарегистрирован: "
+          + (payload.artifact && payload.artifact.artifactVersionId
+            ? String(payload.artifact.artifactVersionId).slice(0, 8)
+            : "версия создана")
+      );
+    } catch (err) {
+      errorHost.textContent = "Регистрация отклонена: " + err.message;
+      errorHost.hidden = false;
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   async function prepareTask() {
     if (readonly || state.busy || !state.page) return;
     var planHost = qs("[data-content-task-plan]");
@@ -587,6 +831,10 @@
     var button = qs("[data-content-task-prepare]");
     var providerSelect = qs("[data-content-provider]");
     var provider = providerSelect ? providerSelect.value : "fake";
+    var goalSelect = qs("[data-content-goal]");
+    var goal = goalSelect ? goalSelect.value : "references";
+    var commissionInput = qs("[data-content-commission]");
+    var commission = !!(commissionInput && commissionInput.checked);
     if (button) button.disabled = true;
     if (planHost) planHost.textContent = "Подготовка задачи…";
     if (start) start.disabled = true;
@@ -594,7 +842,12 @@
     try {
       var prepared = await api("/api/content/tasks/prepare", {
         method: "POST",
-        body: formData({ page_id: state.page.pageId, goal: "references", provider: provider })
+        body: formData({
+          page_id: state.page.pageId,
+          goal: goal,
+          provider: provider,
+          commission: commission ? "1" : ""
+        })
       });
       if (!prepared.canStart) {
         state.taskPlan = null;
@@ -608,6 +861,8 @@
       }
       state.taskPlan = prepared.plan;
       state.taskProvider = provider;
+      state.taskGoal = goal;
+      state.taskCommission = commission;
       state.taskKey =
         prepared.plan.planDigest + ":" + Date.now().toString(36)
         + Math.random().toString(36).slice(2, 8);
@@ -620,8 +875,13 @@
           + " · URL " + prepared.plan.selectedUrls.length
           + " из " + prepared.plan.candidateCount
           + " · бюджет " + prepared.plan.requestBudget
+          + " · цель " + goal
+          + (goal === "draft" ? " (черновик заказан)" : "")
           + " · reader " + provider
-          + (caps.network ? " · сеть, платных запросов: " + caps.paidRequests : " · без сети");
+          + (caps.network ? " · сеть, платных запросов: " + caps.paidRequests : " · без сети")
+          + (caps.executor === "manual-registration"
+            ? " · executor: ручная регистрация файлов"
+            : "");
       }
       if (start) start.disabled = false;
     } catch (err) {
@@ -646,8 +906,9 @@
         method: "POST",
         body: formData({
           page_id: state.page.pageId,
-          goal: "references",
+          goal: state.taskGoal || "references",
           provider: state.taskProvider || "fake",
+          commission: state.taskCommission ? "1" : "",
           idempotency_key: state.taskKey || state.taskPlan.planDigest
         })
       });
@@ -659,6 +920,7 @@
       }
       setStatus("Задача поставлена: " + task.taskId);
       if (typeof KA.runAction === "function") KA.runAction("content-tasks");
+      setTimeout(loadArtifacts, 400);
     } catch (err) {
       if (planHost) planHost.textContent = "Ошибка старта: " + err.message;
       setStatus("Ошибка старта задачи: " + err.message, true);
@@ -858,6 +1120,7 @@
   function setTab(tab) {
     state.tab = tab;
     renderTabs();
+    if (tab === "brief" && state.page) loadArtifacts();
   }
 
   function openDialog() {
@@ -923,6 +1186,16 @@
         state.taskKey = "";
         state.taskProvider = "";
         resetTaskPanel("Reader изменён. Подготовьте задачу заново.");
+      });
+    }
+    var goalSelect = qs("[data-content-goal]");
+    var commissionWrap = qs("[data-content-commission-wrap]");
+    if (goalSelect) {
+      goalSelect.addEventListener("change", function () {
+        if (commissionWrap) commissionWrap.hidden = goalSelect.value !== "draft";
+        state.taskPlan = null;
+        state.taskKey = "";
+        resetTaskPanel("Цель изменена. Подготовьте задачу заново.");
       });
     }
     if (readonly) {

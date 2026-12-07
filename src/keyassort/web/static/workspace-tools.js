@@ -466,7 +466,7 @@
     }) ? current : "0";
   }
 
-  // Полные списки из KeyAssort.exe: 189 доменов и 44 языка (+ «-»).
+  // Полные списки из KeyAssort.exe: 193 домена и 44 языка (+ «-»).
   function fillPositionCatalogs() {
     var domain = qs("[data-position-domain]");
     if (domain && window.KA_GOOGLE_DOMAINS) {

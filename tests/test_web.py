@@ -2347,11 +2347,11 @@ def test_workspace_region_catalog_separates_google_and_yandex() -> None:
     yandex = json.loads(yandex_match.group(1))
     assert len(yandex) == 505
     assert [1095, "Абакан"] in yandex and [213, "Москва"] in yandex
-    # Полные списки диалога: 189 доменов и 44 языка из KeyAssort.exe.
+    # Полные списки диалога: 193 домена и 44 языка из KeyAssort.exe.
     domains_match = re.search(r"window\.KA_GOOGLE_DOMAINS = (\[.*?\]);", regions)
     assert domains_match
     domains = json.loads(domains_match.group(1))
-    assert len(domains) == 189 and ".com" in domains and ".co.uk" in domains
+    assert len(domains) == 193 and ".com" in domains and ".co.uk" in domains and ".com.hk" in domains
     languages_match = re.search(r"window\.KA_LANGUAGES = (\[.*?\]);", regions)
     assert languages_match
     languages = json.loads(languages_match.group(1))

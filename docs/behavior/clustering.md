@@ -361,9 +361,27 @@ singleton-retention rule.
 Confirmed: id-order seed, then claim unassigned phrases only while the
 intersection of every member's URL set stays at or above `strength`. The
 triangle `hi a/b/c` shares 3 URLs pairwise but only 2 in common; the oracle
-kept {a,b} and rejected c. A pairwise clique would have kept all three. The
-Hard migration run rebuilds each connected component as one cluster (same
-result as Soft on this fixture).
+kept {a,b} and rejected c. A pairwise clique would have kept all three.
+
+Migration is **not** a connected-component merge. On the real 13,889-phrase
+project (1,643 visible, strength 2, TOP 20, Google), the oracle produced:
+
+| Run | Oracle groups | Grouped | Ours |
+| --- | --- | --- | --- |
+| Hard, migration off (`oracle-hard2-nomig.kap`) | 229 non-empty | 568 | 229/229 exact |
+| Hard, migration on (`oracle-hard2-mig.kap`) | 230 non-empty | 568 | 230/230 exact |
+
+The migration rule is a greedy max-common claim: after taking the seed, each
+next phrase is the unassigned neighbour that keeps the largest intersection
+with the group's current common URL set; ties go to the lowest phrase id. This
+can drop a phrase the static id-order pass would keep (for example
+`act crm pricing`) and admit one it would not (`act online crm`). The seed is
+still the lowest unassigned phrase id, so every oracle cluster name is the
+lowest member id.
+
+The matrix fixture observation that Hard migration "rebuilds components" was
+an artefact of the old UI automation; it is superseded by the exact real
+project runs above.
 
 ### 5.4 Markers and empty URLs
 
@@ -377,17 +395,17 @@ URLs and Hard rejected them, which would not happen if the empty URL counted.
 
 `src/keyassort/clustering.py` implements the three algorithms above:
 `_soft_groups` (components, min-id top), `_middle_groups` (id-order star,
-singleton seeds retained), `_hard_groups` (id-order + common intersection),
-and `_migrate` (Middle: move to an existing top only; Hard: component
-rebuild). `tests/fixtures/golden/clustering/oracle_matrix_middle.json` records
-the Middle migration case; the existing `hard_clique.json` and
+singleton seeds retained), `_hard_groups` (id-order + common intersection;
+greedy max-common when migration is on), and `_migrate` (Middle only: move to
+an existing top). `tests/fixtures/golden/clustering/oracle_matrix_middle.json`
+records the Middle migration case; the existing `hard_clique.json` and
 `soft_transitive.json` goldens were recalibrated to the intersection and
 min-id-top rules.
 
 Still open: the no-empty-URL control (the empty-URL rule itself is verified in
-§1.4), Hard migration on a large project, and the six residual Middle groups
-(dense beauty/photography niches). Strengths 2 and 4 and TOP 10 are now
-verified on the matrix fixture:
+§1.4), the six residual Middle groups (dense beauty/photography niches), and
+Soft parity on the real project. Strengths 2 and 4 and TOP 10 are now verified
+on the matrix fixture:
 
 | Run | Oracle result | Ours |
 | --- | --- | --- |

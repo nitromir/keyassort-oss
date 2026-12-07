@@ -207,10 +207,30 @@ def test_hard_clique_splits_path(tmp_path: Path) -> None:
 
 
 HARD_PHRASES = {
-    "a": ["https://a.example/1", "https://a.example/2", "https://a.example/3", "https://a.example/4"],
-    "b": ["https://a.example/1", "https://a.example/2", "https://a.example/3", "https://b.example/1"],
-    "c": ["https://a.example/1", "https://a.example/2", "https://a.example/4", "https://b.example/1"],
-    "d": ["https://a.example/1", "https://a.example/2", "https://a.example/3", "https://d.example/1"],
+    "a": [
+        "https://a.example/1",
+        "https://a.example/2",
+        "https://a.example/3",
+        "https://a.example/4",
+    ],
+    "b": [
+        "https://a.example/1",
+        "https://a.example/2",
+        "https://a.example/3",
+        "https://b.example/1",
+    ],
+    "c": [
+        "https://a.example/1",
+        "https://a.example/2",
+        "https://a.example/4",
+        "https://b.example/1",
+    ],
+    "d": [
+        "https://a.example/1",
+        "https://a.example/2",
+        "https://a.example/3",
+        "https://d.example/1",
+    ],
     "e": ["https://e.example/1", "https://e.example/2", "https://e.example/3"],
 }
 
@@ -278,10 +298,17 @@ def test_apply_clusters_writes_left_tree_only(tmp_path: Path) -> None:
         }
         assert assigned == {ids["a"], ids["b"]}
         assert (
-            int(conn.execute("SELECT Cluster FROM Phrases WHERE Id = ?", (ids["d"],)).fetchone()[0])
+            int(
+                conn.execute(
+                    "SELECT Cluster FROM Phrases WHERE Id = ?", (ids["d"],)
+                ).fetchone()[0]
+            )
             == clusters[1]["Id"]
         )
-        assert int(conn.execute("SELECT count(*) FROM ResTable").fetchone()[0]) == res_before
+        assert (
+            int(conn.execute("SELECT count(*) FROM ResTable").fetchone()[0])
+            == res_before
+        )
 
         sentinel = conn.execute("SELECT Name FROM Clusters WHERE Id = -1").fetchone()
         assert sentinel is not None
@@ -336,13 +363,30 @@ def test_apply_clusters_visible_scope_is_additive(tmp_path: Path) -> None:
         stats = apply_clusters(engine.project, results, visible_scope=True)
 
         assert stats == {"clusters": 1, "phrases": 2, "deleted": 0}
-        assert conn.execute("SELECT count(*) FROM Clusters WHERE Id IN (5, 6)").fetchone()[0] == 2
-        assert conn.execute("SELECT Cluster FROM Phrases WHERE Id = ?", (ids["c"],)).fetchone()[0] == -1
-        assert conn.execute("SELECT Cluster FROM Phrases WHERE Id = ?", (ids["d"],)).fetchone()[0] == 6
+        assert (
+            conn.execute("SELECT count(*) FROM Clusters WHERE Id IN (5, 6)").fetchone()[
+                0
+            ]
+            == 2
+        )
+        assert (
+            conn.execute(
+                "SELECT Cluster FROM Phrases WHERE Id = ?", (ids["c"],)
+            ).fetchone()[0]
+            == -1
+        )
+        assert (
+            conn.execute(
+                "SELECT Cluster FROM Phrases WHERE Id = ?", (ids["d"],)
+            ).fetchone()[0]
+            == 6
+        )
         new_cluster = conn.execute("SELECT Id FROM Clusters WHERE Id > 6").fetchone()[0]
         members = {
             int(row[0])
-            for row in conn.execute("SELECT Id FROM Phrases WHERE Cluster = ?", (new_cluster,))
+            for row in conn.execute(
+                "SELECT Id FROM Phrases WHERE Cluster = ?", (new_cluster,)
+            )
         }
         assert members == {ids["a"], ids["b"]}
 
@@ -408,24 +452,37 @@ def test_middle_migrates_to_singleton_seed(tmp_path: Path) -> None:
     assert next(result for result in results).top_phrase == ids["c"]
 
 
-def test_hard_migration_merges_components(tmp_path: Path) -> None:
+def test_hard_migration_uses_greedy_max_common(tmp_path: Path) -> None:
+    """Hard migration picks the phrase that keeps the largest common URL set.
+
+    Oracle evidence (real 13,889-phrase project, Hard strength 2 / TOP 20):
+    migration is not a connected-component merge.  The seed greedily takes the
+    candidate with the largest intersection against the current common set;
+    the lowest phrase id breaks ties.  Here ``b`` has the lower id but ``c``
+    preserves four URLs, so migration keeps ``{a, c}`` and the static id-order
+    run keeps ``{a, b}``.
+    """
     phrases = {
-        "c1": [f"https://one.example/{index}" for index in range(1, 7)],
-        "m1": [f"https://one.example/{index}" for index in range(1, 4)],
-        "x": [f"https://one.example/{index}" for index in range(1, 4)]
-        + [f"https://two.example/{index}" for index in range(1, 6)],
-        "m3": [f"https://one.example/{index}" for index in range(4, 7)],
-        "m4": ["https://one.example/1", "https://one.example/2", "https://one.example/4"],
-        "c2": [f"https://two.example/{index}" for index in range(1, 6)],
-        "m2": [f"https://two.example/{index}" for index in range(1, 6)],
+        "a": [f"https://a.example/{index}" for index in range(1, 7)],
+        "b": [f"https://a.example/{index}" for index in range(1, 4)]
+        + ["https://b.example/1", "https://b.example/2"],
+        "c": [
+            "https://a.example/1",
+            "https://a.example/2",
+            "https://a.example/4",
+            "https://a.example/5",
+            "https://c.example/1",
+        ],
     }
     with _engine(tmp_path, phrases) as (engine, ids):
-        results = engine.cluster(
+        static = engine.cluster(
+            list(ids.values()), mode="hard", strength=3, migration=False
+        )
+        migrated = engine.cluster(
             list(ids.values()), mode="hard", strength=3, migration=True
         )
-    # Oracle evidence: Hard migration rebuilds connected components.
-    assert _groups(results) == {frozenset(ids.values())}
-    assert _assigned(results) == set(ids.values())
+    assert _groups(static) == {frozenset({ids["a"], ids["b"]})}
+    assert _groups(migrated) == {frozenset({ids["a"], ids["c"]})}
 
 
 # ---------------------------------------------------------------------------
@@ -513,7 +570,9 @@ def test_top_n_limits_serp_depth(tmp_path: Path) -> None:
         + [f"https://b.example/{index}" for index in range(1, 8)],
     }
     with _engine(tmp_path, phrases) as (engine, ids):
-        shallow = engine.cluster([ids["a"], ids["b"]], mode="middle", strength=3, top_n=10)
+        shallow = engine.cluster(
+            [ids["a"], ids["b"]], mode="middle", strength=3, top_n=10
+        )
         deep = engine.cluster([ids["a"], ids["b"]], mode="middle", strength=3, top_n=13)
     assert shallow == []
     assert _groups(deep) == {frozenset({ids["a"], ids["b"]})}
@@ -564,9 +623,7 @@ def test_cluster_by_site_path_prefix_and_subdomains(tmp_path: Path) -> None:
         "f": ["https://cdn.shop.example/blog/1"],
     }
     with _engine(tmp_path, phrases) as (engine, ids):
-        scoped = engine.cluster_by_site(
-            list(ids.values()), "https://shop.example/shop"
-        )
+        scoped = engine.cluster_by_site(list(ids.values()), "https://shop.example/shop")
         host = engine.cluster_by_site(list(ids.values()), "shop.example")
     assert [result.phrase_ids for result in scoped] == [[ids["a"], ids["b"]]]
     assert _groups(host) == {
@@ -646,7 +703,10 @@ def test_exclusion_exact_url(tmp_path: Path) -> None:
 
 
 def test_exclusion_yandex_services(tmp_path: Path) -> None:
-    with _engine(tmp_path, _shared("market.yandex.ru"), name="yandex.kap") as (engine, ids):
+    with _engine(tmp_path, _shared("market.yandex.ru"), name="yandex.kap") as (
+        engine,
+        ids,
+    ):
         removed = engine.cluster(
             [ids["a"], ids["b"]],
             mode="middle",
@@ -690,9 +750,7 @@ def test_exclusion_list_urls(tmp_path: Path) -> None:
 def test_exclusion_spr_flags(tmp_path: Path, token: str, flag: str) -> None:
     phrases = _shared("flags.example")
     flags = {
-        (phrase, url): {flag: 1}
-        for phrase in ("a", "b")
-        for url in phrases[phrase]
+        (phrase, url): {flag: 1} for phrase in ("a", "b") for url in phrases[phrase]
     }
     with _engine(tmp_path, phrases, flags=flags, name=f"{flag}.kap") as (engine, ids):
         kept = engine.cluster([ids["a"], ids["b"]], mode="middle", strength=3)
@@ -734,16 +792,28 @@ def test_unknown_exclusion_token_raises(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 def test_search_system_filter(tmp_path: Path) -> None:
     phrases = {
-        "ga": ["https://google.example/1", "https://google.example/2", "https://google.example/3"],
-        "gb": ["https://google.example/1", "https://google.example/2", "https://google.example/3"],
-        "ya": ["https://yandex.example/1", "https://yandex.example/2", "https://yandex.example/3"],
-        "yb": ["https://yandex.example/1", "https://yandex.example/2", "https://yandex.example/3"],
+        "ga": [
+            "https://google.example/1",
+            "https://google.example/2",
+            "https://google.example/3",
+        ],
+        "gb": [
+            "https://google.example/1",
+            "https://google.example/2",
+            "https://google.example/3",
+        ],
+        "ya": [
+            "https://yandex.example/1",
+            "https://yandex.example/2",
+            "https://yandex.example/3",
+        ],
+        "yb": [
+            "https://yandex.example/1",
+            "https://yandex.example/2",
+            "https://yandex.example/3",
+        ],
     }
-    systems = {
-        (phrase, url): 1
-        for phrase in ("ya", "yb")
-        for url in phrases[phrase]
-    }
+    systems = {(phrase, url): 1 for phrase in ("ya", "yb") for url in phrases[phrase]}
     with _engine(tmp_path, phrases, systems=systems) as (engine, ids):
         google = engine.cluster(
             list(ids.values()), mode="middle", strength=3, engine="google"
@@ -780,11 +850,7 @@ def test_default_engine_is_single(
         "ya": [f"https://yandex.example/{index}" for index in range(1, 4)],
         "yb": [f"https://yandex.example/{index}" for index in range(1, 4)],
     }
-    systems = {
-        (phrase, url): 1
-        for phrase in ("ya", "yb")
-        for url in phrases[phrase]
-    }
+    systems = {(phrase, url): 1 for phrase in ("ya", "yb") for url in phrases[phrase]}
     path = tmp_path / "dual.kap"
     _build_project(path, phrases, systems=systems)
     conn = sqlite3.connect(str(path))
@@ -984,9 +1050,21 @@ def test_expand_requires_mapping(tmp_path: Path) -> None:
 
 def test_candidate_caps_are_reported(tmp_path: Path) -> None:
     phrases = {
-        "a": ["https://cap.example/1", "https://cap.example/2", "https://cap.example/3"],
-        "b": ["https://cap.example/1", "https://cap.example/2", "https://cap.example/3"],
-        "c": ["https://cap.example/1", "https://cap.example/2", "https://cap.example/3"],
+        "a": [
+            "https://cap.example/1",
+            "https://cap.example/2",
+            "https://cap.example/3",
+        ],
+        "b": [
+            "https://cap.example/1",
+            "https://cap.example/2",
+            "https://cap.example/3",
+        ],
+        "c": [
+            "https://cap.example/1",
+            "https://cap.example/2",
+            "https://cap.example/3",
+        ],
     }
     with _engine(tmp_path, phrases, name="cap_pairs.kap") as (engine, ids):
         engine.MAX_CANDIDATE_PAIRS = 1
@@ -1076,14 +1154,18 @@ def test_real_project_subset(real_kap_path: Path) -> None:
             started = time.perf_counter()
             results = engine.cluster(ids, mode=mode, strength=strength, top_n=10)
             elapsed = time.perf_counter() - started
-            print(f"\nreal project: {mode} strength={strength} -> "
-                  f"{len(results)} groups in {elapsed:.3f}s")
+            print(
+                f"\nreal project: {mode} strength={strength} -> "
+                f"{len(results)} groups in {elapsed:.3f}s"
+            )
 
             assigned: set[int] = set()
             for result in results:
                 assert len(result.phrase_ids) >= 2
                 assert result.top_phrase in result.phrase_ids
-                assert set(result.evidence) == set(result.phrase_ids) - {result.top_phrase}
+                assert set(result.evidence) == set(result.phrase_ids) - {
+                    result.top_phrase
+                }
                 assert all(
                     len(url_ids) >= strength for url_ids in result.evidence.values()
                 )

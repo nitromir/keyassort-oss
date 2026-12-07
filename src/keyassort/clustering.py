@@ -52,14 +52,13 @@ listed in ``docs/dotnet-api.md`` §4.2.
 
 Migration (CLU-04)
 ------------------
-With ``migration=True`` the engine runs up to three post-assignment passes.
-A phrase is considered for a move to another group when its overlap with that
-group's top is strictly stronger than its overlap with the current top.
-Middle only moves to tops that already exist; singleton seeds from the base
-pass are such tops, so the strongest partner can still become the new top
-without inventing a group.  Hard merges every pair of groups connected by an
-edge, which makes each connected component one cluster.  Ties keep the current
-group, tops never move, and a group that loses all members is dropped.
+With ``migration=True`` the engine uses the oracle's stronger-partner rules.
+Middle moves a member to another existing group top when its overlap with that
+top is strictly stronger than its overlap with the current top.  Hard selects
+each next member by the largest intersection with the group's current common
+URL set, with the lowest phrase id as the tie-break; that greedy max-common
+partition reproduces the real 13,889-phrase Hard run exactly.  Ties keep the
+current group, tops never move, and a group that loses all members is dropped.
 ``soft`` mode ignores migration because connected components already represent
 the maximal transitive grouping.
 
@@ -102,10 +101,13 @@ order is still unproven.  Known risks:
   oracle's tie order differs; every other oracle cluster is reproduced
   exactly.  ``docs/behavior/clustering.md`` §5.2 records the counts.
 * ``hard`` uses the common-intersection rule, verified on the designed
-  fixture (pairwise 3-overlaps with a 2-URL core are rejected).
+  fixture (pairwise 3-overlaps with a 2-URL core are rejected).  On the real
+  13,889-phrase project at strength 2 / TOP 20, the no-migration run matches
+  all 229 oracle groups exactly, and the migration run (greedy max-common)
+  matches all 230 oracle groups exactly.
 * CLU-17 (synonyms, transliteration, close spellings) is not implemented.
   Clustering is pure URL overlap.
-* ``soft`` and ``hard`` were not run against the oracle in the current wave.
+* ``soft`` was not run against the oracle in the current wave.
 * ``SearchSystem`` is not part of the reference method signature available to
   us.  Oracle evidence (``docs/behavior/clustering.md`` §5 item 5) shows that
   a run uses exactly one engine (``ParamsClast.SearchSystem``).
@@ -195,7 +197,9 @@ def _engine_code(engine: str | int | None) -> int | None:
     if isinstance(engine, int):
         if engine in (1, 2):
             return engine
-        raise ValueError(f"unknown engine {engine!r}; expected 1, 2, 'yandex' or 'google'")
+        raise ValueError(
+            f"unknown engine {engine!r}; expected 1, 2, 'yandex' or 'google'"
+        )
     value = str(engine).strip().lower()
     if value in {"yandex", "yandex_xml", "xml", "1"}:
         return 1
@@ -409,13 +413,23 @@ class ClusterEngine:
             groups = self._middle_groups(ids, adjacency, marker_ids)
         else:
             groups = self._hard_groups(
-                ids, weights, adjacency, marker_ids, strength, url_sets
+                ids,
+                weights,
+                adjacency,
+                marker_ids,
+                strength,
+                url_sets,
+                migration=migration,
             )
 
-        if migration and mode != "soft" and groups:
-            self._migrate(groups, weights, adjacency, mode, strength, marker_ids, url_sets)
+        if migration and mode == "middle" and groups:
+            self._migrate(
+                groups, weights, adjacency, mode, strength, marker_ids, url_sets
+            )
 
-        results = self._make_results(groups, mode, strength, url_sets, adjacency, marker_ids)
+        results = self._make_results(
+            groups, mode, strength, url_sets, adjacency, marker_ids
+        )
         assigned = sum(len(result.phrase_ids) for result in results)
         self.last_stats["groups"] = len(results)
         self.last_stats["unassigned"] = max(0, len(ids) - assigned)
@@ -535,8 +549,7 @@ class ClusterEngine:
             "phrases_with_urls": len(url_sets),
             "site_pages": len(buckets),
             "groups": len(results),
-            "unassigned": len(ids)
-            - sum(len(result.phrase_ids) for result in results),
+            "unassigned": len(ids) - sum(len(result.phrase_ids) for result in results),
         }
         return results
 
@@ -584,7 +597,11 @@ class ClusterEngine:
 
         texts = self._phrase_texts(ids)
         phrases = [
-            {"phrase_id": phrase_id, "text": texts.get(phrase_id, ""), "urls": rows[phrase_id]}
+            {
+                "phrase_id": phrase_id,
+                "text": texts.get(phrase_id, ""),
+                "urls": rows[phrase_id],
+            }
             for phrase_id in ids
             if rows[phrase_id]
         ]
@@ -652,9 +669,13 @@ class ClusterEngine:
         groups = self._normalize_groups(existing_groups)
 
         requested = sorted({int(phrase_id) for phrase_id in phrase_ids})
-        existing_ids = {phrase_id for members in groups.values() for phrase_id in members}
+        existing_ids = {
+            phrase_id for members in groups.values() for phrase_id in members
+        }
         skipped = sorted(set(requested) & existing_ids)
-        new_ids = [phrase_id for phrase_id in requested if phrase_id not in existing_ids]
+        new_ids = [
+            phrase_id for phrase_id in requested if phrase_id not in existing_ids
+        ]
 
         all_ids = sorted(set(new_ids) | existing_ids)
         rules, list_urls = self._parse_exclusions(exclusions)
@@ -705,7 +726,9 @@ class ClusterEngine:
     # ------------------------------------------------------------------
     # data loading
     # ------------------------------------------------------------------
-    def _serp_rows(self, ids: Sequence[int], engine: int | None) -> Iterator[sqlite3.Row]:
+    def _serp_rows(
+        self, ids: Sequence[int], engine: int | None
+    ) -> Iterator[sqlite3.Row]:
         """Yield ``SprUrls`` rows joined with ``UrlsAll`` for ``ids``."""
         conn = self.project.connection
         if not db.table_exists(conn, "SprUrls") or not db.table_exists(conn, "UrlsAll"):
@@ -770,7 +793,8 @@ class ClusterEngine:
         for chunk in _chunks(ids, _IN_CHUNK):
             placeholders = ",".join("?" for _ in chunk)
             for row in conn.execute(
-                f"SELECT Id, Phrase FROM Phrases WHERE Id IN ({placeholders})", list(chunk)
+                f"SELECT Id, Phrase FROM Phrases WHERE Id IN ({placeholders})",
+                list(chunk),
             ):
                 texts[int(row["Id"])] = crypto.decrypt_cached(str(row["Phrase"] or ""))
         return texts
@@ -789,7 +813,9 @@ class ClusterEngine:
         list_urls: set[int] = set()
         if not raw:
             return rules, list_urls
-        for entry in sorted({str(value).strip() for value in raw if str(value).strip()}):
+        for entry in sorted(
+            {str(value).strip() for value in raw if str(value).strip()}
+        ):
             if entry.startswith("@"):
                 token = entry.lower()
                 if token not in _EXCLUSION_TOKENS:
@@ -1001,6 +1027,8 @@ class ClusterEngine:
         marker_ids: set[int],
         strength: int,
         url_sets: dict[int, set[int]],
+        *,
+        migration: bool,
     ) -> list[_Group]:
         assigned: set[int] = set()
         groups: list[_Group] = []
@@ -1013,15 +1041,44 @@ class ClusterEngine:
             # set at or above the strength.  Pairwise 3-overlaps with a
             # 2-URL common core are rejected, so this is NOT a clique.
             common = set(url_sets.get(seed, ()))
-            for _, other in sorted(adjacency.get(seed, ()), key=lambda item: item[1]):
-                if other in assigned:
-                    continue
-                if marker_ids and other in marker_ids:
-                    continue
-                candidate = common & url_sets.get(other, set())
-                if len(candidate) >= strength:
-                    members.append(other)
-                    common = candidate
+            if migration:
+                # Oracle evidence (real 13,889-phrase project, Hard strength 2
+                # TOP 20): migration chooses the phrase that keeps the largest
+                # common URL set with the group, not the largest overlap with
+                # the seed.  That greedy max-common rule reproduces all 230
+                # oracle clusters exactly; the static id-order claim produces
+                # the no-migration partition.
+                while True:
+                    best_id: int | None = None
+                    best_score: tuple[int, int] | None = None
+                    for _, other in adjacency.get(seed, ()):
+                        if other in assigned or other in members:
+                            continue
+                        if marker_ids and other in marker_ids:
+                            continue
+                        candidate = common & url_sets.get(other, set())
+                        if len(candidate) < strength:
+                            continue
+                        score = (len(candidate), -other)
+                        if best_score is None or score > best_score:
+                            best_id = other
+                            best_score = score
+                    if best_id is None:
+                        break
+                    members.append(best_id)
+                    common &= url_sets.get(best_id, set())
+            else:
+                for _, other in sorted(
+                    adjacency.get(seed, ()), key=lambda item: item[1]
+                ):
+                    if other in assigned:
+                        continue
+                    if marker_ids and other in marker_ids:
+                        continue
+                    candidate = common & url_sets.get(other, set())
+                    if len(candidate) >= strength:
+                        members.append(other)
+                        common = candidate
             if len(members) < 2 and seed not in marker_ids:
                 continue
             assigned.update(members)
@@ -1045,7 +1102,9 @@ class ClusterEngine:
         # star partition reproduces the oracle far better than degree order
         # (avg Jaccard 0.856 vs 0.79 for SortOrder).  Markers still win.
         markers = sorted(phrase_id for phrase_id in ids if phrase_id in marker_ids)
-        return markers + [phrase_id for phrase_id in sorted(ids) if phrase_id not in marker_ids]
+        return markers + [
+            phrase_id for phrase_id in sorted(ids) if phrase_id not in marker_ids
+        ]
 
     def _choose_top(
         self,
@@ -1063,7 +1122,9 @@ class ClusterEngine:
             )
             return (total, -phrase_id)
 
-        candidates = [member for member in members if member in marker_ids] or list(members)
+        candidates = [member for member in members if member in marker_ids] or list(
+            members
+        )
         return max(candidates, key=score)
 
     def _spanning_links(
@@ -1106,15 +1167,13 @@ class ClusterEngine:
         # 13,889-phrase oracle fixture reproduces 2,149 of 2,156 clusters
         # exactly (Jaccard 0.9987).  Promoting arbitrary partners instead
         # over-merges and drops the match to Jaccard 0.75.
-        # - Hard with migration merges every pair of groups connected by an
-        #   edge, which makes each connected component one cluster.
-        if mode == "hard":
-            self._merge_connected_groups(groups, weights, adjacency, marker_ids)
-            return
-
+        # Hard migration is part of ``_hard_groups`` (greedy max-common); it
+        # is not a post-pass.
         tops = {group.top for group in groups}
         assignment = {
-            member: index for index, group in enumerate(groups) for member in group.members
+            member: index
+            for index, group in enumerate(groups)
+            for member in group.members
         }
         for _ in range(3):
             group_by_top = {group.top: index for index, group in enumerate(groups)}
@@ -1159,49 +1218,6 @@ class ClusterEngine:
             tops = {group.top for group in groups}
             if not moved:
                 break
-
-    def _merge_connected_groups(
-        self,
-        groups: list[_Group],
-        weights: dict[tuple[int, int], int],
-        adjacency: dict[int, list[tuple[int, int]]],
-        marker_ids: set[int],
-    ) -> None:
-        """Rebuild Hard groups as connected components (migration, inferred).
-
-        Oracle evidence (docs/behavior/clustering.md §5.4): with migration on,
-        the Hard run on the designed fixture merged every connected component
-        into one cluster, including phrases the base pass had left out.  The
-        component top is its lowest phrase id.
-        """
-        components = _DisjointSet()
-        involved: set[int] = set()
-        for left, right in weights:
-            components.union(left, right)
-            involved.add(left)
-            involved.add(right)
-        buckets: dict[int, list[int]] = defaultdict(list)
-        for phrase_id in involved:
-            buckets[components.find(phrase_id)].append(phrase_id)
-        groups[:] = [
-            _Group(
-                members=sorted(members),
-                top=min(
-                    (member for member in members if member in marker_ids),
-                    default=min(members),
-                ),
-                links=self._spanning_links(
-                    members,
-                    min(
-                        (member for member in members if member in marker_ids),
-                        default=min(members),
-                    ),
-                    adjacency,
-                ),
-            )
-            for members in buckets.values()
-            if len(members) >= 2
-        ]
 
     # ------------------------------------------------------------------
     # result assembly
@@ -1251,7 +1267,9 @@ class ClusterEngine:
         existing_groups: Mapping[int, Iterable[int]],
     ) -> dict[int, list[int]]:
         if not isinstance(existing_groups, Mapping):
-            raise TypeError("existing_groups must be a mapping of group id -> phrase ids")
+            raise TypeError(
+                "existing_groups must be a mapping of group id -> phrase ids"
+            )
         result: dict[int, list[int]] = {}
         for group_id, members in existing_groups.items():
             result[int(group_id)] = sorted({int(member) for member in members})
@@ -1346,7 +1364,9 @@ def apply_clusters(
             conn.execute("UPDATE Phrases SET Cluster = -1 WHERE Cluster <> -1")
 
         next_id = max(
-            1, int(conn.execute("SELECT COALESCE(MAX(Id), 0) FROM Clusters").fetchone()[0]) + 1
+            1,
+            int(conn.execute("SELECT COALESCE(MAX(Id), 0) FROM Clusters").fetchone()[0])
+            + 1,
         )
         for result in batch:
             phrase_ids = sorted({int(phrase_id) for phrase_id in result.phrase_ids})

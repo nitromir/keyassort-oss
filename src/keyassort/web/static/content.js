@@ -986,7 +986,10 @@
           goal: state.taskGoal || "references",
           provider: state.taskProvider || "jina",
           commission: state.taskCommission ? "1" : "",
-          idempotency_key: state.taskKey || state.taskPlan.planDigest
+          idempotency_key: state.taskKey || state.taskPlan.planDigest,
+          plan_digest: state.taskPlan.planDigest,
+          input_snapshot_id: state.taskPlan.inputSnapshotId,
+          page_record_revision: state.taskPlan.pageRecordRevision
         })
       });
       state.taskId = task.taskId;
@@ -999,8 +1002,18 @@
       if (typeof KA.runAction === "function") KA.runAction("content-tasks");
       setTimeout(loadArtifacts, 400);
     } catch (err) {
-      if (planHost) planHost.textContent = "Ошибка старта: " + err.message;
-      setStatus("Ошибка старта задачи: " + err.message, true);
+      if (/stale|prepare the task again|preview/i.test(err.message || "")) {
+        state.taskPlan = null;
+        state.taskKey = "";
+        if (start) start.disabled = true;
+        if (planHost) {
+          planHost.textContent = "План устарел. Подготовьте задачу заново.";
+        }
+        setStatus("План устарел — нужен новый preview.", true);
+      } else {
+        if (planHost) planHost.textContent = "Ошибка старта: " + err.message;
+        setStatus("Ошибка старта задачи: " + err.message, true);
+      }
     }
   }
 

@@ -84,7 +84,16 @@ def _packed_page(project: KapProject, target: str) -> tuple[str, dict]:
         )
     content.build_snapshot(page["pageId"], engine="google", depth=20, references=5)
     service = TaskService(project)
-    task = service.start(page["pageId"], provider="fake", goal="brief")
+    prepared = service.prepare(page["pageId"], provider="fake", goal="brief")
+    plan = prepared["plan"]
+    task = service.start(
+        page["pageId"],
+        provider="fake",
+        goal="brief",
+        expected_plan_digest=plan["planDigest"],
+        expected_input_snapshot_id=plan["inputSnapshotId"],
+        expected_page_record_revision=plan["pageRecordRevision"],
+    )
     worker = TaskWorker(
         project.path, provider=FakeReaderProvider(delay=0), interval=0.03
     )
@@ -200,7 +209,7 @@ def test_full_and_metadata_export_only_registered_data(
 
 
 def test_export_http_boundary(project: KapProject, tmp_path: Path) -> None:
-    from fastapi.testclient import TestClient
+    from _web_client import WriteClient as TestClient
 
     from keyassort.web.app import create_app
 

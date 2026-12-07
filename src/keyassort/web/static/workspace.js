@@ -175,8 +175,20 @@
     Object.keys(values).forEach(function (key) { data.append(key, values[key]); });
     return data;
   }
+  function writeToken() {
+    var match = document.cookie.match(/(?:^|;\s*)ka_write_token=([^;]+)/);
+    return match ? decodeURIComponent(match[1]) : "";
+  }
   async function api(url, options) {
-    var response = await fetch(url, Object.assign({ credentials: "same-origin" }, options || {}));
+    var settings = Object.assign({ credentials: "same-origin" }, options || {});
+    var method = String(settings.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      var headers = new Headers(settings.headers || {});
+      var token = writeToken();
+      if (token) headers.set("X-KeyAssort-CSRF", token);
+      settings.headers = headers;
+    }
+    var response = await fetch(url, settings);
     var payload = null;
     try { payload = await response.json(); } catch (err) { payload = null; }
     if (!response.ok) {

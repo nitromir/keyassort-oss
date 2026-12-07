@@ -392,14 +392,9 @@ class ArtifactService:
         snapshot_id = str(snapshot.get("inputSnapshotId") or "")
         found = []
         for item in listed["sources"]:
-            source_id = str(item["sourceVersionId"])
-            try:
-                meta = self.sources.get_meta(source_id)
-            except SourceError:
+            if item.get("inputSnapshotId") != snapshot_id:
                 continue
-            if meta.get("inputSnapshotId") != snapshot_id:
-                continue
-            found.append(source_id)
+            found.append(str(item["sourceVersionId"]))
         return sorted(set(found))
 
     def _versions(
@@ -523,14 +518,18 @@ class ArtifactService:
         self, source_id: str, page_id: str, snapshot_id: str
     ) -> dict[str, Any]:
         try:
-            meta = self.sources.get_meta(source_id)
+            capture = self.sources.membership(
+                source_id, page_id=page_id, input_snapshot_id=snapshot_id
+            )
         except SourceError as exc:
             raise ArtifactError(f"unknown source version: {source_id}") from exc
-        if meta.get("pageId") != page_id:
-            raise ArtifactError("source version belongs to another page")
-        if meta.get("inputSnapshotId") != snapshot_id:
-            raise ArtifactError("source version belongs to another input snapshot")
-        return meta
+        if capture is None:
+            if self.sources.membership(source_id) is None:
+                raise ArtifactError(f"unknown source version: {source_id}")
+            raise ArtifactError(
+                "source version belongs to another page or input snapshot"
+            )
+        return capture
 
     def _validate_map(
         self,

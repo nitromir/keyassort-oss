@@ -1334,7 +1334,10 @@ def cmd_web(args: argparse.Namespace) -> int:
         )
         return 2
     try:
-        application = factory(str(project_path), readonly=args.readonly)
+        trusted = [] if args.host in ("0.0.0.0", "::") else [args.host]
+        application = factory(
+            str(project_path), readonly=args.readonly, trusted_hosts=trusted
+        )
     except TypeError:
         application = factory()
     try:

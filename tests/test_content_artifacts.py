@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import zipfile
 from pathlib import Path
 
 import pytest
 
 from keyassort.content import ContentService
 from keyassort.content_artifacts import ArtifactError, ArtifactService
+from keyassort.content_export import ExportService
+from keyassort.content_sources import SourceStore
 from keyassort.content_tasks import (
     FakeReaderProvider,
     TaskError,
@@ -88,11 +91,105 @@ def _wait(task_service: TaskService, task_id: str, state: str) -> dict:
     raise AssertionError(f"task stayed {task_service.get_task(task_id)['state']}")
 
 
+def test_shared_source_serves_both_pages_and_exports(
+    project: KapProject, tmp_path: Path
+) -> None:
+    page_a = _page_with_candidates(project, "https://example.com/shared-a")
+    page_b = _page_with_candidates(project, "https://example.com/shared-b")
+    content = ContentService(project)
+    snapshot_a = content.latest_snapshot(page_a)
+    snapshot_b = content.latest_snapshot(page_b)
+    project_id = content.read_registry()["projectId"]
+    payload = {
+        "status": "ok",
+        "title": "Shared source",
+        "text": "Same retained body",
+        "raw_text": "Same raw response",
+        "truncated": False,
+        "contentType": "text/plain",
+        "httpStatus": 200,
+        "usage": None,
+    }
+    store = SourceStore(project.path)
+    capture_a = store.save_capture(
+        project_id=project_id,
+        page_id=page_a,
+        task_id="a" * 32,
+        attempt_id="b" * 32,
+        input_snapshot_id=snapshot_a["inputSnapshotId"],
+        requested_url="https://common.example/reference",
+        provider="fake",
+        result=payload,
+    )
+    capture_b = store.save_capture(
+        project_id=project_id,
+        page_id=page_b,
+        task_id="c" * 32,
+        attempt_id="d" * 32,
+        input_snapshot_id=snapshot_b["inputSnapshotId"],
+        requested_url="https://common.example/reference",
+        provider="fake",
+        result=payload,
+    )
+    assert capture_a["sourceVersionId"] == capture_b["sourceVersionId"]
+    assert capture_b["pageId"] == page_b
+    assert store.get_meta(capture_a["sourceVersionId"])["pageId"] == page_a
+    assert store.list_sources(page_id=page_b)["total"] == 1
+    assert store.find_by_attempt("c" * 32, "d" * 32)["pageId"] == page_b
+
+    artifacts = ArtifactService(project)
+    state_a = artifacts.read_page(
+        page_a, input_snapshot_id=snapshot_a["inputSnapshotId"]
+    )
+    state_b = artifacts.read_page(
+        page_b, input_snapshot_id=snapshot_b["inputSnapshotId"]
+    )
+    source_id = capture_a["sourceVersionId"]
+    assert state_a["pack"]["sourceVersionIds"] == [source_id]
+    assert state_b["pack"]["sourceVersionIds"] == [source_id]
+
+    export = ExportService(project)
+    pack_a = tmp_path / "shared-a.zip"
+    pack_b = tmp_path / "shared-b.zip"
+    export.export_page(
+        page_a,
+        str(pack_a),
+        input_snapshot_id=snapshot_a["inputSnapshotId"],
+    )
+    export.export_page(
+        page_b,
+        str(pack_b),
+        input_snapshot_id=snapshot_b["inputSnapshotId"],
+    )
+    with zipfile.ZipFile(pack_b) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["pageId"] == page_b
+        meta = json.loads(archive.read(f"sources/{source_id}/meta.json"))
+        assert meta["pageId"] == page_b
+        assert archive.read(f"sources/{source_id}/raw.txt") == b"Same raw response"
+    with zipfile.ZipFile(pack_a) as archive:
+        meta = json.loads(archive.read(f"sources/{source_id}/meta.json"))
+        assert meta["pageId"] == page_a
+
+
 def _capture_page(project: KapProject, target: str, *, goal: str = "brief") -> tuple:
     page_id = _page_with_candidates(project, target)
     service = TaskService(project)
+    prepared = service.prepare(
+        page_id,
+        provider="fake",
+        goal=goal,
+        commission_draft=goal == "draft",
+    )
+    plan = prepared["plan"]
     task = service.start(
-        page_id, provider="fake", goal=goal, commission_draft=goal == "draft"
+        page_id,
+        provider="fake",
+        goal=goal,
+        commission_draft=goal == "draft",
+        expected_plan_digest=plan["planDigest"],
+        expected_input_snapshot_id=plan["inputSnapshotId"],
+        expected_page_record_revision=plan["pageRecordRevision"],
     )
     worker = TaskWorker(
         project.path, provider=FakeReaderProvider(delay=0), interval=0.03
@@ -539,7 +636,7 @@ def test_late_artifact_stays_bound_to_old_snapshot(project: KapProject) -> None:
 
 
 def test_artifact_http_boundary(project: KapProject, tmp_path: Path) -> None:
-    from fastapi.testclient import TestClient
+    from _web_client import WriteClient as TestClient
 
     from keyassort.web.app import create_app
 
@@ -556,7 +653,14 @@ def test_artifact_http_boundary(project: KapProject, tmp_path: Path) -> None:
         assert prepared["capabilities"]["executor"] == "manual-registration"
         started = client.post(
             "/api/content/tasks",
-            data={"page_id": page_id, "goal": "brief", "provider": "fake"},
+            data={
+                "page_id": page_id,
+                "goal": "brief",
+                "provider": "fake",
+                "plan_digest": prepared["plan"]["planDigest"],
+                "input_snapshot_id": prepared["plan"]["inputSnapshotId"],
+                "page_record_revision": prepared["plan"]["pageRecordRevision"],
+            },
         ).json()
         deadline = time.monotonic() + 8
         task = {}

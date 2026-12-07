@@ -128,6 +128,27 @@ def _is_terminal(task: dict[str, Any]) -> bool:
     return task.get("state") in TERMINAL_STATES
 
 
+def _limited_result(task: dict[str, Any], reason: str) -> dict[str, Any]:
+    attempts = task.get("attempts") or []
+    statuses = [str(item.get("status") or "") for item in attempts]
+    return {
+        "goal": task.get("goal"),
+        "goalCompleted": False,
+        "limited": True,
+        "limitedReason": reason,
+        "requested": len((task.get("plan") or {}).get("selectedUrls") or []),
+        "captured": statuses.count("captured"),
+        "partial": statuses.count("partial"),
+        "failed": statuses.count("failed"),
+        "unknown": statuses.count("unknown"),
+        "skipped": statuses.count("skipped"),
+        "note": (
+            "operator accepted a limited reference pack; this is not a "
+            "complete brief, publication or catalogued corpus"
+        ),
+    }
+
+
 class FakeReaderProvider:
     """Deterministic, no-network reader used to exercise the task lifecycle."""
 
@@ -169,6 +190,7 @@ class TaskService:
     def __init__(self, project: Any) -> None:
         self.project = project
         self.content = ContentService(project)
+        self.sources = SourceStore(project.path)
         self.tasks_dir = _task_dir(project.path)
 
     # ------------------------------------------------------------------
@@ -316,6 +338,29 @@ class TaskService:
             "updatedAt": task.get("updatedAt"),
             "startedAt": task.get("startedAt"),
             "finishedAt": task.get("finishedAt"),
+            "failureReason": task.get("failureReason"),
+            "limitedReason": task.get("limitedReason"),
+            "recovery": task.get("recovery"),
+            "result": task.get("result"),
+            "attempts": [
+                {
+                    "attemptId": item.get("attemptId"),
+                    "url": item.get("sourceUrl"),
+                    "status": item.get("status"),
+                    "resolution": item.get("resolution"),
+                    "recoveryOf": item.get("recoveryOf"),
+                    "sourceVersionId": (item.get("result") or {}).get(
+                        "sourceVersionId"
+                    ),
+                    "title": (item.get("result") or {}).get("title"),
+                    "bytes": (item.get("result") or {}).get("bytes"),
+                    "truncated": bool((item.get("result") or {}).get("truncated")),
+                    "httpStatus": (item.get("result") or {}).get("httpStatus"),
+                    "errorKind": (item.get("result") or {}).get("errorKind"),
+                    "error": (item.get("result") or {}).get("error"),
+                }
+                for item in attempts
+            ],
             "plan": {
                 "inputSnapshotId": plan.get("inputSnapshotId"),
                 "engine": plan.get("engine"),
@@ -335,14 +380,18 @@ class TaskService:
                 "unknown": unknown,
                 "saved": len(captures),
                 "inFlight": in_flight,
-                "remaining": max(
-                    0,
-                    len(plan.get("selectedUrls") or []) - len(attempts),
+                "remaining": len(
+                    {
+                        str(url)
+                        for url in plan.get("selectedUrls") or []
+                    }
+                    - {
+                        str(item.get("sourceUrl") or "")
+                        for item in attempts
+                    }
                 ),
             },
             "captures": captures,
-            "result": task.get("result"),
-            "failureReason": task.get("failureReason"),
             "lease": task.get("lease"),
         }
 
@@ -537,6 +586,9 @@ class TaskService:
         provider: str = "jina",
         commission_draft: bool = False,
         idempotency_key: str = "",
+        expected_plan_digest: str = "",
+        expected_input_snapshot_id: str = "",
+        expected_page_record_revision: int | None = None,
     ) -> dict[str, Any]:
         with _TASK_LOCK:
             return self._start(
@@ -545,7 +597,25 @@ class TaskService:
                 provider=provider,
                 commission_draft=commission_draft,
                 idempotency_key=idempotency_key,
+                expected_plan_digest=expected_plan_digest,
+                expected_input_snapshot_id=expected_input_snapshot_id,
+                expected_page_record_revision=expected_page_record_revision,
             )
+
+    @staticmethod
+    def _confirmed_digest(value: str) -> str:
+        digest = _clean_text(value)
+        if not re.fullmatch(r"[0-9a-f]{32}", digest):
+            raise TaskError(
+                "confirmed preview plan digest is required; prepare the task again"
+            )
+        return digest
+
+    @staticmethod
+    def _stale(reason: str) -> TaskError:
+        return TaskError(
+            f"confirmed preview plan is stale: {reason}; prepare the task again"
+        )
 
     def _start(
         self,
@@ -555,7 +625,39 @@ class TaskService:
         provider: str = "jina",
         commission_draft: bool = False,
         idempotency_key: str = "",
+        expected_plan_digest: str = "",
+        expected_input_snapshot_id: str = "",
+        expected_page_record_revision: int | None = None,
     ) -> dict[str, Any]:
+        expected = self._confirmed_digest(expected_plan_digest)
+        expected_snapshot = _clean_text(expected_input_snapshot_id)
+        expected_revision: int | None = None
+        if expected_page_record_revision not in (None, ""):
+            try:
+                expected_revision = int(expected_page_record_revision)
+            except (TypeError, ValueError) as exc:
+                raise TaskError("confirmed preview page revision is invalid") from exc
+        wanted_commission = goal == "draft" and bool(commission_draft)
+        explicit_key = _clean_text(idempotency_key)
+        key = explicit_key or expected
+        # An explicit key makes retry independent from later project changes.
+        # Without one the caller binds to the current plan, so a changed
+        # snapshot must be previewed again rather than silently retargeted.
+        if explicit_key:
+            for task in self._all_tasks():
+                if task.get("idempotencyKey") != key:
+                    continue
+                task_plan = task.get("plan") or {}
+                same_payload = (
+                    task.get("pageId") == page_id
+                    and task.get("goal") == goal
+                    and task.get("provider") == provider
+                    and bool(task_plan.get("commissionDraft")) == wanted_commission
+                    and task.get("planDigest") == expected
+                )
+                if not same_payload:
+                    raise TaskError("idempotency key is bound to another payload")
+                return self._summary(task)
         prepared = self.prepare(
             page_id,
             goal=goal,
@@ -563,28 +665,33 @@ class TaskService:
             commission_draft=commission_draft,
         )
         plan = prepared.get("plan")
-        if plan is None or not prepared.get("canStart"):
-            if plan is None:
-                raise TaskError(prepared.get("blockedReason") or "cannot start task")
+        if plan is None:
+            raise self._stale(
+                _clean_text(prepared.get("blockedReason")) or "no current preview"
+            )
+        actual_digest = str(plan.get("planDigest") or "")
+        if actual_digest != expected:
+            raise self._stale("snapshot, assignments or plan inputs changed")
+        actual_snapshot = str(plan.get("inputSnapshotId") or "")
+        if expected_snapshot and actual_snapshot != expected_snapshot:
+            raise self._stale("input snapshot changed")
+        actual_revision = int(plan.get("pageRecordRevision") or 0)
+        if expected_revision is not None and actual_revision != expected_revision:
+            raise self._stale("page record revision changed")
+        if not prepared.get("canStart"):
             if not plan.get("selectedUrls"):
                 raise TaskError("input candidate set is empty")
             existing_id = prepared.get("existingTaskId")
             if existing_id:
                 existing = self._load(str(existing_id))
-                if existing.get("planDigest") == plan["planDigest"]:
+                if existing.get("planDigest") == expected:
                     return self._summary(existing)
                 raise TaskError(
                     "a nonterminal task with another plan exists for this page"
                 )
             raise TaskError(prepared.get("blockedReason") or "cannot start task")
-        digest = str(plan["planDigest"])
-        key = _clean_text(idempotency_key) or digest
+        digest = expected
         tasks = self._all_tasks()
-        for task in tasks:
-            if task.get("idempotencyKey") == key:
-                if task.get("planDigest") != digest:
-                    raise TaskError("idempotency key is bound to another payload")
-                return self._summary(task)
         for task in tasks:
             if task.get("pageId") == page_id and not _is_terminal(task):
                 if task.get("planDigest") == digest:
@@ -704,6 +811,22 @@ class TaskService:
             raise TaskError("cancellation is already requested")
         if task.get("state") == "paused":
             return self._summary(task)
+        if (
+            task.get("state") == "waiting_user"
+            and task.get("requestedState") == "pause"
+        ):
+            task["state"] = "paused"
+            task["phase"] = "capture"
+            task["requestedState"] = None
+            task["lease"] = None
+            task["updatedAt"] = _now()
+            task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+            data: dict[str, Any] = {"acknowledged": True}
+            if task.get("failureReason"):
+                data["reason"] = task["failureReason"]
+            self._append_event(task, "task_paused", data)
+            self._save(task)
+            return self._summary(task)
         if task.get("state") in ("waiting_user", "failed", "stale"):
             raise TaskError("task waits for an explicit user decision")
         if task.get("state") == "waiting_agent":
@@ -724,6 +847,22 @@ class TaskService:
         task = self._load(task_id)
         if _is_terminal(task):
             raise TaskError("task is already terminal")
+        if task.get("state") == "waiting_user":
+            # No attempt is in flight here.  A cancel or a stuck pending cancel
+            # from an older failure must terminate local work immediately.
+            task["state"] = "cancelled"
+            task["phase"] = "cancelled"
+            task["requestedState"] = None
+            task["lease"] = None
+            task["finishedAt"] = _now()
+            task["updatedAt"] = _now()
+            task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+            data: dict[str, Any] = {"acknowledged": True}
+            if task.get("failureReason"):
+                data["reason"] = task["failureReason"]
+            self._append_event(task, "task_cancelled", data)
+            self._save(task)
+            return self._summary(task)
         if task.get("requestedState") == "cancel":
             return self._summary(task)
         task["requestedState"] = "cancel"
@@ -750,6 +889,278 @@ class TaskService:
         self._append_event(task, "task_resumed", {"state": task["state"]})
         self._save(task)
         return self._summary(task)
+
+    def recover(
+        self,
+        task_id: str,
+        action: str,
+        *,
+        attempt_id: str = "",
+        candidate_url: str = "",
+        reason: str = "",
+        allow_paid: bool = False,
+        expected_job_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """Resolve one waiting_user failure without implicit retries.
+
+        ``retry`` is a bounded retry of a known transient failure.  An unknown
+        delivery requires ``retry_unknown`` plus ``allow_paid=True``.  A
+        replacement must come from the frozen snapshot candidates.  Skipping
+        and accepting a limited pack keep their diagnostic receipts.
+        """
+        with _TASK_LOCK:
+            task = self._load(task_id)
+            if task.get("state") != "waiting_user":
+                raise TaskError("task does not wait for a user decision")
+            if expected_job_revision not in (None, ""):
+                try:
+                    revision = int(expected_job_revision)
+                except (TypeError, ValueError) as exc:
+                    raise TaskError("task revision is invalid") from exc
+                if revision != int(task.get("jobRevision") or 0):
+                    raise TaskError("task changed; refresh before recovery")
+            attempts = task.get("attempts") or []
+            target = None
+            if attempt_id:
+                target = next(
+                    (
+                        item
+                        for item in attempts
+                        if item.get("attemptId") == attempt_id
+                    ),
+                    None,
+                )
+                if target is None:
+                    raise TaskError("attempt not found")
+            else:
+                target = next(
+                    (
+                        item
+                        for item in reversed(attempts)
+                        if item.get("status") in ("failed", "partial", "unknown")
+                        and not item.get("resolution")
+                    ),
+                    None,
+                )
+            reason_text = _clean_text(reason)
+            if action == "accept_limits":
+                if not reason_text:
+                    raise TaskError("limited pack acceptance needs a reason")
+                captured = sum(
+                    1 for item in attempts if item.get("status") == "captured"
+                )
+                if task.get("goal") in ("brief", "draft") and captured == 0:
+                    raise TaskError("limited pack has no captured source to author")
+                self._finish_limited(task, reason_text)
+                return self._summary(task)
+            if action == "skip":
+                if target is None:
+                    raise TaskError("no unresolved attempt to skip")
+                if not reason_text:
+                    raise TaskError("skip needs a reason")
+                target["resolution"] = "skipped"
+                target["resolvedAt"] = _now()
+                task["limitedReason"] = reason_text
+                task["recovery"] = None
+                task["lease"] = None
+                task["requestedState"] = None
+                task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+                task["updatedAt"] = _now()
+                self._append_event(
+                    task,
+                    "recovery_skipped",
+                    {
+                        "attemptId": target.get("attemptId"),
+                        "url": target.get("sourceUrl"),
+                        "reason": reason_text,
+                    },
+                )
+                selected_urls = {
+                    str(candidate)
+                    for candidate in (task.get("plan") or {}).get("selectedUrls") or []
+                }
+                attempted_urls = {
+                    str(item.get("sourceUrl") or "") for item in attempts
+                }
+                if all(url in attempted_urls for url in selected_urls):
+                    captured = sum(
+                        1 for item in attempts if item.get("status") == "captured"
+                    )
+                    if captured == 0:
+                        task["state"] = "waiting_user"
+                        task["failureReason"] = reason_text
+                        self._save(task)
+                    else:
+                        self._finish_limited(task, reason_text)
+                else:
+                    task["state"] = "collecting"
+                    task["phase"] = "capture"
+                    task["failureReason"] = None
+                    self._save(task)
+                return self._summary(task)
+            if target is None:
+                raise TaskError("no unresolved attempt to recover")
+            source_url = str(target.get("sourceUrl") or "")
+            if action == "local_save":
+                if target.get("status") != "failed" or (
+                    (target.get("result") or {}).get("errorKind") != "save_failed"
+                ):
+                    raise TaskError("attempt has no received payload to save locally")
+                stored = target.get("result") or {}
+                text = str(stored.get("text") or "")
+                raw_text = str(stored.get("rawText") or text)
+                if not text:
+                    raise TaskError(
+                        "received payload is no longer available; retrying would call the provider"
+                    )
+                try:
+                    capture = self.sources.save_capture(
+                        project_id=str(task.get("projectId") or ""),
+                        page_id=str(task.get("pageId") or ""),
+                        task_id=str(task.get("taskId") or ""),
+                        attempt_id=str(target.get("attemptId") or ""),
+                        input_snapshot_id=str(
+                            (task.get("plan") or {}).get("inputSnapshotId") or ""
+                        ),
+                        requested_url=source_url,
+                        provider=str(task.get("provider") or ""),
+                        result={
+                            "status": stored.get("readerStatus") or "ok",
+                            "title": stored.get("title"),
+                            "text": text,
+                            "raw_text": raw_text,
+                            "truncated": stored.get("truncated"),
+                            "contentType": stored.get("contentType"),
+                            "httpStatus": stored.get("httpStatus"),
+                            "finalUrl": stored.get("finalUrl"),
+                            "usage": stored.get("usage"),
+                        },
+                    )
+                except (SourceError, OSError) as exc:
+                    raise TaskError(f"local save failed again: {exc}") from exc
+                target["status"] = (
+                    "partial"
+                    if str(capture.get("captureStatus") or "") == "partial"
+                    else "captured"
+                )
+                target["finishedAt"] = _now()
+                target["result"] = {
+                    **stored,
+                    "error": None,
+                    "errorKind": None,
+                    "sourceVersionId": capture.get("sourceVersionId"),
+                }
+                target.pop("rawText", None)
+                task["recovery"] = None
+                task["failureReason"] = None
+                task["lease"] = None
+                task["requestedState"] = None
+                task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+                task["updatedAt"] = _now()
+                self._append_event(
+                    task,
+                    "capture_recovered",
+                    {
+                        "attemptId": target.get("attemptId"),
+                        "url": source_url,
+                        "sourceVersionId": capture.get("sourceVersionId"),
+                        "status": target["status"],
+                        "localSave": True,
+                    },
+                )
+                task["state"] = "collecting"
+                task["phase"] = "capture"
+                self._save(task)
+                return self._summary(task)
+            if action not in ("retry", "retry_unknown", "replace"):
+                raise TaskError(f"unsupported recovery action: {action}")
+            if action == "retry_unknown":
+                if target.get("status") != "unknown":
+                    raise TaskError("retry_unknown needs an unknown attempt")
+                if not allow_paid:
+                    raise TaskError("unknown retry may be charged again; confirm it")
+            elif action == "retry":
+                if target.get("status") not in ("failed", "partial"):
+                    raise TaskError("retry needs a known failed or partial attempt")
+                if (target.get("result") or {}).get("errorKind") in (
+                    "timeout_unknown",
+                    "delivery_unknown",
+                ):
+                    raise TaskError("unknown delivery requires retry_unknown")
+            target_url = source_url
+            if action == "replace":
+                candidate = _clean_text(candidate_url)
+                snapshot_id = str(
+                    (task.get("plan") or {}).get("inputSnapshotId") or ""
+                )
+                snapshot = self.content.read_snapshot(snapshot_id)
+                candidates = {
+                    str(item.get("url") or "")
+                    for item in snapshot.get("candidates") or []
+                }
+                if not candidate or candidate not in candidates:
+                    raise TaskError(
+                        "replacement URL is not in the frozen candidate set"
+                    )
+                if candidate == source_url:
+                    raise TaskError("replacement URL is the same; use retry")
+                if not allow_paid:
+                    raise TaskError("replacement adds a paid request; confirm it")
+                target_url = candidate
+            same_url = [
+                item
+                for item in attempts
+                if str(item.get("sourceUrl") or "") == target_url
+            ]
+            if len(same_url) >= 2:
+                raise TaskError(
+                    "retry limit reached for this URL; prepare an explicit new task"
+                )
+            task["recovery"] = {
+                "action": action,
+                "targetUrl": target_url,
+                "sourceAttemptId": target.get("attemptId"),
+                "allowPaid": bool(allow_paid),
+                "requestedAt": _now(),
+            }
+            task["state"] = "collecting"
+            task["phase"] = "capture"
+            task["lease"] = None
+            task["requestedState"] = None
+            task["failureReason"] = None
+            task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+            task["updatedAt"] = _now()
+            self._append_event(
+                task,
+                "recovery_requested",
+                {
+                    "action": action,
+                    "attemptId": target.get("attemptId"),
+                    "url": target_url,
+                    "allowPaid": bool(allow_paid),
+                    "reason": reason_text or None,
+                },
+            )
+            self._save(task)
+            return self._summary(task)
+
+    def _finish_limited(self, task: dict[str, Any], reason: str) -> None:
+        task["limitedReason"] = reason
+        task["recovery"] = None
+        task["requestedState"] = None
+        task["lease"] = None
+        task["result"] = _limited_result(task, reason)
+        task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+        task["updatedAt"] = _now()
+        self._append_event(task, "task_limited", task["result"])
+        if task.get("goal") in ("brief", "draft"):
+            task["state"] = "waiting_agent"
+            task["phase"] = "authoring"
+        else:
+            task["state"] = "succeeded"
+            task["phase"] = "done"
+            task["finishedAt"] = _now()
+        self._save(task)
 
     # ------------------------------------------------------------------
     # event helpers (also used by the worker)
@@ -905,11 +1316,35 @@ class TaskWorker:
                     str(url)
                     for url in (task.get("plan") or {}).get("selectedUrls") or []
                 ]
-                if len(task.get("attempts") or []) >= len(selected):
-                    self._finish_success(task)
-                    return
-                index = len(task.get("attempts") or [])
-                url = selected[index]
+                recovery = task.get("recovery")
+                if recovery:
+                    url = str(recovery.get("targetUrl") or "")
+                    if not url:
+                        task["recovery"] = None
+                        self._save(task)
+                        continue
+                    recovery_of = str(recovery.get("sourceAttemptId") or "")
+                    task["recovery"] = None
+                else:
+                    attempted_urls = {
+                        str(item.get("sourceUrl") or "")
+                        for item in task.get("attempts") or []
+                    }
+                    index = next(
+                        (
+                            position
+                            for position, candidate in enumerate(selected)
+                            if candidate not in attempted_urls
+                        ),
+                        None,
+                    )
+                    if index is None:
+                        if self._ack_pending_control(task):
+                            return
+                        self._finish_success(task)
+                        return
+                    url = selected[index]
+                    recovery_of = ""
                 attempt = {
                     "attemptId": uuid.uuid4().hex,
                     "sourceUrl": url,
@@ -919,6 +1354,8 @@ class TaskWorker:
                     "finishedAt": None,
                     "result": None,
                 }
+                if recovery_of:
+                    attempt["recoveryOf"] = recovery_of
                 task.setdefault("attempts", []).append(attempt)
                 task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
                 task["updatedAt"] = _now()
@@ -930,6 +1367,7 @@ class TaskWorker:
                         "url": url,
                         "reserved": len(task["attempts"]),
                         "budget": len(selected),
+                        **({"recoveryOf": recovery_of} if recovery_of else {}),
                     },
                 )
                 self._save(task)  # persist before dispatch
@@ -995,12 +1433,14 @@ class TaskWorker:
                         },
                     )
                     task["lease"] = None
-                    task["state"] = "waiting_user"
                     task["phase"] = "capture"
                     task["failureReason"] = (
                         "a request was dispatched but its delivery is unknown; "
                         "retrying could charge it again"
                     )
+                    if self._ack_pending_control(task):
+                        return
+                    task["state"] = "waiting_user"
                     self._save(task)
                     return
 
@@ -1047,6 +1487,13 @@ class TaskWorker:
                         source_meta.get("sourceVersionId") if source_meta else None
                     ),
                 }
+                if save_error:
+                    current["result"]["rawText"] = str(
+                        result.get("raw_text") or clean_text
+                    )
+                    current["result"]["readerStatus"] = str(
+                        result.get("status") or "ok"
+                    )
                 task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
                 task["updatedAt"] = _now()
                 if current["status"] == "captured":
@@ -1089,7 +1536,6 @@ class TaskWorker:
                 task["lease"] = None
                 self._save(task)
                 if current["status"] != "captured":
-                    task["state"] = "waiting_user"
                     task["phase"] = "capture"
                     task["failureReason"] = (
                         current["result"].get("error")
@@ -1097,11 +1543,14 @@ class TaskWorker:
                     )
                     task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
                     task["updatedAt"] = _now()
+                    if self._ack_pending_control(task):
+                        return
                     TaskService._append_event(
                         task,
                         "task_waiting_user",
                         {"reason": task["failureReason"]},
                     )
+                    task["state"] = "waiting_user"
                     self._save(task)
                     return
                 if (
@@ -1166,7 +1615,10 @@ class TaskWorker:
         task["lease"] = None
         task["updatedAt"] = _now()
         task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
-        TaskService._append_event(task, "task_paused", {"acknowledged": True})
+        data: dict[str, Any] = {"acknowledged": True}
+        if task.get("failureReason"):
+            data["reason"] = task["failureReason"]
+        TaskService._append_event(task, "task_paused", data)
         self._save(task)
 
     def _ack_cancel(self, task: dict[str, Any]) -> None:
@@ -1177,8 +1629,24 @@ class TaskWorker:
         task["finishedAt"] = _now()
         task["updatedAt"] = _now()
         task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
-        TaskService._append_event(task, "task_cancelled", {"acknowledged": True})
+        data: dict[str, Any] = {"acknowledged": True}
+        if task.get("failureReason"):
+            data["reason"] = task["failureReason"]
+        TaskService._append_event(task, "task_cancelled", data)
         self._save(task)
+
+    def _ack_pending_control(self, task: dict[str, Any]) -> bool:
+        """Apply a pause/cancel that raced with the last response."""
+        if (
+            task.get("requestedState") == "cancel"
+            or task.get("state") == "cancelling"
+        ):
+            self._ack_cancel(task)
+            return True
+        if task.get("requestedState") == "pause" or task.get("state") == "pausing":
+            self._ack_pause(task)
+            return True
+        return False
 
     def _complete_from_source(
         self,
@@ -1219,19 +1687,19 @@ class TaskWorker:
             },
         )
         if status != "captured":
-            task["state"] = "waiting_user"
             task["phase"] = "capture"
             task["failureReason"] = (
                 "recovered a non-ok retained response; review before continuing"
             )
+            if self._ack_pending_control(task):
+                return
+            task["state"] = "waiting_user"
         self._save(task)
 
     def _mark_unknown(self, task: dict[str, Any], attempt: dict[str, Any]) -> None:
         attempt["status"] = "unknown"
         attempt["finishedAt"] = _now()
-        task["state"] = "waiting_user"
         task["phase"] = "capture"
-        task["requestedState"] = None
         task["lease"] = None
         task["failureReason"] = (
             "a request was dispatched but no durable response was recorded; "
@@ -1248,9 +1716,31 @@ class TaskWorker:
                 "reason": task["failureReason"],
             },
         )
+        if self._ack_pending_control(task):
+            return
+        task["state"] = "waiting_user"
         self._save(task)
 
     def _finish_success(self, task: dict[str, Any]) -> None:
+        if self._ack_pending_control(task):
+            return
+        if task.get("limitedReason"):
+            task["requestedState"] = None
+            task["lease"] = None
+            task["recovery"] = None
+            task["result"] = _limited_result(task, str(task["limitedReason"]))
+            task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+            task["updatedAt"] = _now()
+            TaskService._append_event(task, "task_limited", task["result"])
+            if task.get("goal") in ("brief", "draft"):
+                task["state"] = "waiting_agent"
+                task["phase"] = "authoring"
+            else:
+                task["state"] = "succeeded"
+                task["phase"] = "done"
+                task["finishedAt"] = _now()
+            self._save(task)
+            return
         attempts = task.get("attempts") or []
         captured = [item for item in attempts if item.get("status") == "captured"]
         task["requestedState"] = None

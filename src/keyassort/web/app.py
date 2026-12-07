@@ -23,10 +23,12 @@ import base64
 import contextlib
 import datetime
 import dataclasses
+import hmac
 import itertools
 import json
 import os
 import re
+import secrets
 import sqlite3
 import subprocess
 import tempfile
@@ -2699,6 +2701,7 @@ def create_app(
     kap_path: str | Path,
     readonly: bool = False,
     settings_db: str | Path | None = None,
+    trusted_hosts: Sequence[str] | None = None,
 ) -> FastAPI:
     """Build the FastAPI application for a single ``.kap`` project.
 
@@ -2723,8 +2726,11 @@ def create_app(
         try:
             yield
         finally:
-            if worker is not None:
-                worker.stop()
+            # The project switch may have replaced the worker during this
+            # process lifetime; stop the current binding, not the first one.
+            current = getattr(application.state, "content_task_worker", None)
+            if current is not None:
+                current.stop()
             if daemon is not None:
                 await daemon.stop()
 
@@ -2737,6 +2743,26 @@ def create_app(
     )
     app.state.kap_path = project_path
     app.state.readonly = bool(readonly)
+    #: Content writes are not ordinary local reads.  The browser proves a
+    #: same-origin write session with this double-submit token; external agents
+    #: need an env-only credential bound to the project they may write.
+    app.state.csrf_token = secrets.token_urlsafe(32)
+    host_values = {"127.0.0.1", "localhost", "::1", "testserver"}
+    for value in list(trusted_hosts or []) + [
+        part.strip()
+        for part in os.environ.get("KEYASSORT_WEB_TRUSTED_HOSTS", "").split(",")
+        if part.strip()
+    ]:
+        parsed = urlsplit("//" + str(value).strip())
+        if parsed.hostname:
+            host_values.add(parsed.hostname.lower())
+    app.state.trusted_hosts = host_values
+    app.state.content_write_token = os.environ.get(
+        "KEYASSORT_CONTENT_WRITE_TOKEN", ""
+    ).strip()
+    app.state.content_write_project = Path(
+        os.environ.get("KEYASSORT_CONTENT_WRITE_PROJECT", str(project_path))
+    ).expanduser().resolve()
     #: Process-local progress of running collection requests (3.3).  The
     #: collector is synchronous, so the UI polls this while the POST is open
     #: and after an abort/error.
@@ -2825,6 +2851,59 @@ def create_app(
         if not readonly and worker_flag not in ("0", "false", "no", "off")
         else None
     )
+    app.state.content_worker_lock = threading.Lock()
+    app.state.detached_content = []
+
+    def _detached_content_status(target: Path) -> dict[str, Any] | None:
+        try:
+            with KapProject(target, readonly=True) as old_project:
+                payload = TaskService(old_project).list_tasks()
+        except _CORE_ERRORS:
+            return None
+        if not payload.get("active") and not payload.get("attention"):
+            return None
+        return {
+            "path": str(target),
+            "active": int(payload.get("active") or 0),
+            "attention": int(payload.get("attention") or 0),
+            "worker": payload.get("worker"),
+        }
+
+    def rebind_content_worker(application: FastAPI, target: Path) -> None:
+        """Point the single content worker at the project opened in the UI.
+
+        The old worker is stopped, never retargeted: an in-flight capture keeps
+        writing its own sidecar and the new project gets its own worker.  If
+        the old binding still has active work, keep a read-only notice so the
+        monitor does not present it as part of the new project.
+        """
+        with application.state.content_worker_lock:
+            target = Path(target).resolve()
+            current = getattr(application.state, "content_task_worker", None)
+            if current is not None and Path(current.kap_path).resolve() == target:
+                return
+            if current is not None:
+                old_path = Path(current.kap_path).resolve()
+                status = _detached_content_status(old_path)
+                current.stop()
+                application.state.detached_content = [
+                    item
+                    for item in application.state.detached_content
+                    if item.get("path") != str(old_path)
+                ]
+                if status is not None:
+                    application.state.detached_content.append(status)
+            application.state.detached_content = [
+                item
+                for item in application.state.detached_content
+                if item.get("path") != str(target)
+            ]
+            if readonly or worker_flag in ("0", "false", "no", "off"):
+                application.state.content_task_worker = None
+                return
+            worker = TaskWorker(target)
+            application.state.content_task_worker = worker
+            worker.start()
 
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
     templates.env.trim_blocks = True
@@ -2834,6 +2913,71 @@ def create_app(
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     writable = [Depends(_require_writable)]
+
+    def _require_content_write(request: Request) -> None:
+        """Authorize a mutating content request before any service call.
+
+        Readonly is checked first.  Browser writes must have a trusted Host and
+        same-origin Origin plus the double-submit CSRF token.  A non-browser
+        caller must present the env-configured token for the bound project;
+        loopback, a cookie or a missing Origin alone is not enough.
+        """
+        if request.app.state.readonly:
+            raise WebError("Проект открыт в режиме «только для чтения»", 403)
+        host_header = request.headers.get("host", "").strip()
+        parsed_host = urlsplit("//" + host_header)
+        hostname = (parsed_host.hostname or "").lower()
+        if not hostname or hostname not in request.app.state.trusted_hosts:
+            raise WebError("Недоверенный Host для записи", 403)
+        supplied = request.headers.get("x-keyassort-write-token", "").strip()
+        authorization = request.headers.get("authorization", "").strip()
+        if authorization.lower().startswith("bearer "):
+            supplied = authorization[7:].strip()
+        configured = str(request.app.state.content_write_token or "")
+        if supplied and configured and hmac.compare_digest(supplied, configured):
+            if (
+                Path(request.app.state.kap_path).resolve()
+                == request.app.state.content_write_project
+            ):
+                return
+        origin = request.headers.get("origin", "").strip()
+        if not origin:
+            raise WebError("Для записи нужен доверенный Origin или токен", 403)
+        parsed_origin = urlsplit(origin)
+        if (
+            parsed_origin.scheme not in ("http", "https")
+            or not parsed_origin.hostname
+            or parsed_origin.hostname.lower() not in request.app.state.trusted_hosts
+            or parsed_origin.netloc.lower() != host_header.lower()
+        ):
+            raise WebError("Недоверенный Origin для записи", 403)
+        if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+            raise WebError("Cross-site запись запрещена", 403)
+        cookie = request.cookies.get("ka_write_token", "")
+        header = request.headers.get("x-keyassort-csrf", "")
+        expected = str(request.app.state.csrf_token or "")
+        if not (
+            cookie
+            and header
+            and expected
+            and hmac.compare_digest(cookie, expected)
+            and hmac.compare_digest(header, expected)
+        ):
+            raise WebError("Нет подтверждённой write-сессии", 403)
+
+    content_writable = [Depends(_require_content_write)]
+
+    @app.middleware("http")
+    async def _issuer_write_cookie(request: Request, call_next):  # noqa: ANN001
+        response = await call_next(request)
+        response.set_cookie(
+            "ka_write_token",
+            app.state.csrf_token,
+            path="/",
+            httponly=False,
+            samesite="strict",
+        )
+        return response
 
     # -- rendering helpers ---------------------------------------------------
 
@@ -3128,7 +3272,7 @@ def create_app(
         with _open(request.app.state.kap_path, readonly=True) as project:
             return _call(ContentService(project).get_page, page_id)
 
-    @app.post("/api/content/pages", dependencies=writable)
+    @app.post("/api/content/pages", dependencies=content_writable)
     def content_page_create(
         request: Request,
         title: str = Form(""),
@@ -3151,7 +3295,7 @@ def create_app(
             "registryRevision": registry["registryRevision"],
         }
 
-    @app.post("/api/content/pages/{page_id}/assignments", dependencies=writable)
+    @app.post("/api/content/pages/{page_id}/assignments", dependencies=content_writable)
     def content_assign(
         request: Request,
         page_id: str,
@@ -3184,7 +3328,7 @@ def create_app(
             "registryRevision": registry["registryRevision"],
         }
 
-    @app.post("/api/content/pages/{page_id}/snapshot", dependencies=writable)
+    @app.post("/api/content/pages/{page_id}/snapshot", dependencies=content_writable)
     def content_snapshot_build(
         request: Request,
         page_id: str,
@@ -3219,9 +3363,11 @@ def create_app(
     @app.get("/api/content/tasks")
     def content_tasks(request: Request, page_id: str = ""):
         with _open(request.app.state.kap_path, readonly=True) as project:
-            return _call(
+            payload = _call(
                 TaskService(project).list_tasks, page_id.strip() or None
             )
+        payload["detached"] = list(request.app.state.detached_content)
+        return payload
 
     @app.get("/api/content/reader/capabilities")
     def content_reader_capabilities(request: Request):
@@ -3275,7 +3421,7 @@ def create_app(
                 task_id=task_id.strip(),
             )
 
-    @app.post("/api/content/pages/{page_id}/artifacts", dependencies=writable)
+    @app.post("/api/content/pages/{page_id}/artifacts", dependencies=content_writable)
     def content_page_artifact_register(
         request: Request,
         page_id: str,
@@ -3313,7 +3459,7 @@ def create_app(
                 limit=limit,
             )
 
-    @app.post("/api/content/pages/{page_id}/export", dependencies=writable)
+    @app.post("/api/content/pages/{page_id}/export", dependencies=content_writable)
     def content_page_export(
         request: Request,
         page_id: str,
@@ -3372,7 +3518,7 @@ def create_app(
                 in ("1", "true", "on", "yes"),
             )
 
-    @app.post("/api/content/tasks", dependencies=writable)
+    @app.post("/api/content/tasks", dependencies=content_writable)
     def content_task_start(
         request: Request,
         page_id: str = Form(...),
@@ -3380,6 +3526,9 @@ def create_app(
         provider: str = Form("jina"),
         commission: str = Form(""),
         idempotency_key: str = Form(""),
+        plan_digest: str = Form(...),
+        input_snapshot_id: str = Form(""),
+        page_record_revision: int | None = Form(None),
     ):
         with _open(request.app.state.kap_path, readonly=False) as project:
             return _call(
@@ -3390,22 +3539,49 @@ def create_app(
                 commission_draft=commission.strip().lower()
                 in ("1", "true", "on", "yes"),
                 idempotency_key=idempotency_key,
+                expected_plan_digest=plan_digest,
+                expected_input_snapshot_id=input_snapshot_id,
+                expected_page_record_revision=page_record_revision,
             )
 
-    @app.post("/api/content/tasks/{task_id}/pause", dependencies=writable)
+    @app.post("/api/content/tasks/{task_id}/pause", dependencies=content_writable)
     def content_task_pause(request: Request, task_id: str):
         with _open(request.app.state.kap_path, readonly=False) as project:
             return _call(TaskService(project).request_pause, task_id)
 
-    @app.post("/api/content/tasks/{task_id}/cancel", dependencies=writable)
+    @app.post("/api/content/tasks/{task_id}/cancel", dependencies=content_writable)
     def content_task_cancel(request: Request, task_id: str):
         with _open(request.app.state.kap_path, readonly=False) as project:
             return _call(TaskService(project).request_cancel, task_id)
 
-    @app.post("/api/content/tasks/{task_id}/resume", dependencies=writable)
+    @app.post("/api/content/tasks/{task_id}/resume", dependencies=content_writable)
     def content_task_resume(request: Request, task_id: str):
         with _open(request.app.state.kap_path, readonly=False) as project:
             return _call(TaskService(project).resume, task_id)
+
+    @app.post("/api/content/tasks/{task_id}/recover", dependencies=content_writable)
+    def content_task_recover(
+        request: Request,
+        task_id: str,
+        action: str = Form(...),
+        attempt_id: str = Form(""),
+        candidate_url: str = Form(""),
+        reason: str = Form(""),
+        allow_paid: str = Form(""),
+        expected_job_revision: int | None = Form(None),
+    ):
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            return _call(
+                TaskService(project).recover,
+                task_id,
+                action,
+                attempt_id=attempt_id,
+                candidate_url=candidate_url,
+                reason=reason,
+                allow_paid=allow_paid.strip().lower()
+                in ("1", "true", "on", "yes"),
+                expected_job_revision=expected_job_revision,
+            )
 
     @app.get("/api/workspace/phrases")
     def workspace_phrases(
@@ -3725,6 +3901,7 @@ def create_app(
         # reload is what refreshes the title bar.  Multi-client servers would
         # need a project per session instead.
         request.app.state.kap_path = target
+        rebind_content_worker(request.app, target)
         return {"ok": True, "path": str(target)}
 
     @app.post("/api/workspace/browse-project", dependencies=writable)
@@ -3790,6 +3967,7 @@ def create_app(
         except _CORE_ERRORS as exc:
             raise WebError(_error_text(exc), 400) from exc
         request.app.state.kap_path = target
+        rebind_content_worker(request.app, target)
         return {"ok": True, "path": str(target)}
 
     @app.post("/api/workspace/import/text", dependencies=writable)
@@ -7837,7 +8015,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     import uvicorn
 
-    app = create_app(args.kap_path, readonly=args.readonly)
+    app = create_app(
+        args.kap_path,
+        readonly=args.readonly,
+        trusted_hosts=(
+            [] if args.host in ("0.0.0.0", "::") else [args.host]
+        ),
+    )
     print(f"keyassort-oss web: http://{args.host}:{args.port}  ({app.state.kap_path})")
     uvicorn.run(app, host=args.host, port=args.port)
     return 0

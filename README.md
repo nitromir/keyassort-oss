@@ -98,7 +98,10 @@ ka web project.kap
 
 Then open http://127.0.0.1:8765 .
 
-The UI is local-only by default and never uploads anything.
+The UI is local-only by default and never uploads anything. Content write
+routes additionally require a trusted Host and either a same-origin browser
+write session (CSRF double-submit) or an explicit `KEYASSORT_CONTENT_WRITE_TOKEN`
+bound to `KEYASSORT_CONTENT_WRITE_PROJECT`; see [docs/web-ui.md](docs/web-ui.md).
 
 ## Format compatibility
 

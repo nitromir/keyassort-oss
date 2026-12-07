@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip("fastapi.testclient", reason="fastapi test client is required")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from _web_client import WriteClient as TestClient  # noqa: E402
 
 from keyassort import crypto  # noqa: E402
 from keyassort.kap import KapProject  # noqa: E402

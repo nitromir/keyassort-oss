@@ -19,8 +19,27 @@ python -m keyassort.web.app project.kap --port 8766 --readonly
 ```
 
 `--readonly` opens the project without write access: all forms disappear and
-every `POST` answers `403`. The server binds to `127.0.0.1` by default, has no
-authentication and serves no external assets, so it works fully offline.
+every `POST` answers `403`. The server binds to `127.0.0.1` by default, serves
+no external assets and works fully offline.
+
+## Content write policy
+
+Content writes have their own authorization boundary; `--readonly` alone is not
+the whole policy. Every mutating `/api/content/*` route checks, before any
+service call:
+
+- a trusted `Host` (loopback names by default; `--host` and
+  `KEYASSORT_WEB_TRUSTED_HOSTS` add deployment names);
+- a same-origin `Origin` and the `ka_write_token` double-submit cookie echoed in
+  `X-KeyAssort-CSRF` for the browser UI (the frontend `api()` helper does this);
+- alternatively, an external agent sends `Authorization: Bearer …` or
+  `X-KeyAssort-Write-Token` matching `KEYASSORT_CONTENT_WRITE_TOKEN`, and the
+  open project must equal `KEYASSORT_CONTENT_WRITE_PROJECT` (defaults to the
+  project given to `create_app`).
+
+The token is read from the environment only. It is never stored in the `.kap`,
+sidecar, task events, exports or logs. Switching to another project does not
+transfer an external token to that project.
 
 ## What the UI does
 

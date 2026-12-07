@@ -20,6 +20,7 @@
   var state = {
     tasks: [],
     worker: null,
+    detached: [],
     selectedId: "",
     detail: null,
     events: [],
@@ -73,7 +74,10 @@
     task_cancelled: "отмена подтверждена",
     task_resumed: "продолжение",
     task_waiting_user: "нужно решение",
-    task_succeeded: "цель завершена"
+    task_succeeded: "цель завершена",
+    task_limited: "принят ограниченный набор",
+    recovery_requested: "решение принято",
+    recovery_skipped: "источник пропущен"
   };
 
   function clear(node) {
@@ -152,6 +156,7 @@
       var payload = await api("/api/content/tasks");
       state.tasks = payload.tasks || [];
       state.worker = payload.worker || null;
+      state.detached = payload.detached || [];
       updateStrip("");
       if (state.selectedId && !findTask(state.selectedId)) {
         state.selectedId = "";
@@ -193,7 +198,12 @@
         : " · heartbeat не получен"));
     host.textContent =
       "Активных: " + counts.active + " · требуют внимания: " + counts.attention
-      + " · " + health + " · " + state.tasks.length + " записей";
+      + " · " + health + " · " + state.tasks.length + " записей"
+      + (state.detached.length
+        ? " · вне текущего проекта: " + state.detached.map(function (item) {
+          return item.path + " (активных " + item.active + ", внимание " + item.attention + ")";
+        }).join("; ")
+        : "");
     host.classList.toggle("ka-task-unknown", worker.status !== "online");
   }
 
@@ -310,6 +320,78 @@
       });
       host.appendChild(list);
     }
+    if (task.state === "waiting_user") {
+      var recovery = elem("div", "ka-task-recovery");
+      recovery.appendChild(elem("h4", "", "Решение по ошибке"));
+      recovery.appendChild(elem(
+        "p",
+        "ka-hint",
+        "Повтор неизвестного запроса может списать его ещё раз. "
+          + "Замена URL берётся только из снимка задачи."
+      ));
+      (task.attempts || []).forEach(function (attempt) {
+        if (["failed", "partial", "unknown"].indexOf(attempt.status) === -1
+            || attempt.resolution) return;
+        var row = elem("div", "ka-task-recovery-row");
+        row.appendChild(elem(
+          "span",
+          "",
+          attempt.status + " · " + attempt.url
+            + (attempt.errorKind ? " · " + attempt.errorKind : "")
+        ));
+        if (attempt.status === "unknown") {
+          var paid = elem("button", "ka-task-capture-link", "повторить (платно)");
+          paid.type = "button";
+          paid.addEventListener("click", function () {
+            if (!window.confirm("Запрос мог быть списан. Повторить его ещё раз?")) return;
+            recoverTask(task.taskId, "retry_unknown", attempt.attemptId, "", true);
+          });
+          row.appendChild(paid);
+        } else {
+          var retry = elem("button", "ka-task-capture-link", "повторить");
+          retry.type = "button";
+          retry.addEventListener("click", function () {
+            recoverTask(task.taskId, "retry", attempt.attemptId);
+          });
+          row.appendChild(retry);
+          if (attempt.errorKind === "save_failed") {
+            var local = elem("button", "ka-task-capture-link", "сохранить локально");
+            local.type = "button";
+            local.addEventListener("click", function () {
+              recoverTask(task.taskId, "local_save", attempt.attemptId);
+            });
+            row.appendChild(local);
+          }
+        }
+        var replace = elem("button", "ka-task-capture-link", "заменить URL");
+        replace.type = "button";
+        replace.addEventListener("click", function () {
+          var url = window.prompt("URL из снимка задачи (дополнительный запрос):");
+          if (!url) return;
+          if (!window.confirm("Замена добавит ещё один запрос. Подтвердить?")) return;
+          recoverTask(task.taskId, "replace", attempt.attemptId, "", true, url);
+        });
+        row.appendChild(replace);
+        var skip = elem("button", "ka-task-capture-link", "пропустить");
+        skip.type = "button";
+        skip.addEventListener("click", function () {
+          var why = window.prompt("Причина пропуска источника:");
+          if (!why) return;
+          recoverTask(task.taskId, "skip", attempt.attemptId, why);
+        });
+        row.appendChild(skip);
+        recovery.appendChild(row);
+      });
+      var limited = elem("button", "ka-task-capture-link", "принять ограниченный набор");
+      limited.type = "button";
+      limited.addEventListener("click", function () {
+        var why = window.prompt("Почему набор считается достаточным?");
+        if (!why) return;
+        recoverTask(task.taskId, "accept_limits", "", why);
+      });
+      recovery.appendChild(limited);
+      host.appendChild(recovery);
+    }
 
     var terminal = ["succeeded", "failed", "cancelled", "stale"].indexOf(task.state) !== -1;
     controls.pause.hidden = terminal
@@ -425,6 +507,35 @@
     } catch (err) {
       if (more) more.disabled = false;
       setStatus("Продолжение тела недоступно: " + err.message, true);
+    }
+  }
+
+  async function recoverTask(taskId, action, attemptId, reason, allowPaid, candidateUrl) {
+    var task = selectedTask();
+    var buttons = qsa("[data-task-recover], [data-task-control]");
+    buttons.forEach(function (button) { button.disabled = true; });
+    try {
+      await api(
+        "/api/content/tasks/" + encodeURIComponent(taskId) + "/recover",
+        {
+          method: "POST",
+          body: formData({
+            action: action,
+            attempt_id: attemptId || "",
+            reason: reason || "",
+            allow_paid: allowPaid ? "1" : "",
+            candidate_url: candidateUrl || "",
+            expected_job_revision: task ? task.jobRevision : ""
+          })
+        }
+      );
+      setStatus("Решение сохранено: " + action + " · worker продолжит с учётом лимита");
+      await refresh();
+    } catch (err) {
+      setStatus("Решение отклонено: " + err.message, true);
+    } finally {
+      buttons.forEach(function (button) { button.disabled = false; });
+      renderDetail();
     }
   }
 

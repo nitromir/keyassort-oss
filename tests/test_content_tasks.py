@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -11,7 +12,7 @@ import pytest
 
 pytest.importorskip("fastapi.testclient", reason="fastapi test client is required")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from _web_client import WriteClient as TestClient  # noqa: E402
 
 from keyassort.content import ContentService  # noqa: E402
 from keyassort.content_sources import SourceStore  # noqa: E402
@@ -99,6 +100,26 @@ def _wait(
     raise AssertionError(f"task stayed {task['state']}, expected {states}")
 
 
+def _start(service: TaskService, page_id: str, **kwargs) -> dict:
+    goal = kwargs.get("goal", "references")
+    provider = kwargs.get("provider", "jina")
+    prepared = service.prepare(
+        page_id,
+        goal=goal,
+        provider=provider,
+        commission_draft=bool(kwargs.get("commission_draft")),
+    )
+    assert prepared["plan"], prepared
+    plan = prepared["plan"]
+    return service.start(
+        page_id,
+        expected_plan_digest=plan["planDigest"],
+        expected_input_snapshot_id=plan["inputSnapshotId"],
+        expected_page_record_revision=plan["pageRecordRevision"],
+        **kwargs,
+    )
+
+
 def _stop(worker: TaskWorker) -> None:
     worker.stop()
 
@@ -166,8 +187,20 @@ def test_fake_worker_completes_references_goal(project: KapProject) -> None:
     assert plan["requestBudget"] == 5
     assert len(plan["selectedUrls"]) == 5
 
-    first = service.start(page_id, provider="fake")
-    second = service.start(page_id, provider="fake")
+    first = service.start(
+        page_id,
+        provider="fake",
+        expected_plan_digest=plan["planDigest"],
+        expected_input_snapshot_id=plan["inputSnapshotId"],
+        expected_page_record_revision=plan["pageRecordRevision"],
+    )
+    second = service.start(
+        page_id,
+        provider="fake",
+        expected_plan_digest=plan["planDigest"],
+        expected_input_snapshot_id=plan["inputSnapshotId"],
+        expected_page_record_revision=plan["pageRecordRevision"],
+    )
     assert first["taskId"] == second["taskId"]
     assert first["state"] == "queued"
 
@@ -222,7 +255,7 @@ def test_fake_worker_completes_references_goal(project: KapProject) -> None:
 def test_pause_and_resume_are_acknowledged(project: KapProject) -> None:
     page_id = _page_with_candidates(project, "https://example.com/pause-page")
     service = TaskService(project)
-    task = service.start(page_id, provider="fake")
+    task = _start(service, page_id, provider="fake")
     requested = service.request_pause(task["taskId"])
     assert requested["state"] == "pausing"
     assert requested["requestedState"] == "pause"
@@ -248,7 +281,7 @@ def test_pause_during_capture_waits_for_ack_then_resumes(
 ) -> None:
     page_id = _page_with_candidates(project, "https://example.com/mid-pause")
     service = TaskService(project)
-    task = service.start(page_id, provider="fake")
+    task = _start(service, page_id, provider="fake")
     worker = TaskWorker(
         project.path, provider=FakeReaderProvider(delay=0.2), interval=0.02
     )
@@ -277,7 +310,7 @@ def test_pause_during_capture_waits_for_ack_then_resumes(
 def test_cancel_stops_new_dispatch(project: KapProject) -> None:
     page_id = _page_with_candidates(project, "https://example.com/cancel-page")
     service = TaskService(project)
-    task = service.start(page_id, provider="fake")
+    task = _start(service, page_id, provider="fake")
     requested = service.request_cancel(task["taskId"])
     assert requested["state"] == "cancelling"
     worker = TaskWorker(
@@ -293,12 +326,380 @@ def test_cancel_stops_new_dispatch(project: KapProject) -> None:
     assert final["progress"]["captured"] <= 5
 
 
+def test_cancel_race_keeps_failed_receipt_and_stops_dispatch(
+    project: KapProject,
+) -> None:
+    class BlockingFailure:
+        def __init__(self) -> None:
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.calls = 0
+
+        def capture(self, url: str) -> dict:
+            self.calls += 1
+            self.entered.set()
+            self.release.wait(5)
+            return {
+                "status": "failed",
+                "kind": "denied",
+                "error": "synthetic denial",
+                "title": None,
+                "text": "",
+                "raw_text": "",
+                "truncated": False,
+                "bytes": 0,
+            }
+
+    page_id = _page_with_candidates(project, "https://example.com/cancel-race")
+    service = TaskService(project)
+    task = _start(service, page_id, provider="fake")
+    provider = BlockingFailure()
+    worker = TaskWorker(project.path, provider=provider, interval=0.02)
+    worker.start()
+    try:
+        assert provider.entered.wait(5)
+        service.request_cancel(task["taskId"])
+        provider.release.set()
+        final = _wait(service, task["taskId"], ("cancelled",))
+    finally:
+        worker.stop()
+    assert final["requestedState"] is None
+    assert final["attempts"][0]["status"] == "failed"
+    assert final["attempts"][0]["errorKind"] == "denied"
+    assert "synthetic denial" in final["failureReason"]
+    assert provider.calls == 1
+    assert final["progress"]["captured"] == 0
+
+
+def test_pause_race_keeps_failed_receipt_and_can_resume(
+    project: KapProject,
+) -> None:
+    class BlockingFailure:
+        def __init__(self) -> None:
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def capture(self, url: str) -> dict:
+            self.entered.set()
+            self.release.wait(5)
+            return {
+                "status": "failed",
+                "kind": "denied",
+                "error": "synthetic denial",
+                "title": None,
+                "text": "",
+                "raw_text": "",
+                "truncated": False,
+                "bytes": 0,
+            }
+
+    page_id = _page_with_candidates(project, "https://example.com/pause-race")
+    service = TaskService(project)
+    task = _start(service, page_id, provider="fake")
+    provider = BlockingFailure()
+    worker = TaskWorker(project.path, provider=provider, interval=0.02)
+    worker.start()
+    try:
+        assert provider.entered.wait(5)
+        service.request_pause(task["taskId"])
+        provider.release.set()
+        paused = _wait(service, task["taskId"], ("paused",))
+    finally:
+        worker.stop()
+    assert paused["requestedState"] is None
+    assert paused["attempts"][0]["errorKind"] == "denied"
+    assert "synthetic denial" in paused["failureReason"]
+    resumed = service.resume(task["taskId"])
+    assert resumed["state"] in ("collecting", "queued")
+
+
+def test_unknown_cancel_race_is_acknowledged(project: KapProject) -> None:
+    page_id = _page_with_candidates(project, "https://example.com/unknown-cancel")
+    service = TaskService(project)
+    task = _start(service, page_id, provider="fake")
+    task_path = (
+        Path(str(project.path) + ".content") / "tasks" / f"{task['taskId']}.json"
+    )
+    record = json.loads(task_path.read_text(encoding="utf-8"))
+    record["state"] = "collecting"
+    record["phase"] = "capture"
+    record["attempts"] = [
+        {
+            "attemptId": "a" * 32,
+            "sourceUrl": record["plan"]["selectedUrls"][0],
+            "status": "started",
+            "reservedAt": record["createdAt"],
+            "startedAt": record["createdAt"],
+            "finishedAt": None,
+            "result": None,
+        }
+    ]
+    record["lease"] = None
+    task_path.write_text(json.dumps(record), encoding="utf-8")
+    service.request_cancel(task["taskId"])
+    worker = TaskWorker(
+        project.path, provider=FakeReaderProvider(delay=0), interval=0.02
+    )
+    worker.start()
+    try:
+        final = _wait(service, task["taskId"], ("cancelled",))
+    finally:
+        worker.stop()
+    assert final["requestedState"] is None
+    assert final["attempts"][0]["status"] == "unknown"
+    assert final["failureReason"]
+
+
+def test_waiting_user_retry_and_accept_limits_are_explicit(
+    project: KapProject,
+) -> None:
+    class FailOnce:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def capture(self, url: str) -> dict:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("synthetic transient failure")
+            return FakeReaderProvider(delay=0).capture(url)
+
+    page_id = _page_with_candidates(project, "https://example.com/recovery-page")
+    service = TaskService(project)
+    task = _start(service, page_id, provider="fake")
+    provider = FailOnce()
+    worker = TaskWorker(project.path, provider=provider, interval=0.02)
+    worker.start()
+    try:
+        waiting = _wait(service, task["taskId"], ("waiting_user",))
+        failed = waiting["attempts"][0]
+        assert failed["status"] == "failed"
+        accepted = service.recover(
+            task["taskId"],
+            "accept_limits",
+            reason="operator accepts the limited pack",
+            expected_job_revision=waiting["jobRevision"],
+        )
+        assert accepted["state"] == "succeeded"
+        assert accepted["result"]["limited"] is True
+        assert accepted["result"]["goalCompleted"] is False
+        assert provider.calls == 1
+    finally:
+        worker.stop()
+
+
+def test_skip_keeps_failed_attempt_and_finishes_limited(
+    project: KapProject,
+) -> None:
+    class FailOnce:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def capture(self, url: str) -> dict:
+            self.calls += 1
+            if self.calls == 1:
+                return {
+                    "status": "failed",
+                    "kind": "denied",
+                    "error": "synthetic denial",
+                    "title": None,
+                    "text": "",
+                    "raw_text": "",
+                    "truncated": False,
+                    "bytes": 0,
+                }
+            return FakeReaderProvider(delay=0).capture(url)
+
+    page_id = _page_with_candidates(project, "https://example.com/skip-page")
+    service = TaskService(project)
+    task = _start(service, page_id, provider="fake")
+    provider = FailOnce()
+    worker = TaskWorker(project.path, provider=provider, interval=0.02)
+    worker.start()
+    try:
+        waiting = _wait(service, task["taskId"], ("waiting_user",))
+        failed = next(
+            item for item in waiting["attempts"] if item["status"] == "failed"
+        )
+        service.recover(
+            task["taskId"],
+            "skip",
+            attempt_id=failed["attemptId"],
+            reason="operator excluded this source",
+            expected_job_revision=waiting["jobRevision"],
+        )
+        final = _wait(service, task["taskId"], ("succeeded", "waiting_user"))
+    finally:
+        worker.stop()
+    assert final["state"] == "succeeded", final
+    assert final["result"]["limited"] is True
+    assert final["result"]["goalCompleted"] is False
+    assert final["progress"]["captured"] == 4
+    assert final["progress"]["failed"] == 1
+    assert provider.calls == 5
+    skipped = next(
+        item for item in final["attempts"] if item["attemptId"] == failed["attemptId"]
+    )
+    assert skipped["resolution"] == "skipped"
+
+
+def test_retry_reuses_slot_without_recapturing_successful_sources(
+    project: KapProject,
+) -> None:
+    class FailOnce:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.urls: list[str] = []
+
+        def capture(self, url: str) -> dict:
+            self.calls += 1
+            self.urls.append(url)
+            if self.calls == 2:
+                return {
+                    "status": "failed",
+                    "kind": "timeout",
+                    "error": "synthetic transient timeout",
+                    "title": None,
+                    "text": "",
+                    "raw_text": "",
+                    "truncated": False,
+                    "bytes": 0,
+                }
+            return FakeReaderProvider(delay=0).capture(url)
+
+    page_id = _page_with_candidates(project, "https://example.com/retry-once")
+    service = TaskService(project)
+    task = _start(service, page_id, provider="fake")
+    provider = FailOnce()
+    worker = TaskWorker(project.path, provider=provider, interval=0.02)
+    worker.start()
+    try:
+        waiting = _wait(service, task["taskId"], ("waiting_user",))
+        failed = next(
+            item for item in waiting["attempts"] if item["status"] == "failed"
+        )
+        service.recover(
+            task["taskId"],
+            "retry",
+            attempt_id=failed["attemptId"],
+            expected_job_revision=waiting["jobRevision"],
+        )
+        final = _wait(service, task["taskId"], ("succeeded", "waiting_user"))
+    finally:
+        worker.stop()
+    assert final["state"] == "succeeded", final
+    assert final["progress"]["captured"] == 5
+    assert provider.calls == 6
+    assert provider.urls.count(failed["url"]) == 2
+
+
+def test_unknown_retry_requires_explicit_paid_confirmation(
+    project: KapProject,
+) -> None:
+    page_id = _page_with_candidates(project, "https://example.com/unknown-retry")
+    service = TaskService(project)
+    task = _start(service, page_id, provider="fake")
+    task_path = (
+        Path(str(project.path) + ".content") / "tasks" / f"{task['taskId']}.json"
+    )
+    record = json.loads(task_path.read_text(encoding="utf-8"))
+    record["state"] = "collecting"
+    record["phase"] = "capture"
+    record["attempts"] = [
+        {
+            "attemptId": "b" * 32,
+            "sourceUrl": record["plan"]["selectedUrls"][0],
+            "status": "started",
+            "reservedAt": record["createdAt"],
+            "startedAt": record["createdAt"],
+            "finishedAt": None,
+            "result": None,
+        }
+    ]
+    record["lease"] = None
+    task_path.write_text(json.dumps(record), encoding="utf-8")
+    worker = TaskWorker(
+        project.path, provider=FakeReaderProvider(delay=0), interval=0.03
+    )
+    worker.start()
+    try:
+        waiting = _wait(service, task["taskId"], ("waiting_user",))
+        with pytest.raises(TaskError, match="confirm"):
+            service.recover(
+                task["taskId"],
+                "retry_unknown",
+                attempt_id=waiting["attempts"][0]["attemptId"],
+            )
+        accepted = service.recover(
+            task["taskId"],
+            "retry_unknown",
+            attempt_id=waiting["attempts"][0]["attemptId"],
+            allow_paid=True,
+            expected_job_revision=waiting["jobRevision"],
+        )
+        assert accepted["state"] == "collecting"
+        final = _wait(service, task["taskId"], ("succeeded", "waiting_user"))
+    finally:
+        worker.stop()
+    assert final["state"] == "succeeded"
+    assert final["progress"]["captured"] == 5
+
+
+def test_local_save_recovers_without_another_provider_call(
+    project: KapProject, monkeypatch
+) -> None:
+    from keyassort.content_sources import SourceStore
+
+    original = SourceStore.save_capture
+    failures = {"left": 1}
+
+    def flaky_save(self, **kwargs):
+        if failures["left"]:
+            failures["left"] -= 1
+            raise OSError("synthetic disk failure")
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(SourceStore, "save_capture", flaky_save)
+    provider = FakeReaderProvider(delay=0)
+    calls = {"count": 0}
+    original_capture = provider.capture
+
+    def counted_capture(url):
+        calls["count"] += 1
+        return original_capture(url)
+
+    provider.capture = counted_capture
+    page_id = _page_with_candidates(project, "https://example.com/local-save")
+    service = TaskService(project)
+    task = _start(service, page_id, provider="fake")
+    worker = TaskWorker(project.path, provider=provider, interval=0.03)
+    worker.start()
+    try:
+        waiting = _wait(service, task["taskId"], ("waiting_user",))
+        failed = next(
+            item for item in waiting["attempts"] if item["status"] == "failed"
+        )
+        assert failed["errorKind"] == "save_failed"
+        monkeypatch.setattr(SourceStore, "save_capture", original)
+        service.recover(
+            task["taskId"],
+            "local_save",
+            attempt_id=failed["attemptId"],
+            expected_job_revision=waiting["jobRevision"],
+        )
+        final = _wait(service, task["taskId"], ("succeeded", "waiting_user"))
+    finally:
+        worker.stop()
+    assert final["state"] == "succeeded", final
+    assert final["progress"]["captured"] == 5
+    assert calls["count"] == 5
+
+
 def test_restart_marks_started_attempt_unknown_without_retry(
     project: KapProject,
 ) -> None:
     page_id = _page_with_candidates(project, "https://example.com/crash-page")
     service = TaskService(project)
-    task = service.start(page_id, provider="fake")
+    task = _start(service, page_id, provider="fake")
     task_path = (
         Path(str(project.path) + ".content") / "tasks" / f"{task['taskId']}.json"
     )
@@ -337,12 +738,20 @@ def test_restart_marks_started_attempt_unknown_without_retry(
     assert "capture_saved" not in types
 
 
-def test_start_rejects_a_different_plan_while_nonterminal(
+def test_start_rejects_a_changed_snapshot_while_nonterminal(
     project: KapProject,
 ) -> None:
     page_id = _page_with_candidates(project, "https://example.com/conflict-page")
     service = TaskService(project)
-    task = service.start(page_id, provider="fake")
+    prepared = service.prepare(page_id, provider="fake")
+    plan = prepared["plan"]
+    task = service.start(
+        page_id,
+        provider="fake",
+        expected_plan_digest=plan["planDigest"],
+        expected_input_snapshot_id=plan["inputSnapshotId"],
+        expected_page_record_revision=plan["pageRecordRevision"],
+    )
     # A fresh hit changes the snapshot/plan while the first task is active.
     phrase_id = int(
         project.connection.execute(
@@ -359,9 +768,111 @@ def test_start_rejects_a_different_plan_while_nonterminal(
     ContentService(project).build_snapshot(
         page_id, engine="google", depth=20, references=5
     )
-    with pytest.raises(TaskError, match="another plan"):
-        service.start(page_id, provider="fake")
+    with pytest.raises(TaskError, match="stale"):
+        service.start(
+            page_id,
+            provider="fake",
+            expected_plan_digest=plan["planDigest"],
+            expected_input_snapshot_id=plan["inputSnapshotId"],
+            expected_page_record_revision=plan["pageRecordRevision"],
+        )
     assert service.get_task(task["taskId"])["state"] == "queued"
+    assert len(service.list_tasks()["tasks"]) == 1
+
+
+def test_start_requires_confirmed_digest_and_rejects_six_url_plan(
+    project: KapProject,
+) -> None:
+    page_id = _page_with_candidates(project, "https://example.com/stale-preview")
+    service = TaskService(project)
+    preview = service.prepare(page_id, provider="fake")
+    plan = preview["plan"]
+    assert len(plan["selectedUrls"]) == 5
+    with pytest.raises(TaskError, match="digest is required"):
+        service.start(page_id, provider="fake")
+    ContentService(project).build_snapshot(
+        page_id, engine="google", depth=20, references=6
+    )
+    with pytest.raises(TaskError, match="stale"):
+        service.start(
+            page_id,
+            provider="fake",
+            expected_plan_digest=plan["planDigest"],
+            expected_input_snapshot_id=plan["inputSnapshotId"],
+            expected_page_record_revision=plan["pageRecordRevision"],
+            idempotency_key=plan["planDigest"],
+        )
+    assert service.list_tasks()["tasks"] == []
+    current = service.prepare(page_id, provider="fake")["plan"]
+    started = service.start(
+        page_id,
+        provider="fake",
+        expected_plan_digest=current["planDigest"],
+        expected_input_snapshot_id=current["inputSnapshotId"],
+        expected_page_record_revision=current["pageRecordRevision"],
+    )
+    assert len(started["plan"]["selectedUrls"]) == 6
+
+
+def test_project_switch_rebinds_content_worker(
+    project: KapProject, tmp_path: Path
+) -> None:
+    from _kap_fixture import build_project
+
+    page_a = _page_with_candidates(project, "https://example.com/first-project")
+    second_path = build_project(tmp_path / "second.kap")
+    with KapProject(second_path) as second:
+        page_b = _page_with_candidates(second, "https://example.com/second-project")
+    settings = tmp_path / "SettingsDB.db"
+    sqlite3.connect(settings).close()
+    app = create_app(project.path, settings_db=settings)
+
+    def run_task(client, page_id: str) -> dict:
+        prepared = client.post(
+            "/api/content/tasks/prepare",
+            data={"page_id": page_id, "provider": "fake"},
+        ).json()
+        plan = prepared["plan"]
+        started = client.post(
+            "/api/content/tasks",
+            data={
+                "page_id": page_id,
+                "provider": "fake",
+                "plan_digest": plan["planDigest"],
+                "input_snapshot_id": plan["inputSnapshotId"],
+                "page_record_revision": plan["pageRecordRevision"],
+            },
+        ).json()
+        deadline = time.monotonic() + 8
+        final = {}
+        while time.monotonic() < deadline:
+            tasks = client.get("/api/content/tasks").json()
+            final = next(
+                item for item in tasks["tasks"] if item["taskId"] == started["taskId"]
+            )
+            if final["state"] in ("succeeded", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+        return final
+
+    with TestClient(app) as client:
+        opened = client.post(
+            "/api/workspace/open",
+            data={"path": str(second_path)},
+        )
+        assert opened.status_code == 200, opened.text
+        final_b = run_task(client, page_b)
+        assert final_b["state"] == "succeeded", final_b
+        assert final_b["progress"]["captured"] == 5
+
+        opened = client.post(
+            "/api/workspace/open",
+            data={"path": str(project.path)},
+        )
+        assert opened.status_code == 200, opened.text
+        final_a = run_task(client, page_a)
+        assert final_a["state"] == "succeeded", final_a
+        assert final_a["progress"]["captured"] == 5
 
 
 def test_task_http_routes_and_worker(
@@ -380,15 +891,21 @@ def test_task_http_routes_and_worker(
         )
         assert prepared.status_code == 200, prepared.text
         assert prepared.json()["canStart"] is True
+        plan = prepared.json()["plan"]
+        binding = {
+            "plan_digest": plan["planDigest"],
+            "input_snapshot_id": plan["inputSnapshotId"],
+            "page_record_revision": plan["pageRecordRevision"],
+        }
         started = client.post(
             "/api/content/tasks",
-            data={"page_id": page_id, "provider": "fake"},
+            data={"page_id": page_id, "provider": "fake", **binding},
         )
         assert started.status_code == 200, started.text
         task_id = started.json()["taskId"]
         duplicate = client.post(
             "/api/content/tasks",
-            data={"page_id": page_id, "provider": "fake"},
+            data={"page_id": page_id, "provider": "fake", **binding},
         )
         assert duplicate.json()["taskId"] == task_id
 

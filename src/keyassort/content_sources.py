@@ -78,6 +78,106 @@ class SourceStore:
             raise SourceError("invalid source version id")
         return self.root / source_id
 
+    def _captures_dir(self, source_id: str) -> Path:
+        return self._dir(source_id) / "captures"
+
+    def _capture_path(self, source_id: str, attempt_id: str) -> Path:
+        if not _ID_RE.fullmatch(str(attempt_id or "")):
+            raise SourceError("invalid capture attempt id")
+        return self._captures_dir(source_id) / f"{attempt_id}.json"
+
+    @staticmethod
+    def _membership_fields() -> tuple[str, ...]:
+        return (
+            "projectId",
+            "pageId",
+            "taskId",
+            "attemptId",
+            "inputSnapshotId",
+            "provider",
+            "requestedUrl",
+            "capturedAt",
+            "finalUrl",
+            "title",
+            "captureStatus",
+            "errorKind",
+            "httpStatus",
+            "contentType",
+            "truncated",
+            "usage",
+        )
+
+    def _merged(self, version: dict[str, Any], capture: dict[str, Any]) -> dict[str, Any]:
+        """Version bytes plus one attempt's ownership and diagnostics."""
+        merged = dict(version)
+        for key in self._membership_fields():
+            if key in capture:
+                merged[key] = capture[key]
+        merged["sourceVersionId"] = version["sourceVersionId"]
+        merged["capturedAt"] = capture.get("capturedAt", version.get("capturedAt"))
+        return merged
+
+    def memberships(self, source_id: str) -> list[dict[str, Any]]:
+        """Return every attempt that captured this immutable version.
+
+        The version's own ``meta.json`` is the commit marker and stays
+        immutable.  New captures add one receipt per attempt under
+        ``captures/``; an old source without receipts falls back to the owner
+        fields stored in its original meta.
+        """
+        version = self.get_meta(source_id)
+        receipts: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        directory = self._captures_dir(source_id)
+        if directory.is_dir():
+            for path in sorted(directory.glob("*.json")):
+                try:
+                    capture = _read_json(path)
+                except SourceError:
+                    continue
+                if capture.get("sourceVersionId") != source_id:
+                    continue
+                attempt = str(capture.get("attemptId") or "")
+                if attempt:
+                    seen.add(attempt)
+                receipts.append(capture)
+        legacy_attempt = str(version.get("attemptId") or "")
+        if legacy_attempt and legacy_attempt not in seen:
+            receipts.append(
+                {
+                    key: version.get(key)
+                    for key in self._membership_fields()
+                    if key in version
+                }
+            )
+        if not receipts:
+            receipts.append(
+                {
+                    key: version.get(key)
+                    for key in self._membership_fields()
+                    if key in version
+                }
+            )
+        return [self._merged(version, capture) for capture in receipts]
+
+    def membership(
+        self,
+        source_id: str,
+        *,
+        page_id: str = "",
+        input_snapshot_id: str = "",
+        task_id: str = "",
+    ) -> dict[str, Any] | None:
+        for capture in self.memberships(source_id):
+            if page_id and capture.get("pageId") != page_id:
+                continue
+            if input_snapshot_id and capture.get("inputSnapshotId") != input_snapshot_id:
+                continue
+            if task_id and capture.get("taskId") != task_id:
+                continue
+            return capture
+        return None
+
     def save_capture(
         self,
         *,
@@ -101,8 +201,29 @@ class SourceStore:
         ).hexdigest()[:32]
         directory = self.root / source_id
         meta_path = directory / "meta.json"
+        capture = {
+            "attemptId": attempt_id,
+            "capturedAt": _now(),
+            "contentType": result.get("contentType"),
+            "errorKind": result.get("kind"),
+            "finalUrl": result.get("finalUrl") or requested_url,
+            "httpStatus": result.get("httpStatus"),
+            "inputSnapshotId": input_snapshot_id,
+            "pageId": page_id,
+            "projectId": project_id,
+            "provider": provider,
+            "requestedUrl": requested_url,
+            "sourceVersionId": source_id,
+            "taskId": task_id,
+            "title": result.get("title"),
+            "truncated": bool(result.get("truncated")),
+            "usage": result.get("usage"),
+            "captureStatus": result.get("status") or "ok",
+        }
         if meta_path.exists():
-            return _read_json(meta_path)
+            version = _read_json(meta_path)
+            _atomic_json(self._capture_path(source_id, attempt_id), capture)
+            return self._merged(version, capture)
         directory.mkdir(parents=True, exist_ok=True)
         raw_path = directory / "raw.txt"
         clean_path = directory / "clean.md"
@@ -132,13 +253,14 @@ class SourceStore:
             "cleanSha256": clean_sha,
             "rawBytes": len(raw_bytes),
             "cleanBytes": len(clean_bytes),
-            "capturedAt": _now(),
+            "capturedAt": capture["capturedAt"],
             "language": None,
             "assessment": None,
         }
         # meta.json is the commit marker: it is written last.
         _atomic_json(meta_path, meta)
-        return meta
+        _atomic_json(self._capture_path(source_id, attempt_id), capture)
+        return self._merged(meta, capture)
 
     def get_meta(self, source_id: str) -> dict[str, Any]:
         path = self._dir(source_id) / "meta.json"
@@ -150,6 +272,20 @@ class SourceStore:
         """Recover a body written before its task attempt was committed."""
         if not self.root.exists():
             return None
+        for path in self.root.glob("*/captures/*.json"):
+            source_id = path.parent.parent.name
+            if not _ID_RE.fullmatch(source_id):
+                continue
+            try:
+                capture = _read_json(path)
+                if (
+                    capture.get("taskId") == task_id
+                    and capture.get("attemptId") == attempt_id
+                ):
+                    return self._merged(self.get_meta(source_id), capture)
+            except SourceError:
+                continue
+        # Old sidecars have no receipts; their meta is the only record.
         for path in self.root.glob("*/meta.json"):
             if not _ID_RE.fullmatch(path.parent.name):
                 continue
@@ -179,33 +315,35 @@ class SourceStore:
                 "offset": offset_value,
                 "sources": [],
             }
-        metas = []
+        captures = []
         for path in sorted(self.root.glob("*/meta.json")):
-            if not _ID_RE.fullmatch(path.parent.name):
+            source_id = path.parent.name
+            if not _ID_RE.fullmatch(source_id):
                 continue
             try:
-                meta = _read_json(path)
+                for capture in self.memberships(source_id):
+                    if page_id and capture.get("pageId") != page_id:
+                        continue
+                    if task_id and capture.get("taskId") != task_id:
+                        continue
+                    captures.append(capture)
             except SourceError:
                 continue
-            if page_id and meta.get("pageId") != page_id:
-                continue
-            if task_id and meta.get("taskId") != task_id:
-                continue
-            metas.append(meta)
-        metas.sort(
+        captures.sort(
             key=lambda item: (
                 str(item.get("capturedAt") or ""),
                 item["sourceVersionId"],
+                str(item.get("attemptId") or ""),
             ),
             reverse=True,
         )
-        window = metas[offset_value : offset_value + limit_value]
+        window = captures[offset_value : offset_value + limit_value]
         return {
             "schemaVersion": SOURCE_SCHEMA_VERSION,
-            "total": len(metas),
+            "total": len(captures),
             "limit": limit_value,
             "offset": offset_value,
-            "sources": [self._summary(meta) for meta in window],
+            "sources": [self._summary(capture) for capture in window],
         }
 
     @staticmethod
@@ -216,6 +354,8 @@ class SourceStore:
                 "sourceVersionId",
                 "pageId",
                 "taskId",
+                "attemptId",
+                "inputSnapshotId",
                 "provider",
                 "requestedUrl",
                 "finalUrl",

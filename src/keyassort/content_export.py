@@ -131,13 +131,15 @@ class ExportService:
         source_records = []
         for source_id in state["pack"]["sourceVersionIds"]:
             try:
-                meta = self.sources.get_meta(source_id)
+                meta = self.sources.membership(
+                    source_id,
+                    page_id=page_id,
+                    input_snapshot_id=snapshot_id,
+                    task_id=task_id,
+                )
             except SourceError as exc:
                 raise ExportError(f"source receipt is missing: {source_id}") from exc
-            if (
-                meta.get("pageId") != page_id
-                or meta.get("inputSnapshotId") != snapshot_id
-            ):
+            if meta is None:
                 raise ExportError("source belongs to another page or snapshot")
             source_records.append(self._source_record(meta))
             if mode != "full":

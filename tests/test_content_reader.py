@@ -64,18 +64,42 @@ def test_source_store_is_content_addressed_and_chunked(tmp_path: Path) -> None:
     )
     again = store.save_capture(
         project_id="p" * 32,
-        page_id="a" * 32,
-        task_id="t" * 32,
+        page_id="e" * 32,
+        task_id="f" * 32,
         attempt_id="c" * 32,
-        input_snapshot_id="s" * 32,
+        input_snapshot_id="d" * 32,
         requested_url="https://example.com/a",
         provider="fake",
         result=result,
     )
     assert first["sourceVersionId"] == again["sourceVersionId"]
-    assert again["attemptId"] == "b" * 32
+    assert first["pageId"] == "a" * 32
+    assert again["pageId"] == "e" * 32
+    assert again["attemptId"] == "c" * 32
     assert first["language"] is None
     assert first["rawBytes"] > first["cleanBytes"]
+
+    # One immutable version keeps both capture memberships.
+    meta = store.get_meta(first["sourceVersionId"])
+    assert meta["pageId"] == "a" * 32
+    assert meta["attemptId"] == "b" * 32
+    page_a = store.list_sources(page_id="a" * 32)
+    page_b = store.list_sources(page_id="e" * 32)
+    assert [item["attemptId"] for item in page_a["sources"]] == ["b" * 32]
+    assert [item["attemptId"] for item in page_b["sources"]] == ["c" * 32]
+    assert page_a["sources"][0]["inputSnapshotId"] == "s" * 32
+    assert page_b["sources"][0]["inputSnapshotId"] == "d" * 32
+    assert store.find_by_attempt("t" * 32, "b" * 32)["pageId"] == "a" * 32
+    assert store.find_by_attempt("f" * 32, "c" * 32)["pageId"] == "e" * 32
+    assert store.membership(
+        first["sourceVersionId"], page_id="e" * 32, input_snapshot_id="d" * 32
+    )["attemptId"] == "c" * 32
+    assert (
+        store.membership(
+            first["sourceVersionId"], page_id="a" * 32, input_snapshot_id="d" * 32
+        )
+        is None
+    )
 
     chunk = store.read_chunk(first["sourceVersionId"], offset=0, limit=500)
     assert len(chunk["content"]) == 500
@@ -88,6 +112,54 @@ def test_source_store_is_content_addressed_and_chunked(tmp_path: Path) -> None:
     assert rest["done"] is False
     with pytest.raises(SourceError, match="invalid source"):
         store.read_chunk("../../meta")
+
+
+def test_old_sidecar_source_without_receipts_still_reads_and_extends(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    store = SourceStore(tmp_path / "sample.kap")
+    result = {
+        "status": "ok",
+        "title": "Old",
+        "text": "Old retained body",
+        "raw_text": "Old raw body",
+        "truncated": False,
+        "httpStatus": 200,
+    }
+    old = store.save_capture(
+        project_id="p" * 32,
+        page_id="a" * 32,
+        task_id="t" * 32,
+        attempt_id="b" * 32,
+        input_snapshot_id="s" * 32,
+        requested_url="https://example.com/old",
+        provider="fake",
+        result=result,
+    )
+    source_id = old["sourceVersionId"]
+    # Pre-receipt sidecar: only the immutable meta exists.
+    shutil.rmtree(store.root / source_id / "captures")
+    assert store.list_sources(page_id="a" * 32)["total"] == 1
+    assert store.find_by_attempt("t" * 32, "b" * 32)["pageId"] == "a" * 32
+
+    new = store.save_capture(
+        project_id="p" * 32,
+        page_id="e" * 32,
+        task_id="f" * 32,
+        attempt_id="c" * 32,
+        input_snapshot_id="d" * 32,
+        requested_url="https://example.com/old",
+        provider="fake",
+        result=result,
+    )
+    assert new["pageId"] == "e" * 32
+    assert store.get_meta(source_id)["pageId"] == "a" * 32
+    assert store.list_sources(page_id="a" * 32)["total"] == 1
+    assert store.list_sources(page_id="e" * 32)["total"] == 1
+    assert store.find_by_attempt("t" * 32, "b" * 32)["pageId"] == "a" * 32
+    assert store.find_by_attempt("f" * 32, "c" * 32)["pageId"] == "e" * 32
 
 
 def test_jina_success_keeps_raw_and_clean(monkeypatch) -> None:

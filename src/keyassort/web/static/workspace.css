@@ -1533,6 +1533,8 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
 .ka-content-empty p { margin: 0 0 6px; }
 .ka-content-card { display: flex; flex-direction: column; gap: 8px; }
 .ka-content-card[hidden],
+.ka-content-task-box[hidden],
+.ka-inline-label[hidden],
 .ka-content-assign[hidden],
 .ka-content-create[hidden],
 .ka-content-empty[hidden] { display: none !important; }

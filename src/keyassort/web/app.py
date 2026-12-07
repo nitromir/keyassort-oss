@@ -56,7 +56,9 @@ from keyassort.collect import (
 )
 from keyassort.content import ContentError, ContentService
 from keyassort.content_artifacts import ArtifactService
+from keyassort.content_batch import BatchService
 from keyassort.content_export import ExportService
+from keyassort.content_llm_store import LLMProfileStore
 from keyassort.content_sources import SourceStore
 from keyassort.content_tasks import TaskService, TaskWorker
 from keyassort.kap import KapProject
@@ -2763,6 +2765,7 @@ def create_app(
     app.state.content_write_project = Path(
         os.environ.get("KEYASSORT_CONTENT_WRITE_PROJECT", str(project_path))
     ).expanduser().resolve()
+    app.state.llm_profile_store = LLMProfileStore()
     #: Process-local progress of running collection requests (3.3).  The
     #: collector is synchronous, so the UI polls this while the POST is open
     #: and after an abort/error.
@@ -3374,6 +3377,80 @@ def create_app(
         with _open(request.app.state.kap_path, readonly=True) as project:
             return _call(TaskService(project).reader_capabilities)
 
+    @app.get("/api/content/llm/profile")
+    def content_llm_profile_read(request: Request):
+        from keyassort.content_llm import (
+            LLMProfileError,
+            profile_digest,
+            profile_from_mapping,
+            resolve_secret,
+        )
+
+        raw = request.app.state.llm_profile_store.load()
+        if raw is None:
+            return {"configured": False, "profile": None}
+        try:
+            profile = profile_from_mapping(raw)
+            resolve_secret(profile)
+            secret_available = True
+        except (LLMProfileError, ValueError):
+            secret_available = False
+        return {
+            "configured": True,
+            "profile": raw,
+            "profileDigest": profile_digest(profile) if 'profile' in locals() else None,
+            "secretAvailable": secret_available,
+            "capabilities": {
+                "transport": "chat-completions",
+                "model": profile.model if 'profile' in locals() else None,
+                "endpoint": profile.endpoint() if 'profile' in locals() else None,
+            },
+        }
+
+    @app.post("/api/content/llm/profile", dependencies=content_writable)
+    def content_llm_profile_save(
+        request: Request,
+        base_url: str = Form(...),
+        model: str = Form(...),
+        secret_ref: str = Form(""),
+        secret: str = Form(""),
+        secret_name: str = Form("default"),
+        timeout_seconds: float = Form(120),
+        max_output_tokens: int = Form(4096),
+        context_window_tokens: int | None = Form(None),
+        temperature: float | None = Form(None),
+        allow_loopback: str = Form(""),
+        input_token_bound: int | None = Form(None),
+    ):
+        from keyassort.content_llm import LLMProfileError, profile_from_mapping
+        from keyassort.content_secret import SecretStore, SecretStoreError
+
+        if secret.strip():
+            name = secret_name.strip() or "default"
+            try:
+                SecretStore().set(name, secret.strip())
+            except SecretStoreError as exc:
+                raise WebError(str(exc), 400) from exc
+            secret_ref = f"os:{name}"
+        profile = {
+            "base_url": base_url.strip(),
+            "model": model.strip(),
+            "secret_ref": secret_ref.strip(),
+            "timeout_seconds": float(timeout_seconds),
+            "max_output_tokens": int(max_output_tokens),
+            "context_window_tokens": context_window_tokens,
+            "temperature": temperature,
+            "allow_loopback": allow_loopback.strip().lower()
+            in ("1", "true", "on", "yes"),
+            "input_token_bound": input_token_bound,
+        }
+        try:
+            validated = profile_from_mapping(profile)
+        except LLMProfileError as exc:
+            raise WebError(str(exc), 400) from exc
+        saved = request.app.state.llm_profile_store.save(validated.to_dict())
+        return {"ok": True, "profile": saved}
+
     @app.get("/api/content/sources")
     def content_sources(
         request: Request,
@@ -3507,8 +3584,12 @@ def create_app(
         goal: str = Form("references"),
         provider: str = Form("jina"),
         commission: str = Form(""),
+        execution_mode: str = Form("manual"),
+        max_total_tokens: int = Form(0),
+        commission_reason: str = Form(""),
     ):
         with _open(request.app.state.kap_path, readonly=True) as project:
+            profile = request.app.state.llm_profile_store.load()
             return _call(
                 TaskService(project).prepare,
                 page_id,
@@ -3516,6 +3597,10 @@ def create_app(
                 provider=provider,
                 commission_draft=commission.strip().lower()
                 in ("1", "true", "on", "yes"),
+                execution_mode=execution_mode,
+                llm_profile=profile,
+                max_total_tokens=max_total_tokens,
+                commission_reason=commission_reason,
             )
 
     @app.post("/api/content/tasks", dependencies=content_writable)
@@ -3529,8 +3614,12 @@ def create_app(
         plan_digest: str = Form(...),
         input_snapshot_id: str = Form(""),
         page_record_revision: int | None = Form(None),
+        execution_mode: str = Form("manual"),
+        max_total_tokens: int = Form(0),
+        commission_reason: str = Form(""),
     ):
         with _open(request.app.state.kap_path, readonly=False) as project:
+            profile = request.app.state.llm_profile_store.load()
             return _call(
                 TaskService(project).start,
                 page_id,
@@ -3542,6 +3631,10 @@ def create_app(
                 expected_plan_digest=plan_digest,
                 expected_input_snapshot_id=input_snapshot_id,
                 expected_page_record_revision=page_record_revision,
+                execution_mode=execution_mode,
+                llm_profile=profile,
+                max_total_tokens=max_total_tokens,
+                commission_reason=commission_reason,
             )
 
     @app.post("/api/content/tasks/{task_id}/pause", dependencies=content_writable)
@@ -3582,6 +3675,127 @@ def create_app(
                 in ("1", "true", "on", "yes"),
                 expected_job_revision=expected_job_revision,
             )
+
+    def _batch_request(
+        request: Request,
+        page_ids: str,
+        goal: str,
+        provider: str,
+        max_total_tokens: int,
+        commission: str,
+        idempotency_key: str,
+    ):
+        from keyassort.content_llm import profile_digest, profile_from_mapping
+
+        raw_profile = request.app.state.llm_profile_store.load()
+        if raw_profile is None:
+            raise WebError("Сначала сохраните профиль ИИ", 400)
+        profile = profile_from_mapping(raw_profile)
+        try:
+            values = json.loads(page_ids)
+            if not isinstance(values, list):
+                raise ValueError
+        except (json.JSONDecodeError, ValueError):
+            values = [item.strip() for item in page_ids.split(",") if item.strip()]
+        if not values:
+            raise WebError("Выберите хотя бы одну страницу", 400)
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            content = ContentService(project)
+            pages = []
+            for page_id in values:
+                snapshot = content.latest_snapshot(str(page_id))
+                if snapshot is None:
+                    raise WebError(f"Для страницы нет снимка: {page_id}", 400)
+                page = content.get_page(str(page_id))
+                pages.append(
+                    {
+                        "pageId": str(page_id),
+                        "pageTitle": page.get("workingTitle"),
+                        "inputSnapshotId": snapshot.get("inputSnapshotId"),
+                        "pageRecordRevision": snapshot.get("pageRecordRevision"),
+                    }
+                )
+            service = BatchService(project)
+            return service.prepare(
+                pages,
+                goal=goal,
+                provider=provider,
+                profile_digest=profile_digest(profile),
+                secret_ref=profile.secret_ref,
+                max_total_tokens=max_total_tokens,
+                commission_draft=commission.strip().lower()
+                in ("1", "true", "on", "yes"),
+                idempotency_key=idempotency_key,
+                profile=profile.nonsecret(),
+            )
+
+    @app.post("/api/content/batches/prepare", dependencies=content_writable)
+    def content_batch_prepare(
+        request: Request,
+        page_ids: str = Form(...),
+        goal: str = Form("draft"),
+        provider: str = Form("jina"),
+        max_total_tokens: int = Form(0),
+        commission: str = Form(""),
+        idempotency_key: str = Form(""),
+    ):
+        return _call(
+            _batch_request,
+            request,
+            page_ids,
+            goal,
+            provider,
+            max_total_tokens,
+            commission,
+            idempotency_key,
+        )
+
+    @app.post("/api/content/batches", dependencies=content_writable)
+    def content_batch_start(
+        request: Request,
+        page_ids: str = Form(...),
+        goal: str = Form("draft"),
+        provider: str = Form("jina"),
+        max_total_tokens: int = Form(0),
+        commission: str = Form(""),
+        idempotency_key: str = Form(""),
+        plan_digest: str = Form(...),
+    ):
+        preview = _call(
+            _batch_request,
+            request,
+            page_ids,
+            goal,
+            provider,
+            max_total_tokens,
+            commission,
+            idempotency_key,
+        )
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            return _call(
+                BatchService(project).start,
+                preview["plan"],
+                expected_plan_digest=plan_digest,
+                idempotency_key=idempotency_key,
+            )
+
+    @app.get("/api/content/batches")
+    def content_batches(request: Request):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(BatchService(project).list)
+
+    @app.get("/api/content/batches/{batch_id}")
+    def content_batch(request: Request, batch_id: str):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(BatchService(project).get, batch_id)
+
+    @app.post("/api/content/batches/{batch_id}/{action}", dependencies=content_writable)
+    def content_batch_control(request: Request, batch_id: str, action: str):
+        if action not in ("pause", "cancel", "resume"):
+            raise WebError("unknown batch action", 404)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            service = BatchService(project)
+            return _call(getattr(service, action), batch_id)
 
     @app.get("/api/workspace/phrases")
     def workspace_phrases(
@@ -4946,6 +5160,78 @@ def create_app(
             "phrase_id": int(phrase_id),
             "column": column,
             "history": history,
+        }
+
+    @app.get("/api/workspace/positions/overview")
+    def workspace_positions_overview(
+        request: Request,
+        column: str = "",
+        limit: int = 50,
+        offset: int = 0,
+    ):
+        """Bounded last-measurement summary; never runs a check."""
+        limit = max(1, min(int(limit or 50), 200))
+        offset = max(0, int(offset or 0))
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            conn = project.connection
+            try:
+                columns = PositionStore(project).columns()
+            except Exception:
+                columns = []
+            names = [item.name for item in columns]
+            selected = column.strip() or (names[0] if names else "")
+            if selected not in names:
+                return {
+                    "column": selected or None,
+                    "columns": names,
+                    "total": 0,
+                    "items": [],
+                }
+            base = (
+                "FROM Positions p LEFT JOIN UrlsAll u ON u.id = p.URLID "
+                "LEFT JOIN Phrases ph ON ph.Id = p.PhraseId "
+                "WHERE p.NameIn = ? AND p.Date = ("
+                "SELECT MAX(Date) FROM Positions q "
+                "WHERE q.PhraseId = p.PhraseId AND q.NameIn = p.NameIn)"
+            )
+            try:
+                total = int(
+                    conn.execute(
+                        f"SELECT count(*) {base}", (selected,)
+                    ).fetchone()[0]
+                )
+                rows = conn.execute(
+                    "SELECT p.PhraseId, p.Date, p.Value, COALESCE(u.url, ''), "
+                    f"ph.Phrase {base} "
+                    "ORDER BY p.PhraseId LIMIT ? OFFSET ?",
+                    (selected, limit, offset),
+                ).fetchall()
+            except sqlite3.Error:
+                total = 0
+                rows = []
+        items = []
+        for row in rows:
+            cipher = str(row[4] or "")
+            try:
+                phrase = crypto.decrypt_cached(cipher)
+            except Exception:
+                phrase = ""
+            items.append(
+                {
+                    "phraseId": int(row[0]),
+                    "date": str(row[1] or "")[:10],
+                    "value": int(row[2] or 0),
+                    "url": str(row[3] or ""),
+                    "phrase": phrase,
+                }
+            )
+        return {
+            "column": selected,
+            "columns": names,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "items": items,
         }
 
     @app.get("/api/workspace/positions")

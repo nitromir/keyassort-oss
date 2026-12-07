@@ -19,12 +19,20 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from .content import ContentError, ContentService
+from .content_batch import BatchError, BudgetError
+from .content_llm import (
+    LLMProfileError,
+    profile_digest,
+    profile_from_mapping,
+    resolve_secret,
+)
 from .content_reader import JinaReaderProvider, ReaderConfigError
 from .content_sources import SourceError, SourceStore
+from .kap import KapProject
 
 __all__ = [
     "FakeReaderProvider",
@@ -339,6 +347,7 @@ class TaskService:
             "startedAt": task.get("startedAt"),
             "finishedAt": task.get("finishedAt"),
             "failureReason": task.get("failureReason"),
+            "failureKind": task.get("failureKind"),
             "limitedReason": task.get("limitedReason"),
             "recovery": task.get("recovery"),
             "result": task.get("result"),
@@ -370,6 +379,10 @@ class TaskService:
                 "requestBudget": plan.get("requestBudget"),
                 "selectedUrls": plan.get("selectedUrls") or [],
                 "commissionDraft": bool(plan.get("commissionDraft")),
+                "commissionReason": plan.get("commissionReason"),
+                "executionMode": plan.get("executionMode") or "manual",
+                "llmProfileDigest": plan.get("llmProfileDigest"),
+                "maxTotalTokens": plan.get("maxTotalTokens"),
             },
             "progress": {
                 "selected": len(plan.get("selectedUrls") or []),
@@ -464,15 +477,39 @@ class TaskService:
         goal: str = "references",
         provider: str = "jina",
         commission_draft: bool = False,
+        execution_mode: str = "manual",
+        llm_profile: Mapping[str, Any] | None = None,
+        max_total_tokens: int = 0,
+        commission_reason: str = "",
+        batch_id: str = "",
     ) -> dict[str, Any]:
         if goal not in SUPPORTED_GOALS:
             raise TaskError(f"unsupported task goal: {goal}")
         if provider not in SUPPORTED_PROVIDERS:
             raise TaskError(f"unsupported reader provider: {provider}")
+        if execution_mode not in ("manual", "auto"):
+            raise TaskError("execution mode must be manual or auto")
         if provider == "fake" and not _fake_enabled():
             raise TaskError(
                 "fake reader is test-only; set KEYASSORT_CONTENT_FAKE=1 for tests"
             )
+        profile = None
+        profile_error = None
+        if goal in ("brief", "draft") and execution_mode == "auto":
+            if int(max_total_tokens or 0) <= 0:
+                profile_error = "maxTotalTokens must be a positive integer"
+            elif not llm_profile:
+                profile_error = "LLM profile is not configured"
+            else:
+                try:
+                    profile = profile_from_mapping(llm_profile)
+                except LLMProfileError as exc:
+                    profile_error = f"LLM profile is invalid: {exc}"
+                else:
+                    try:
+                        resolve_secret(profile)
+                    except LLMProfileError as exc:
+                        profile_error = str(exc)
         project_id = self._project_id()
         page = self.content.get_page(page_id)
         snapshot = self.content.latest_snapshot(page_id)
@@ -526,7 +563,20 @@ class TaskService:
             "goal": goal,
             "provider": provider,
             "commissionDraft": goal == "draft" and bool(commission_draft),
+            "commissionReason": _clean_text(commission_reason),
+            "executionMode": execution_mode if goal in ("brief", "draft") else "manual",
         }
+        if batch_id:
+            plan_core["batchId"] = _clean_text(batch_id)
+        if profile is not None:
+            plan_core.update(
+                {
+                    "llmProfile": profile.nonsecret(),
+                    "llmSecretRef": profile.secret_ref,
+                    "llmProfileDigest": profile_digest(profile),
+                    "maxTotalTokens": int(max_total_tokens),
+                }
+            )
         digest = hashlib.sha256(_canonical(plan_core).encode("utf-8")).hexdigest()[:32]
         plan = {
             **plan_core,
@@ -547,6 +597,8 @@ class TaskService:
         blocked = None
         if goal == "draft" and not commission_draft:
             blocked = "draft requires a separate commission"
+        elif goal in ("brief", "draft") and execution_mode == "auto" and profile_error:
+            blocked = profile_error
         elif not reader_ready:
             blocked = f"{provider} reader is not configured"
         elif not selected:
@@ -560,10 +612,22 @@ class TaskService:
             "paidRequests": len(selected) if provider == "jina" else 0,
         }
         if goal in ("brief", "draft"):
-            # No LLM is started by the application.  Files produced by an
-            # external author are accepted only through validated registration.
-            capabilities["executor"] = "manual-registration"
-            capabilities["automaticExecutor"] = False
+            if execution_mode == "auto" and profile is not None:
+                capabilities["executor"] = "autonomous-http"
+                capabilities["automaticExecutor"] = True
+                capabilities["llmProfileDigest"] = profile_digest(profile)
+                capabilities["llmModel"] = profile.model
+                capabilities["maxTotalTokens"] = int(max_total_tokens)
+                capabilities["tokenCounting"] = (
+                    "declared-input-bound"
+                    if profile.input_token_bound
+                    else "unavailable"
+                )
+            else:
+                # Manual registration stays available, but only when it was
+                # explicitly requested rather than as a hidden fallback.
+                capabilities["executor"] = "manual-registration"
+                capabilities["automaticExecutor"] = False
         if provider == "jina":
             capabilities["available"] = reader_ready
         return {
@@ -589,6 +653,11 @@ class TaskService:
         expected_plan_digest: str = "",
         expected_input_snapshot_id: str = "",
         expected_page_record_revision: int | None = None,
+        execution_mode: str = "manual",
+        llm_profile: Mapping[str, Any] | None = None,
+        max_total_tokens: int = 0,
+        commission_reason: str = "",
+        batch_id: str = "",
     ) -> dict[str, Any]:
         with _TASK_LOCK:
             return self._start(
@@ -600,6 +669,11 @@ class TaskService:
                 expected_plan_digest=expected_plan_digest,
                 expected_input_snapshot_id=expected_input_snapshot_id,
                 expected_page_record_revision=expected_page_record_revision,
+                execution_mode=execution_mode,
+                llm_profile=llm_profile,
+                max_total_tokens=max_total_tokens,
+                commission_reason=commission_reason,
+                batch_id=batch_id,
             )
 
     @staticmethod
@@ -628,6 +702,11 @@ class TaskService:
         expected_plan_digest: str = "",
         expected_input_snapshot_id: str = "",
         expected_page_record_revision: int | None = None,
+        execution_mode: str = "manual",
+        llm_profile: Mapping[str, Any] | None = None,
+        max_total_tokens: int = 0,
+        commission_reason: str = "",
+        batch_id: str = "",
     ) -> dict[str, Any]:
         expected = self._confirmed_digest(expected_plan_digest)
         expected_snapshot = _clean_text(expected_input_snapshot_id)
@@ -663,6 +742,11 @@ class TaskService:
             goal=goal,
             provider=provider,
             commission_draft=commission_draft,
+            execution_mode=execution_mode,
+            llm_profile=llm_profile,
+            max_total_tokens=max_total_tokens,
+            commission_reason=commission_reason,
+            batch_id=batch_id,
         )
         plan = prepared.get("plan")
         if plan is None:
@@ -830,7 +914,14 @@ class TaskService:
         if task.get("state") in ("waiting_user", "failed", "stale"):
             raise TaskError("task waits for an explicit user decision")
         if task.get("state") == "waiting_agent":
-            raise TaskError("task waits for authoring registration")
+            if (task.get("plan") or {}).get("executionMode") != "auto":
+                raise TaskError("task waits for authoring registration")
+            task["requestedState"] = "pause"
+            task["state"] = "pausing"
+            task["updatedAt"] = _now()
+            self._append_event(task, "pause_requested", {"phase": "authoring"})
+            self._save(task)
+            return self._summary(task)
         task["requestedState"] = "pause"
         task["updatedAt"] = _now()
         self._append_event(task, "pause_requested", {})
@@ -1197,6 +1288,7 @@ class TaskWorker:
         provider: Any | None = None,
         interval: float = 0.15,
         lease_seconds: float = 15.0,
+        llm_transport_factory: Any | None = None,
     ) -> None:
         self.kap_path = Path(kap_path)
         self.tasks_dir = _task_dir(self.kap_path)
@@ -1206,6 +1298,7 @@ class TaskWorker:
         if self.provider is None and _fake_enabled():
             self.provider = FakeReaderProvider()
         self.jina_provider = None
+        self.llm_transport_factory = llm_transport_factory
         self.interval = max(0.05, float(interval))
         self.lease_seconds = max(1.0, float(lease_seconds))
         self.worker_id = uuid.uuid4().hex
@@ -1243,8 +1336,19 @@ class TaskWorker:
                         # keeps its last durable state and is retried only if
                         # it is still queued/collecting with no started attempt.
                         continue
+                try:
+                    self._tick_batches()
+                except Exception:
+                    continue
             finally:
                 self._stop.wait(self.interval)
+
+    def _tick_batches(self) -> None:
+        from .content_batch import BatchRunner, BatchStore
+
+        if not BatchStore(self.kap_path).root.exists():
+            return
+        BatchRunner(self.kap_path).tick()
 
     def _heartbeat(self) -> None:
         now = time.monotonic()
@@ -1271,6 +1375,25 @@ class TaskWorker:
         self._process_task(path)
 
     def _process_task(self, path: Path) -> None:
+        try:
+            initial = _read_json(path)
+        except TaskError:
+            return
+        if isinstance(initial, dict):
+            plan = initial.get("plan") or {}
+            if plan.get("executionMode") == "auto" and (
+                initial.get("state") == "waiting_agent"
+                or (
+                    initial.get("state") == "running"
+                    and initial.get("phase") == "authoring"
+                )
+            ):
+                owner = initial.get("authoringWorkerId")
+                if owner and owner != self.worker_id:
+                    self._mark_authoring_unknown(path)
+                    return
+                self._process_authoring(path)
+                return
         while True:
             with _TASK_LOCK:
                 task = _read_json(path)
@@ -1566,6 +1689,197 @@ class TaskWorker:
                     self._ack_pause(task)
                     return
 
+    def _authoring_control(self, task_id: str) -> str:
+        path = self.tasks_dir / f"{task_id}.json"
+        with _TASK_LOCK:
+            try:
+                task = _read_json(path)
+            except TaskError:
+                return "stop"
+        if task.get("requestedState") == "cancel" or task.get("state") == "cancelling":
+            return "cancel"
+        if task.get("requestedState") == "pause" or task.get("state") == "pausing":
+            return "pause"
+        if task.get("state") in ("paused", "cancelled", "succeeded", "failed", "stale"):
+            return "stop"
+        return "run"
+
+    def _mark_authoring_unknown(self, path: Path) -> None:
+        """A different worker saw an in-flight authoring task: no blind replay."""
+        with _TASK_LOCK:
+            task = _read_json(path)
+            if not isinstance(task, dict):
+                return
+            task["state"] = "waiting_user"
+            task["phase"] = "authoring"
+            task["lease"] = None
+            task["failureKind"] = "unknown_delivery"
+            task["failureReason"] = (
+                "authoring was interrupted; the last LLM delivery is unknown"
+            )
+            task["updatedAt"] = _now()
+            task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+            TaskService._append_event(task, "authoring_interrupted", {})
+            self._save(task)
+
+    def _process_authoring(self, path: Path) -> None:
+        from .content_authoring import (
+            AuthoringBlocked,
+            AuthoringError,
+            AuthoringPaused,
+            AuthoringPipeline,
+        )
+        from .content_llm import LLMError, OpenAIChatTransport
+
+        with _TASK_LOCK:
+            task = _read_json(path)
+            if not isinstance(task, dict):
+                return
+            if task.get("state") not in ("waiting_agent", "running"):
+                return
+            if task.get("state") == "running":
+                task["state"] = "waiting_agent"
+            task["phase"] = "authoring"
+            task["lease"] = None
+            task["authoringWorkerId"] = self.worker_id
+            task["authoringStartedAt"] = task.get("authoringStartedAt") or _now()
+            task["updatedAt"] = _now()
+            task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+            TaskService._append_event(task, "authoring_started", {})
+            self._save(task)
+        task_id = str(task.get("taskId") or "")
+        plan = task.get("plan") or {}
+        try:
+            from .content_llm import LLMProfile
+
+            profile = LLMProfile(
+                **{
+                    **(plan.get("llmProfile") or {}),
+                    "secret_ref": plan.get("llmSecretRef"),
+                }
+            ).validate()
+            transport = (
+                self.llm_transport_factory(profile)
+                if self.llm_transport_factory is not None
+                else OpenAIChatTransport(profile)
+            )
+            with KapProject(self.kap_path) as project:
+                budget = None
+                try:
+                    from .content_batch import BatchBudget, BatchService, BatchStore
+
+                    batch_id = str(plan.get("batchId") or "")
+                    if batch_id:
+                        budget = BatchBudget(
+                            BatchService(project),
+                            batch_id,
+                            str(task.get("pageId") or ""),
+                        )
+                    else:
+                        for record in BatchStore(self.kap_path).list():
+                            if record.get("state") in (
+                                "succeeded",
+                                "failed",
+                                "cancelled",
+                            ):
+                                continue
+                            for page in (record.get("plan") or {}).get("pages") or []:
+                                if page.get("taskId") == task_id:
+                                    budget = BatchBudget(
+                                        BatchService(project),
+                                        record["batchId"],
+                                        page["pageId"],
+                                    )
+                                    break
+                            if budget is not None:
+                                break
+                except (BatchError, OSError):
+                    budget = None
+                pipeline = AuthoringPipeline(
+                    project,
+                    task,
+                    transport=transport,
+                    control=lambda: self._authoring_control(task_id),
+                    budget=budget,
+                )
+                result = pipeline.run()
+        except AuthoringPaused as exc:
+            with _TASK_LOCK:
+                current = _read_json(path)
+                if not isinstance(current, dict):
+                    return
+                current["failureReason"] = str(exc)
+                current["updatedAt"] = _now()
+                if (
+                    current.get("requestedState") == "cancel"
+                    or current.get("state") == "cancelling"
+                ):
+                    self._ack_cancel(current)
+                else:
+                    self._ack_pause(current)
+            return
+        except (
+            AuthoringBlocked,
+            AuthoringError,
+            BatchError,
+            BudgetError,
+            LLMError,
+            LLMProfileError,
+            OSError,
+            RuntimeError,
+        ) as exc:
+            with _TASK_LOCK:
+                current = _read_json(path)
+                if not isinstance(current, dict):
+                    return
+                current["failureReason"] = str(exc)
+                current["failureKind"] = getattr(exc, "kind", None) or (
+                    "budget_exhausted" if isinstance(exc, BudgetError) else None
+                )
+                current["phase"] = "authoring"
+                current["lease"] = None
+                current["updatedAt"] = _now()
+                current["jobRevision"] = int(current.get("jobRevision") or 0) + 1
+                TaskService._append_event(
+                    current,
+                    "authoring_blocked",
+                    {"reason": str(exc)},
+                )
+                if self._ack_pending_control(current):
+                    return
+                current["state"] = "waiting_user"
+                self._save(current)
+            return
+        with _TASK_LOCK:
+            current = _read_json(path)
+            if not isinstance(current, dict):
+                return
+            if (result.get("checks") or {}).get("result") != "passed":
+                current["failureReason"] = (
+                    "self-check did not pass; review the registered artifacts"
+                )
+                current["phase"] = "authoring"
+                current["lease"] = None
+                current["updatedAt"] = _now()
+                current["jobRevision"] = int(current.get("jobRevision") or 0) + 1
+                TaskService._append_event(
+                    current,
+                    "authoring_blocked",
+                    {"reason": current["failureReason"]},
+                )
+                if not self._ack_pending_control(current):
+                    current["state"] = "waiting_user"
+                    self._save(current)
+                return
+            if current.get("state") == "running":
+                current["state"] = "waiting_agent"
+                current["phase"] = "authoring"
+                current["failureReason"] = (
+                    "artifacts registered; final receipt is missing"
+                )
+                current["updatedAt"] = _now()
+                self._save(current)
+
     def _provider_for(self, task: dict[str, Any]) -> Any:
         name = str(task.get("provider") or "")
         if name == "fake":
@@ -1610,7 +1924,9 @@ class TaskWorker:
 
     def _ack_pause(self, task: dict[str, Any]) -> None:
         task["state"] = "paused"
-        task["phase"] = "capture"
+        task["phase"] = (
+            "authoring" if task.get("phase") == "authoring" else "capture"
+        )
         task["requestedState"] = None
         task["lease"] = None
         task["updatedAt"] = _now()

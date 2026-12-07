@@ -12,6 +12,7 @@ pytest.importorskip("fastapi.testclient", reason="fastapi test client is require
 from fastapi.testclient import TestClient  # noqa: E402
 
 from _kap_fixture import build_project  # noqa: E402
+from _web_client import WriteClient  # noqa: E402
 from keyassort.kap import KapProject  # noqa: E402
 from keyassort.web.app import create_app  # noqa: E402
 
@@ -158,6 +159,24 @@ def test_readonly_rejects_a_valid_write_token(
         ("/api/content/tasks/{task}/cancel", {}),
         ("/api/content/tasks/{task}/resume", {}),
         ("/api/content/tasks/{task}/recover", {"action": "skip"}),
+        (
+            "/api/content/llm/profile",
+            {"base_url": "https://llm.example/v1", "model": "m"},
+        ),
+        (
+            "/api/content/batches/prepare",
+            {"page_ids": "[]", "goal": "brief", "max_total_tokens": "100"},
+        ),
+        (
+            "/api/content/batches",
+            {
+                "page_ids": "[]",
+                "goal": "brief",
+                "max_total_tokens": "100",
+                "plan_digest": "c" * 32,
+            },
+        ),
+        ("/api/content/batches/{task}/pause", {}),
     ],
 )
 def test_every_content_write_route_rejects_the_same_bad_policy(
@@ -181,3 +200,34 @@ def test_every_content_write_route_rejects_the_same_bad_policy(
             },
         )
         assert response.status_code == 403, (filled, response.text)
+
+
+def test_llm_profile_round_trip_never_returns_a_secret(
+    kap_path: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("KEYASSORT_CONTENT_WORKER", "0")
+    monkeypatch.setenv(
+        "KEYASSORT_CONTENT_LLM_PROFILE", str(tmp_path / "llm-profile.json")
+    )
+    monkeypatch.setenv(
+        "KEYASSORT_CONTENT_LLM_SECRET", str(tmp_path / "llm-secret.bin")
+    )
+    app = _app(kap_path, tmp_path)
+    with WriteClient(app) as client:
+        saved = client.post(
+            "/api/content/llm/profile",
+            data={
+                "base_url": "https://llm.example/v1",
+                "model": "model-1",
+                "secret_ref": "env:TEST_LLM_KEY",
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        assert "TEST_LLM_KEY" in saved.text
+        stored = (tmp_path / "llm-profile.json").read_text(encoding="utf-8")
+        assert "TEST_LLM_KEY" in stored
+        assert "sk-" not in stored
+        readback = client.get("/api/content/llm/profile")
+        assert readback.status_code == 200
+        assert readback.json()["configured"] is True
+        assert "sk-" not in readback.text

@@ -93,6 +93,14 @@ def readonly_client(project_path: Path, settings_db: Path) -> Iterator[TestClien
         yield test_client
 
 
+def test_ribbon_has_positions_and_copywriting_entries(client: TestClient) -> None:
+    page = client.get("/").text
+    assert 'data-action="positions-overview"' in page
+    assert ">Позиции<" in page
+    assert 'data-action="content-pages"' in page
+    assert ">Копирайтинг<" in page
+
+
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
@@ -478,6 +486,14 @@ def test_workspace_positions_actions(
 
     listing = client.get("/api/workspace/positions").json()
     assert any(column["name"] == "CPS_WEB" for column in listing["columns"])
+    overview = client.get(
+        "/api/workspace/positions/overview", params={"column": "CPS_WEB", "limit": 5}
+    ).json()
+    assert overview["column"] == "CPS_WEB"
+    assert overview["total"] > 0
+    assert 0 < len(overview["items"]) <= 5
+    assert overview["items"][0]["date"]
+    assert overview["items"][0]["value"] >= 0
 
     # The created column is registered like the oracle's CollectPositions row.
     connection = sqlite3.connect(str(project_path))

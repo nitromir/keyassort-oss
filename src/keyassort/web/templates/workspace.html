@@ -243,9 +243,13 @@
     </div>
     <div class="ka-ribbon-group">
       <div class="ka-ribbon-buttons">
+        <button type="button" class="ka-ribbon-btn" data-action="positions-overview">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M6 16V9M12 16V5M18 16v-4"/></svg>
+          <span>Позиции</span>
+        </button>
         <button type="button" class="ka-ribbon-btn" data-action="content-pages">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h10l4 4v14H5z"/><path d="M9 8h6M9 12h6M9 16h4"/></svg>
-          <span>Страницы и референсы</span>
+          <span>Копирайтинг</span>
         </button>
       </div>
       <div class="ka-ribbon-label">Контент</div>
@@ -1926,6 +1930,15 @@
                     <option value="jina">jina (сеть)</option>
                   </select>
                 </label>
+                <label class="ka-inline-label">Режим
+                  <select data-content-mode>
+                    <option value="manual">Вручную</option>
+                    <option value="auto">Автономно</option>
+                  </select>
+                </label>
+                <label class="ka-inline-label" data-content-tokens-wrap hidden>Лимит токенов
+                  <input type="number" min="1" step="1" value="200000" data-content-max-tokens>
+                </label>
                 <label class="ka-inline-label" data-content-commission-wrap hidden>
                   <input type="checkbox" data-content-commission>
                   Отдельно заказываю черновик
@@ -1934,6 +1947,39 @@
                 <button type="button" class="ka-btn ka-btn-primary" data-content-task-start disabled>Старт</button>
               </div>
               <div class="ka-hint" data-content-task-plan>Подготовка покажет точные URL, бюджет и привязку к снимку.</div>
+            </div>
+            <div class="ka-content-task-box">
+              <div class="ka-content-task-head">
+                <strong>Профиль ИИ</strong>
+                <span class="ka-hint" data-content-profile-status>Не настроен</span>
+              </div>
+              <div class="ka-content-task-actions">
+                <label class="ka-inline-label">Endpoint
+                  <input type="text" data-content-llm-url placeholder="https://llm.example/v1">
+                </label>
+                <label class="ka-inline-label">Модель
+                  <input type="text" data-content-llm-model placeholder="model">
+                </label>
+                <label class="ka-inline-label">Ссылка на ключ
+                  <input type="text" data-content-llm-secret-ref placeholder="env:OPENAI_API_KEY">
+                </label>
+                <button type="button" class="ka-btn" data-content-llm-save>Сохранить профиль</button>
+              </div>
+              <p class="ka-hint">Ключ хранится в ОС или переменной окружения. Значение ключа в интерфейс не возвращается.</p>
+            </div>
+            <div class="ka-content-task-box">
+              <div class="ka-content-task-head">
+                <strong>Пакет страниц</strong>
+                <span class="ka-hint">Последовательно, одна страница и один вызов ИИ</span>
+              </div>
+              <div class="ka-content-task-actions">
+                <button type="button" class="ka-btn" data-content-batch-prepare>Подготовить пакет</button>
+                <button type="button" class="ka-btn ka-btn-primary" data-content-batch-start disabled>Старт пакета</button>
+                <button type="button" class="ka-btn" data-content-batch-pause hidden>Пауза</button>
+                <button type="button" class="ka-btn" data-content-batch-resume hidden>Продолжить</button>
+                <button type="button" class="ka-btn" data-content-batch-cancel hidden>Отменить</button>
+              </div>
+              <div class="ka-hint" data-content-batch-status>Пакет не подготовлен.</div>
             </div>
             <div data-content-references></div>
           </section>
@@ -1961,6 +2007,26 @@
           </label>
         </div>
         <button type="button" class="ka-btn ka-btn-primary" data-content-snapshot disabled>Зафиксировать вход</button>
+        <button type="button" class="ka-btn" data-close>Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="positions-overview" hidden>
+    <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-positions-title">
+      <div class="ka-dialog-head"><span id="ka-positions-title">Сохранённые позиции</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <div class="ka-content-toolbar">
+          <label class="ka-inline-label">Профиль
+            <select data-positions-column></select>
+          </label>
+          <button type="button" class="ka-btn" data-positions-refresh>Обновить</button>
+          <span class="ka-hint" data-positions-status>Только сохранённые измерения. Проверка не запускается.</span>
+        </div>
+        <div data-positions-list></div>
+      </div>
+      <div class="ka-dialog-foot">
+        <span class="ka-hint">Показаны последние сохранённые значения, до 100 строк.</span>
         <button type="button" class="ka-btn" data-close>Закрыть</button>
       </div>
     </div>
@@ -2055,4 +2121,5 @@
 <script src="/static/workspace-find.js?v={{ asset_version }}" defer></script>
 <script src="/static/content.js?v={{ asset_version }}" defer></script>
 <script src="/static/content-tasks.js?v={{ asset_version }}" defer></script>
+<script src="/static/positions-overview.js?v={{ asset_version }}" defer></script>
 {% endblock %}

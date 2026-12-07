@@ -34,6 +34,11 @@
     taskProvider: "",
     taskGoal: "references",
     taskCommission: false,
+    taskMode: "manual",
+    llmProfile: null,
+    batchPlan: null,
+    batchId: null,
+    batchTimer: null,
     taskId: null,
     artifacts: null,
     artifactsError: "",
@@ -912,6 +917,14 @@
     var goal = goalSelect ? goalSelect.value : "references";
     var commissionInput = qs("[data-content-commission]");
     var commission = !!(commissionInput && commissionInput.checked);
+    var modeSelect = qs("[data-content-mode]");
+    var mode = modeSelect ? modeSelect.value : "manual";
+    var tokensInput = qs("[data-content-max-tokens]");
+    var maxTokens = tokensInput ? parseInt(tokensInput.value, 10) || 0 : 0;
+    if (mode === "auto" && maxTokens <= 0) {
+      if (planHost) planHost.textContent = "Укажите положительный лимит токенов.";
+      return;
+    }
     if (button) button.disabled = true;
     if (planHost) planHost.textContent = "Подготовка задачи…";
     if (start) start.disabled = true;
@@ -923,7 +936,10 @@
           page_id: state.page.pageId,
           goal: goal,
           provider: provider,
-          commission: commission ? "1" : ""
+          commission: commission ? "1" : "",
+          execution_mode: mode,
+          max_total_tokens: mode === "auto" ? maxTokens : 0,
+          commission_reason: goal === "draft" ? "draft commissioned in UI" : ""
         })
       });
       if (!prepared.canStart) {
@@ -940,6 +956,7 @@
       state.taskProvider = provider;
       state.taskGoal = goal;
       state.taskCommission = commission;
+      state.taskMode = mode;
       state.taskKey =
         prepared.plan.planDigest + ":" + Date.now().toString(36)
         + Math.random().toString(36).slice(2, 8);
@@ -986,6 +1003,10 @@
           goal: state.taskGoal || "references",
           provider: state.taskProvider || "jina",
           commission: state.taskCommission ? "1" : "",
+          execution_mode: state.taskMode || "manual",
+          max_total_tokens: state.taskPlan.maxTotalTokens || 0,
+          commission_reason: state.taskGoal === "draft"
+            ? "draft commissioned in UI" : "",
           idempotency_key: state.taskKey || state.taskPlan.planDigest,
           plan_digest: state.taskPlan.planDigest,
           input_snapshot_id: state.taskPlan.inputSnapshotId,
@@ -1207,6 +1228,191 @@
     }
   }
 
+  function setBatchStatus(text, error) {
+    var node = qs("[data-content-batch-status]");
+    if (!node) return;
+    node.textContent = text || "";
+    node.classList.toggle("ka-content-error-text", !!error);
+  }
+
+  async function loadProfile() {
+    var status = qs("[data-content-profile-status]");
+    try {
+      var payload = await api("/api/content/llm/profile");
+      state.llmProfile = payload.profile || null;
+      var url = qs("[data-content-llm-url]");
+      var model = qs("[data-content-llm-model]");
+      var ref = qs("[data-content-llm-secret-ref]");
+      if (url && state.llmProfile) url.value = state.llmProfile.base_url || "";
+      if (model && state.llmProfile) model.value = state.llmProfile.model || "";
+      if (ref && state.llmProfile) {
+        ref.value = state.llmProfile.secret_ref || "";
+      }
+      if (status) {
+        status.textContent = payload.configured
+          ? "Сохранён · " + (payload.profile.model || "") + " · " + (payload.profile.base_url || "")
+          : "Не настроен";
+      }
+    } catch (err) {
+      if (status) status.textContent = "Профиль недоступен: " + err.message;
+    }
+  }
+
+  async function saveProfile() {
+    if (readonly) return;
+    var url = qs("[data-content-llm-url]");
+    var model = qs("[data-content-llm-model]");
+    var ref = qs("[data-content-llm-secret-ref]");
+    var status = qs("[data-content-profile-status]");
+    if (!url || !model || !ref) return;
+    if (!url.value.trim() || !model.value.trim() || !ref.value.trim()) {
+      if (status) status.textContent = "Заполните endpoint, модель и ссылку на ключ.";
+      return;
+    }
+    try {
+      await api("/api/content/llm/profile", {
+        method: "POST",
+        body: formData({
+          base_url: url.value.trim(),
+          model: model.value.trim(),
+          secret_ref: ref.value.trim()
+        })
+      });
+      await loadProfile();
+      setStatus("Профиль ИИ сохранён.");
+    } catch (err) {
+      if (status) status.textContent = "Профиль отклонён: " + err.message;
+    }
+  }
+
+  function batchForm() {
+    var goalSelect = qs("[data-content-goal]");
+    var providerSelect = qs("[data-content-provider]");
+    var commissionInput = qs("[data-content-commission]");
+    var tokensInput = qs("[data-content-max-tokens]");
+    return {
+      page_ids: JSON.stringify(state.pages.map(function (page) { return page.pageId; })),
+      goal: goalSelect ? goalSelect.value : "draft",
+      provider: providerSelect ? providerSelect.value : "jina",
+      commission: commissionInput && commissionInput.checked ? "1" : "",
+      max_total_tokens: tokensInput ? String(parseInt(tokensInput.value, 10) || 0) : "0"
+    };
+  }
+
+  function renderBatch(payload) {
+    var start = qs("[data-content-batch-start]");
+    var pauseButton = qs("[data-content-batch-pause]");
+    var resumeButton = qs("[data-content-batch-resume]");
+    var cancelButton = qs("[data-content-batch-cancel]");
+    var terminal = ["succeeded", "failed", "cancelled"].indexOf(payload.state) >= 0;
+    if (pauseButton) {
+      pauseButton.hidden = terminal || payload.state === "paused"
+        || payload.requestedState === "pause";
+    }
+    if (resumeButton) resumeButton.hidden = payload.state !== "paused";
+    if (cancelButton) cancelButton.hidden = terminal;
+    if (start) start.disabled = true;
+    var progress = payload.progress || {};
+    var ledger = payload.ledger || {};
+    setBatchStatus(
+      "Пакет " + String(payload.batchId).slice(0, 8)
+        + " · " + payload.state
+        + (payload.outcome ? " / " + payload.outcome : "")
+        + " · готово " + (progress.succeeded || 0) + "/" + (progress.total || 0)
+        + " · ошибка " + (progress.failed || 0)
+        + " · пауза " + (progress.paused || 0)
+        + " · токены " + (ledger.used || 0) + " исп., "
+        + (ledger.held || 0) + " зарез."
+        + (payload.pauseReason ? " · " + payload.pauseReason : ""),
+      payload.outcome === "completed_with_limits"
+    );
+  }
+
+  async function pollBatch() {
+    if (!state.batchId) return;
+    try {
+      var payload = await api(
+        "/api/content/batches/" + encodeURIComponent(state.batchId)
+      );
+      renderBatch(payload);
+      if (["succeeded", "failed", "cancelled"].indexOf(payload.state) >= 0) {
+        if (state.batchTimer) {
+          clearInterval(state.batchTimer);
+          state.batchTimer = null;
+        }
+      }
+    } catch (err) {
+      setBatchStatus("Статус пакета недоступен: " + err.message, true);
+    }
+  }
+
+  async function prepareBatch() {
+    if (readonly || !state.pages.length) return;
+    var start = qs("[data-content-batch-start]");
+    var values = batchForm();
+    if (!(parseInt(values.max_total_tokens, 10) > 0)) {
+      setBatchStatus("Укажите положительный лимит токенов для пакета.", true);
+      return;
+    }
+    try {
+      setBatchStatus("Подготовка пакета…");
+      var preview = await api("/api/content/batches/prepare", {
+        method: "POST",
+        body: formData(values)
+      });
+      if (!preview.canStart) {
+        setBatchStatus("Пакет не готов: " + (preview.blockedReason || "нет плана"), true);
+        return;
+      }
+      state.batchPlan = preview.plan;
+      setBatchStatus(
+        "Готово к старту: " + preview.plan.pages.length + " страниц · лимит "
+          + preview.plan.maxTotalTokens + " токенов · план "
+          + String(preview.plan.planDigest).slice(0, 8)
+      );
+      if (start) start.disabled = false;
+    } catch (err) {
+      state.batchPlan = null;
+      setBatchStatus("Ошибка подготовки пакета: " + err.message, true);
+    }
+  }
+
+  async function startBatch() {
+    if (readonly || !state.batchPlan) return;
+    var values = batchForm();
+    values.plan_digest = state.batchPlan.planDigest;
+    try {
+      var payload = await api("/api/content/batches", {
+        method: "POST",
+        body: formData(values)
+      });
+      state.batchId = payload.batchId;
+      renderBatch(payload);
+      if (state.batchTimer) clearInterval(state.batchTimer);
+      state.batchTimer = setInterval(pollBatch, 1500);
+    } catch (err) {
+      setBatchStatus("Ошибка старта пакета: " + err.message, true);
+    }
+  }
+
+  async function controlBatch(action) {
+    if (readonly || !state.batchId) return;
+    try {
+      var payload = await api(
+        "/api/content/batches/" + encodeURIComponent(state.batchId)
+          + "/" + action,
+        { method: "POST", body: formData({}) }
+      );
+      renderBatch(payload);
+      if (action === "resume" && !state.batchTimer) {
+        state.batchTimer = setInterval(pollBatch, 1500);
+      }
+    } catch (err) {
+      setBatchStatus("Команда отклонена: " + err.message, true);
+    }
+  }
+
+
   function setTab(tab) {
     state.tab = tab;
     renderTabs();
@@ -1220,7 +1426,9 @@
     setDetailError("");
     renderTabs();
     loadReaderCapabilities();
+    loadProfile();
     loadPages(state.page ? state.page.pageId : "");
+    if (state.batchId) pollBatch();
   }
 
   function bind() {
@@ -1280,6 +1488,34 @@
     }
     var goalSelect = qs("[data-content-goal]");
     var commissionWrap = qs("[data-content-commission-wrap]");
+    var modeSelect = qs("[data-content-mode]");
+    var tokensWrap = qs("[data-content-tokens-wrap]");
+    if (modeSelect) {
+      modeSelect.addEventListener("change", function () {
+        if (tokensWrap) tokensWrap.hidden = modeSelect.value !== "auto";
+        state.taskPlan = null;
+        state.taskKey = "";
+        resetTaskPanel("Режим изменён. Подготовьте задачу заново.");
+      });
+    }
+    var profileSave = qs("[data-content-llm-save]");
+    if (profileSave) profileSave.addEventListener("click", saveProfile);
+    var batchPrepare = qs("[data-content-batch-prepare]");
+    if (batchPrepare) batchPrepare.addEventListener("click", prepareBatch);
+    var batchStart = qs("[data-content-batch-start]");
+    if (batchStart) batchStart.addEventListener("click", startBatch);
+    var batchPause = qs("[data-content-batch-pause]");
+    if (batchPause) {
+      batchPause.addEventListener("click", function () { controlBatch("pause"); });
+    }
+    var batchResume = qs("[data-content-batch-resume]");
+    if (batchResume) {
+      batchResume.addEventListener("click", function () { controlBatch("resume"); });
+    }
+    var batchCancel = qs("[data-content-batch-cancel]");
+    if (batchCancel) {
+      batchCancel.addEventListener("click", function () { controlBatch("cancel"); });
+    }
     if (goalSelect) {
       goalSelect.addEventListener("change", function () {
         if (commissionWrap) commissionWrap.hidden = goalSelect.value !== "draft";
@@ -1291,6 +1527,9 @@
     if (readonly) {
       if (prepareButton) prepareButton.disabled = true;
       if (startButton) startButton.disabled = true;
+      if (profileSave) profileSave.disabled = true;
+      if (batchPrepare) batchPrepare.disabled = true;
+      if (batchStart) batchStart.disabled = true;
     }
     var assign = qs("[data-content-assign]");
     if (assign) assign.hidden = true;

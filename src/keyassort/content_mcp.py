@@ -122,6 +122,28 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "content_batches",
+        "description": "List durable content batches and their bounded progress.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "content_batch",
+        "description": "Read one durable content batch, its pages and token ledger.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"batch_id": {"type": "string"}},
+            "required": ["batch_id"],
+        },
+    },
+    {
+        "name": "content_llm_profile",
+        "description": (
+            "Read the saved nonsecret LLM profile reference. "
+            "The secret value is never returned."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "content_export",
         "description": (
             "Write a private zip from registered page data only. "
@@ -220,6 +242,21 @@ def _call_tool(project_path: str, name: str, args: dict[str, Any]) -> Any:
     if name == "content_exports":
         with KapProject(project_path, readonly=True) as project:
             return ExportService(project).list_exports(_optional(args, "page_id"))
+    if name == "content_batches":
+        from .content_batch import BatchService
+
+        with KapProject(project_path, readonly=True) as project:
+            return BatchService(project).list()
+    if name == "content_batch":
+        from .content_batch import BatchService
+
+        with KapProject(project_path, readonly=True) as project:
+            return BatchService(project).get(_require(args, "batch_id"))
+    if name == "content_llm_profile":
+        from .content_llm_store import LLMProfileStore
+
+        stored = LLMProfileStore().load()
+        return {"configured": stored is not None, "profile": stored}
     if name == "content_export":
         with KapProject(project_path, readonly=False) as project:
             return ExportService(project).export_page(

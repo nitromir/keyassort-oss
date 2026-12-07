@@ -349,6 +349,35 @@ def cmd_content_task_events(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_content_batches(args: argparse.Namespace) -> int:
+    from .content_batch import BatchService
+
+    with _open(args, readonly=True) as project:
+        payload = BatchService(project).list()
+    _print_json(payload)
+    return 0
+
+
+def cmd_content_batch(args: argparse.Namespace) -> int:
+    from .content_batch import BatchService
+
+    with _open(args, readonly=True) as project:
+        payload = BatchService(project).get(args.batch_id)
+    _print_json(payload)
+    return 0
+
+
+def cmd_content_llm_profile(args: argparse.Namespace) -> int:
+    from .content_llm_store import LLMProfileStore
+
+    stored = LLMProfileStore().load()
+    if stored is None:
+        _print_json({"configured": False, "profile": None})
+        return 0
+    _print_json({"configured": True, "profile": stored})
+    return 0
+
+
 def cmd_import(args: argparse.Namespace) -> int:
     if args.clear and args.group is not None:
         raise KapError("--clear clears the left tab; omit --group")
@@ -1510,6 +1539,20 @@ def build_parser() -> argparse.ArgumentParser:
     content_events.add_argument("--after", type=int, default=0)
     content_events.add_argument("--limit", type=int, default=200)
     content_events.set_defaults(func=cmd_content_task_events)
+    content_batches = content_sub.add_parser(
+        "batches", help="list durable content batches"
+    )
+    content_batches.add_argument("project")
+    content_batches.set_defaults(func=cmd_content_batches)
+    content_batch = content_sub.add_parser("batch", help="read one content batch")
+    content_batch.add_argument("project")
+    content_batch.add_argument("batch_id")
+    content_batch.set_defaults(func=cmd_content_batch)
+    content_profile = content_sub.add_parser(
+        "llm-profile", help="read the nonsecret LLM profile (never the key)"
+    )
+    content_profile.add_argument("project")
+    content_profile.set_defaults(func=cmd_content_llm_profile)
 
     imp = subparsers.add_parser("import", help="import phrases from CSV or XLSX")
     imp.add_argument("project")

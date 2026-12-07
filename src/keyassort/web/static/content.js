@@ -844,10 +844,10 @@
         if (provider.name === current) option.selected = true;
         select.appendChild(option);
       });
-      if (!select.value) select.value = payload.default || "fake";
+      if (!select.value) select.value = payload.default || "jina";
       if (select.selectedOptions && select.selectedOptions[0]
           && select.selectedOptions[0].disabled) {
-        select.value = "fake";
+        select.value = "jina";
       }
     } catch (err) {
       var plan = qs("[data-content-task-plan]");
@@ -907,7 +907,7 @@
     var start = qs("[data-content-task-start]");
     var button = qs("[data-content-task-prepare]");
     var providerSelect = qs("[data-content-provider]");
-    var provider = providerSelect ? providerSelect.value : "fake";
+    var provider = providerSelect ? providerSelect.value : "jina";
     var goalSelect = qs("[data-content-goal]");
     var goal = goalSelect ? goalSelect.value : "references";
     var commissionInput = qs("[data-content-commission]");
@@ -984,7 +984,7 @@
         body: formData({
           page_id: state.page.pageId,
           goal: state.taskGoal || "references",
-          provider: state.taskProvider || "fake",
+          provider: state.taskProvider || "jina",
           commission: state.taskCommission ? "1" : "",
           idempotency_key: state.taskKey || state.taskPlan.planDigest
         })

@@ -102,6 +102,16 @@ def _stop(worker: TaskWorker) -> None:
     worker.stop()
 
 
+def test_fake_reader_is_test_only(project: KapProject, monkeypatch) -> None:
+    monkeypatch.delenv("KEYASSORT_CONTENT_FAKE", raising=False)
+    service = TaskService(project)
+    capabilities = service.reader_capabilities()
+    assert capabilities["default"] == "jina"
+    assert [item["name"] for item in capabilities["providers"]] == ["jina"]
+    with pytest.raises(TaskError, match="test-only"):
+        service.prepare("0" * 32, provider="fake")
+
+
 def test_list_tasks_without_registry_is_empty(kap_path: Path) -> None:
     with KapProject(kap_path) as project:
         payload = TaskService(project).list_tasks()
@@ -132,7 +142,7 @@ def test_prepare_reports_jina_capability_without_calling(
 def test_fake_worker_completes_references_goal(project: KapProject) -> None:
     page_id = _page_with_candidates(project, "https://example.com/task-page")
     service = TaskService(project)
-    prepared = service.prepare(page_id)
+    prepared = service.prepare(page_id, provider="fake")
     assert prepared["canStart"] is True, prepared
     assert prepared["capabilities"] == {
         "reader": "fake",
@@ -144,8 +154,8 @@ def test_fake_worker_completes_references_goal(project: KapProject) -> None:
     assert plan["requestBudget"] == 5
     assert len(plan["selectedUrls"]) == 5
 
-    first = service.start(page_id)
-    second = service.start(page_id)
+    first = service.start(page_id, provider="fake")
+    second = service.start(page_id, provider="fake")
     assert first["taskId"] == second["taskId"]
     assert first["state"] == "queued"
 
@@ -200,7 +210,7 @@ def test_fake_worker_completes_references_goal(project: KapProject) -> None:
 def test_pause_and_resume_are_acknowledged(project: KapProject) -> None:
     page_id = _page_with_candidates(project, "https://example.com/pause-page")
     service = TaskService(project)
-    task = service.start(page_id)
+    task = service.start(page_id, provider="fake")
     requested = service.request_pause(task["taskId"])
     assert requested["state"] == "pausing"
     assert requested["requestedState"] == "pause"
@@ -226,7 +236,7 @@ def test_pause_during_capture_waits_for_ack_then_resumes(
 ) -> None:
     page_id = _page_with_candidates(project, "https://example.com/mid-pause")
     service = TaskService(project)
-    task = service.start(page_id)
+    task = service.start(page_id, provider="fake")
     worker = TaskWorker(
         project.path, provider=FakeReaderProvider(delay=0.2), interval=0.02
     )
@@ -255,7 +265,7 @@ def test_pause_during_capture_waits_for_ack_then_resumes(
 def test_cancel_stops_new_dispatch(project: KapProject) -> None:
     page_id = _page_with_candidates(project, "https://example.com/cancel-page")
     service = TaskService(project)
-    task = service.start(page_id)
+    task = service.start(page_id, provider="fake")
     requested = service.request_cancel(task["taskId"])
     assert requested["state"] == "cancelling"
     worker = TaskWorker(
@@ -276,7 +286,7 @@ def test_restart_marks_started_attempt_unknown_without_retry(
 ) -> None:
     page_id = _page_with_candidates(project, "https://example.com/crash-page")
     service = TaskService(project)
-    task = service.start(page_id)
+    task = service.start(page_id, provider="fake")
     task_path = (
         Path(str(project.path) + ".content") / "tasks" / f"{task['taskId']}.json"
     )
@@ -320,7 +330,7 @@ def test_start_rejects_a_different_plan_while_nonterminal(
 ) -> None:
     page_id = _page_with_candidates(project, "https://example.com/conflict-page")
     service = TaskService(project)
-    task = service.start(page_id)
+    task = service.start(page_id, provider="fake")
     # A fresh hit changes the snapshot/plan while the first task is active.
     phrase_id = int(
         project.connection.execute(
@@ -338,7 +348,7 @@ def test_start_rejects_a_different_plan_while_nonterminal(
         page_id, engine="google", depth=20, references=5
     )
     with pytest.raises(TaskError, match="another plan"):
-        service.start(page_id)
+        service.start(page_id, provider="fake")
     assert service.get_task(task["taskId"])["state"] == "queued"
 
 
@@ -352,13 +362,22 @@ def test_task_http_routes_and_worker(
     sqlite3.connect(settings).close()
     app = create_app(kap_path, settings_db=settings)
     with TestClient(app) as client:
-        prepared = client.post("/api/content/tasks/prepare", data={"page_id": page_id})
+        prepared = client.post(
+            "/api/content/tasks/prepare",
+            data={"page_id": page_id, "provider": "fake"},
+        )
         assert prepared.status_code == 200, prepared.text
         assert prepared.json()["canStart"] is True
-        started = client.post("/api/content/tasks", data={"page_id": page_id})
+        started = client.post(
+            "/api/content/tasks",
+            data={"page_id": page_id, "provider": "fake"},
+        )
         assert started.status_code == 200, started.text
         task_id = started.json()["taskId"]
-        duplicate = client.post("/api/content/tasks", data={"page_id": page_id})
+        duplicate = client.post(
+            "/api/content/tasks",
+            data={"page_id": page_id, "provider": "fake"},
+        )
         assert duplicate.json()["taskId"] == task_id
 
         deadline = time.monotonic() + 8
@@ -386,17 +405,10 @@ def test_task_http_routes_and_worker(
         assert chunk["done"] is True
 
         capabilities = client.get("/api/content/reader/capabilities").json()
-        fake = next(
-            provider
-            for provider in capabilities["providers"]
-            if provider["name"] == "fake"
-        )
+        assert capabilities["default"] == "jina"
         jina = next(
-            provider
-            for provider in capabilities["providers"]
-            if provider["name"] == "jina"
+            item for item in capabilities["providers"] if item["name"] == "jina"
         )
-        assert fake["available"] is True
         assert jina["available"] is False
         blocked = client.post(
             "/api/content/tasks/prepare",

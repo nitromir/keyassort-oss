@@ -71,8 +71,10 @@ ka web project.kap --port 8765
 
 The content commands read and write only the `<project.kap>.content/` sidecar.
 `content export` accepts registered snapshots, artifacts and immutable source
-versions; `metadata` mode omits retained bodies. The Jina reader is enabled
-only when `JINA_API_KEY` is present. The same service backs the HTTP routes and
+versions; `metadata` mode omits retained bodies. The Jina reader is the
+production default and is enabled only when `JINA_API_KEY` is present. The
+deterministic fake reader is test-only and is exposed only when
+`KEYASSORT_CONTENT_FAKE=1`. The same service backs the HTTP routes and
 the web UI. A scoped MCP adapter is not installed in this build; MCP parity is
 therefore explicitly unsupported, while CLI and HTTP share one operation layer.
 

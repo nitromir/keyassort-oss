@@ -1,9 +1,10 @@
-"""Durable content jobs and the local fake reference reader.
+"""Durable content jobs and the real reference reader.
 
 The task store is another sidecar namespace, ``<project.kap>.content/tasks``.
 It is deliberately boring JSON: one record per task, one local worker, explicit
-persisted attempts.  The worker never touches the network in this slice; the
-fake provider only proves the lifecycle, reservations and crash handling.
+persisted attempts.  The Jina Reader is the production provider.  The
+deterministic fake provider exists only for lifecycle tests and is never listed
+by the public capabilities endpoint unless ``KEYASSORT_CONTENT_FAKE=1`` is set.
 """
 
 from __future__ import annotations
@@ -112,6 +113,15 @@ def _task_dir(kap_path: str | Path) -> Path:
 
 def _clean_text(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _fake_enabled() -> bool:
+    return os.environ.get("KEYASSORT_CONTENT_FAKE", "").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
 
 
 def _is_terminal(task: dict[str, Any]) -> bool:
@@ -372,43 +382,48 @@ class TaskService:
     # ------------------------------------------------------------------
     def reader_capabilities(self) -> dict[str, Any]:
         jina = JinaReaderProvider.from_env()
-        return {
-            "default": "fake",
-            "providers": [
+        providers = [
+            {
+                "name": "jina",
+                "available": jina is not None,
+                "network": True,
+                "paid": True,
+                "endpoint": jina.endpoint if jina else None,
+                "note": (
+                    "authenticated Reader request; token usage is billed by Jina"
+                    if jina
+                    else "JINA_API_KEY is not configured"
+                ),
+            }
+        ]
+        if _fake_enabled():
+            providers.append(
                 {
                     "name": "fake",
                     "available": True,
                     "network": False,
                     "paid": False,
-                    "note": "deterministic local bodies for lifecycle tests",
-                },
-                {
-                    "name": "jina",
-                    "available": jina is not None,
-                    "network": True,
-                    "paid": True,
-                    "endpoint": jina.endpoint if jina else None,
-                    "note": (
-                        "authenticated Reader request; token usage is billed by Jina"
-                        if jina
-                        else "JINA_API_KEY is not configured"
-                    ),
-                },
-            ],
-        }
+                    "note": "test-only deterministic bodies; disabled in production",
+                }
+            )
+        return {"default": "jina", "providers": providers}
 
     def prepare(
         self,
         page_id: str,
         *,
         goal: str = "references",
-        provider: str = "fake",
+        provider: str = "jina",
         commission_draft: bool = False,
     ) -> dict[str, Any]:
         if goal not in SUPPORTED_GOALS:
             raise TaskError(f"unsupported task goal: {goal}")
         if provider not in SUPPORTED_PROVIDERS:
             raise TaskError(f"unsupported reader provider: {provider}")
+        if provider == "fake" and not _fake_enabled():
+            raise TaskError(
+                "fake reader is test-only; set KEYASSORT_CONTENT_FAKE=1 for tests"
+            )
         project_id = self._project_id()
         page = self.content.get_page(page_id)
         snapshot = self.content.latest_snapshot(page_id)
@@ -519,7 +534,7 @@ class TaskService:
         page_id: str,
         *,
         goal: str = "references",
-        provider: str = "fake",
+        provider: str = "jina",
         commission_draft: bool = False,
         idempotency_key: str = "",
     ) -> dict[str, Any]:
@@ -537,7 +552,7 @@ class TaskService:
         page_id: str,
         *,
         goal: str = "references",
-        provider: str = "fake",
+        provider: str = "jina",
         commission_draft: bool = False,
         idempotency_key: str = "",
     ) -> dict[str, Any]:

@@ -587,7 +587,7 @@ class ArtifactService:
         for item in limitations:
             if not isinstance(item, dict) or not _clean_text(item.get("reason")):
                 raise ArtifactError("map.json limitation needs a reason")
-            if item.get("kind") not in ("transport", "language"):
+            if item.get("kind") not in ("transport", "language", "comparability"):
                 raise ArtifactError("map.json limitation kind is unsupported")
         return payload
 
@@ -631,6 +631,23 @@ class ArtifactService:
                     "brief.md requires a separate assessment for every saved source"
                 )
             self._require_source(source_id, str(snapshot["pageId"]), snapshot_id)
+            blocks = reads[source_id].get("blocks")
+            if not isinstance(blocks, list) or not blocks:
+                raise ArtifactError(
+                    "reading checkpoint needs at least one resolved source block"
+                )
+            body_path = self.sources.root / source_id / "clean.md"
+            try:
+                body = body_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise ArtifactError("retained source body is unreadable") from exc
+            for block in blocks:
+                if not isinstance(block, str) or not block.strip():
+                    raise ArtifactError("reading checkpoint block is empty")
+                if block not in body:
+                    raise ArtifactError(
+                        "reading checkpoint block does not resolve in the source body"
+                    )
         master_ids = {int(value) for value in snapshot.get("masterPhraseIds") or []}
         disposed = {
             int(item.get("phraseId"))
@@ -640,19 +657,25 @@ class ArtifactService:
         if master_ids - disposed:
             raise ArtifactError("map.json does not dispose every result row")
         comparable = 0
+        target_language = 0
         language = str(page.get("language") or "")
         for item in assessments.values():
-            if (
-                item.get("comparable") is True
-                and str(item.get("language") or "") == language
-            ):
-                comparable += 1
+            if str(item.get("language") or "") == language:
+                target_language += 1
+                if item.get("comparable") is True:
+                    comparable += 1
         limitations = payload.get("limitations") or []
-        if comparable < 5 and not any(
+        if target_language < 5 and not any(
             item.get("kind") == "language" for item in limitations
         ):
             raise ArtifactError(
-                "fewer than five comparable bodies need an explicit language limitation"
+                "fewer than five target-language bodies need a language limitation"
+            )
+        if comparable < 5 and not any(
+            item.get("kind") == "comparability" for item in limitations
+        ):
+            raise ArtifactError(
+                "fewer than five comparable bodies need a comparability limitation"
             )
         selected = (
             len((task.get("plan") or {}).get("selectedUrls") or []) if task else 0

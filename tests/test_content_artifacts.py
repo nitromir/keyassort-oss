@@ -91,7 +91,9 @@ def _wait(task_service: TaskService, task_id: str, state: str) -> dict:
 def _capture_page(project: KapProject, target: str, *, goal: str = "brief") -> tuple:
     page_id = _page_with_candidates(project, target)
     service = TaskService(project)
-    task = service.start(page_id, goal=goal, commission_draft=goal == "draft")
+    task = service.start(
+        page_id, provider="fake", goal=goal, commission_draft=goal == "draft"
+    )
     worker = TaskWorker(
         project.path, provider=FakeReaderProvider(delay=0), interval=0.03
     )
@@ -110,6 +112,7 @@ def _map_payload(
     *,
     complete: bool = True,
     comparable: bool = True,
+    language: str = "en",
     limitations: list[dict] | None = None,
 ) -> dict:
     snapshot = ContentService(project).latest_snapshot(page_id)
@@ -121,13 +124,17 @@ def _map_payload(
         "pageId": page_id,
         "inputSnapshotId": snapshot["inputSnapshotId"],
         "reads": [
-            {"sourceVersionId": source_id, "complete": complete, "blocks": ["b1"]}
+            {
+                "sourceVersionId": source_id,
+                "complete": complete,
+                "blocks": ["Fake retained body"],
+            }
             for source_id in source_ids
         ],
         "assessments": [
             {
                 "sourceVersionId": source_id,
-                "language": "en",
+                "language": language,
                 "comparable": comparable,
                 "note": "operator observation",
             }
@@ -273,7 +280,21 @@ def test_transport_shortfall_needs_a_second_reason(project: KapProject) -> None:
         project,
         page_id,
         trimmed,
-        limitations=[{"kind": "language", "reason": "one comparable body"}],
+        limitations=[{"kind": "language", "reason": "one target-language body"}],
+    )
+    with pytest.raises(ArtifactError, match="comparability limitation"):
+        artifacts.register(
+            page_id, "brief", "brief.md", "# Brief\n\nBody", task_id=task["taskId"]
+        )
+    _register_map(
+        artifacts,
+        project,
+        page_id,
+        trimmed,
+        limitations=[
+            {"kind": "language", "reason": "one target-language body"},
+            {"kind": "comparability", "reason": "one comparable body"},
+        ],
     )
     with pytest.raises(ArtifactError, match="transport limitation"):
         artifacts.register(
@@ -285,7 +306,8 @@ def test_transport_shortfall_needs_a_second_reason(project: KapProject) -> None:
         page_id,
         trimmed,
         limitations=[
-            {"kind": "language", "reason": "one comparable body"},
+            {"kind": "language", "reason": "one target-language body"},
+            {"kind": "comparability", "reason": "one comparable body"},
             {"kind": "transport", "reason": "one URL was not captured"},
         ],
     )
@@ -340,7 +362,7 @@ def test_new_brief_version_invalidates_old_self_check(project: KapProject) -> No
 def test_language_shortfall_needs_its_own_limitation(project: KapProject) -> None:
     page_id, task = _capture_page(project, "https://example.com/language-limit")
     artifacts = ArtifactService(project)
-    _register_map(artifacts, project, page_id, task, comparable=False)
+    _register_map(artifacts, project, page_id, task, comparable=False, language="de")
     with pytest.raises(ArtifactError, match="language limitation"):
         artifacts.register(
             page_id, "brief", "brief.md", "# Brief\n\nBody", task_id=task["taskId"]
@@ -351,8 +373,23 @@ def test_language_shortfall_needs_its_own_limitation(project: KapProject) -> Non
         page_id,
         task,
         comparable=False,
+        language="de",
+        limitations=[{"kind": "language", "reason": "only one German body"}],
+    )
+    with pytest.raises(ArtifactError, match="comparability limitation"):
+        artifacts.register(
+            page_id, "brief", "brief.md", "# Brief\n\nBody", task_id=task["taskId"]
+        )
+    _register_map(
+        artifacts,
+        project,
+        page_id,
+        task,
+        comparable=False,
+        language="de",
         limitations=[
-            {"kind": "language", "reason": "only one comparable English body"},
+            {"kind": "language", "reason": "only one German body"},
+            {"kind": "comparability", "reason": "only one comparable body"},
             {"kind": "transport", "reason": "two hosts refused the reader"},
         ],
     )
@@ -360,6 +397,24 @@ def test_language_shortfall_needs_its_own_limitation(project: KapProject) -> Non
         page_id, "brief", "brief.md", "# Brief\n\nBody", task_id=task["taskId"]
     )
     assert brief["page"]["readiness"]["brief"] is True
+
+
+def test_brief_rejects_a_block_that_does_not_resolve(project: KapProject) -> None:
+    page_id, task = _capture_page(project, "https://example.com/block-ref")
+    artifacts = ArtifactService(project)
+    payload = _map_payload(project, page_id, task)
+    payload["reads"][0]["blocks"] = ["text that is absent from the retained body"]
+    artifacts.register(
+        page_id,
+        "map",
+        "map.json",
+        json.dumps(payload),
+        task_id=task["taskId"],
+    )
+    with pytest.raises(ArtifactError, match="does not resolve"):
+        artifacts.register(
+            page_id, "brief", "brief.md", "# Brief\\n\\nBody", task_id=task["taskId"]
+        )
 
 
 def test_empty_foreign_and_wrong_page_are_rejected(project: KapProject) -> None:
@@ -407,7 +462,7 @@ def test_draft_goal_completes_only_with_commission(project: KapProject) -> None:
     assert task["plan"]["commissionDraft"] is True
     artifacts = ArtifactService(project)
     prepared = TaskService(project).prepare(
-        page_id, goal="draft", commission_draft=False
+        page_id, provider="fake", goal="draft", commission_draft=False
     )
     assert prepared["canStart"] is False
     assert "commission" in prepared["blockedReason"]
@@ -495,13 +550,13 @@ def test_artifact_http_boundary(project: KapProject, tmp_path: Path) -> None:
     with TestClient(app) as client:
         prepared = client.post(
             "/api/content/tasks/prepare",
-            data={"page_id": page_id, "goal": "brief"},
+            data={"page_id": page_id, "goal": "brief", "provider": "fake"},
         ).json()
         assert prepared["canStart"] is True, prepared
         assert prepared["capabilities"]["executor"] == "manual-registration"
         started = client.post(
             "/api/content/tasks",
-            data={"page_id": page_id, "goal": "brief"},
+            data={"page_id": page_id, "goal": "brief", "provider": "fake"},
         ).json()
         deadline = time.monotonic() + 8
         task = {}
@@ -525,7 +580,11 @@ def test_artifact_http_boundary(project: KapProject, tmp_path: Path) -> None:
             "pageId": page_id,
             "inputSnapshotId": snapshot["inputSnapshotId"],
             "reads": [
-                {"sourceVersionId": source_id, "complete": True}
+                {
+                    "sourceVersionId": source_id,
+                    "complete": True,
+                    "blocks": ["Fake retained body"],
+                }
                 for source_id in source_ids
             ],
             "assessments": [

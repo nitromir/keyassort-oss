@@ -84,7 +84,7 @@ def _packed_page(project: KapProject, target: str) -> tuple[str, dict]:
         )
     content.build_snapshot(page["pageId"], engine="google", depth=20, references=5)
     service = TaskService(project)
-    task = service.start(page["pageId"], goal="brief")
+    task = service.start(page["pageId"], provider="fake", goal="brief")
     worker = TaskWorker(
         project.path, provider=FakeReaderProvider(delay=0), interval=0.03
     )
@@ -104,7 +104,12 @@ def _packed_page(project: KapProject, target: str) -> tuple[str, dict]:
         "pageId": page["pageId"],
         "inputSnapshotId": snapshot["inputSnapshotId"],
         "reads": [
-            {"sourceVersionId": source_id, "complete": True} for source_id in sources
+            {
+                "sourceVersionId": source_id,
+                "complete": True,
+                "blocks": ["Fake retained body"],
+            }
+            for source_id in sources
         ],
         "assessments": [
             {

@@ -3359,7 +3359,7 @@ def create_app(
         request: Request,
         page_id: str = Form(...),
         goal: str = Form("references"),
-        provider: str = Form("fake"),
+        provider: str = Form("jina"),
         commission: str = Form(""),
     ):
         with _open(request.app.state.kap_path, readonly=True) as project:
@@ -3377,7 +3377,7 @@ def create_app(
         request: Request,
         page_id: str = Form(...),
         goal: str = Form("references"),
-        provider: str = Form("fake"),
+        provider: str = Form("jina"),
         commission: str = Form(""),
         idempotency_key: str = Form(""),
     ):

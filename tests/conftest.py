@@ -42,6 +42,12 @@ if REAL_KAP.name != "bozzone-ref.kap":
     )
 
 
+@pytest.fixture(autouse=True)
+def _content_fake_enabled(monkeypatch):
+    """Lifecycle tests use the deterministic reader; production hides it."""
+    monkeypatch.setenv("KEYASSORT_CONTENT_FAKE", "1")
+
+
 @pytest.fixture()
 def kap_path(tmp_path: Path) -> Path:
     """Path to a freshly built synthetic ``.kap`` project."""

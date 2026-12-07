@@ -461,6 +461,19 @@ def test_positions_import_rejects_free_text_column(
 # ---------------------------------------------------------------------------
 
 
+def test_positions_import_refreshes_workspace() -> None:
+    """Импорт обновляет таблицу и счётчики без ручного ⟳."""
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "src" / "keyassort" / "web" / "static" / "workspace-tools.js"
+    )
+    script = path.read_text(encoding="utf-8")
+    block = script.split("async function runPositionsImport")[1].split(
+        "function openPositionsPrune"
+    )[0]
+    assert "await KA.reloadBothTabs();" in block
+
+
 def test_import_menu_items_are_enabled(client: TestClient) -> None:
     response = client.get("/")
     assert response.status_code == 200

@@ -2094,6 +2094,8 @@
       var message = "Импортировано строк: " + (payload.imported || 0);
       if (payload.removed) message += "; удалено старых: " + payload.removed;
       positionsMessage(overlay, message);
+      // Счётчики и таблица должны сразу увидеть импорт, без ручного ⟳.
+      await KA.reloadBothTabs();
     } catch (err) {
       positionsMessage(overlay, "Ошибка: " + err.message);
     }

@@ -1,0 +1,783 @@
+/* Content sidecar UI: planned pages, native semantics and frozen references.
+ *
+ * This screen only shows what the sidecar and .kap actually contain.  A
+ * missing snapshot is rendered as unknown, never as zero rows or zero URLs.
+ */
+(function () {
+  "use strict";
+
+  var KA = window.KA;
+  if (!KA) return;
+
+  var qs = KA.qs;
+  var qsa = KA.qsa;
+  var api = KA.api;
+  var formData = KA.formData;
+  var setStatus = KA.setStatus;
+  var readonly = KA.readonly;
+
+  var state = {
+    pages: [],
+    page: null,
+    snapshot: null,
+    snapshotError: "",
+    loading: false,
+    tab: "semantics",
+    groups: null,
+    groupNames: {},
+    groupsError: "",
+    resultsTabId: null,
+    pageToken: 0,
+    busy: false
+  };
+
+  function clear(node) {
+    while (node && node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function elem(tag, className, value) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (value !== undefined && value !== null) node.textContent = String(value);
+    return node;
+  }
+
+  function note(host, textValue, className) {
+    host.appendChild(elem("p", className || "ka-hint", textValue));
+  }
+
+  function fmt(value) {
+    if (value === null || value === undefined || value === "") return "—";
+    return String(value);
+  }
+
+  function findPage(pageId) {
+    return state.pages.find(function (item) { return item.pageId === pageId; }) || null;
+  }
+
+  function groupName(groupId) {
+    return state.groupNames[Number(groupId)] || ("Группа #" + groupId);
+  }
+
+  function setRegistryStatus(text, error) {
+    var node = qs("[data-content-registry-status]");
+    if (!node) return;
+    node.textContent = text || "";
+    node.classList.toggle("ka-content-error-text", !!error);
+  }
+
+  function setDetailError(text) {
+    var node = qs("[data-content-error]");
+    if (!node) return;
+    node.textContent = text || "";
+    node.hidden = !text;
+  }
+
+  function setCreateError(text) {
+    var node = qs("[data-content-create-error]");
+    if (!node) return;
+    node.textContent = text || "";
+    node.hidden = !text;
+  }
+
+  function pageLabel(page) {
+    return page.workingTitle + " — " + page.targetUrl;
+  }
+
+  function fillPageSelect(selectedId) {
+    var select = qs("[data-content-page-select]");
+    if (!select) return;
+    clear(select);
+    if (!state.pages.length) {
+      var empty = elem("option", "", "Страницы не созданы");
+      empty.value = "";
+      empty.disabled = true;
+      empty.selected = true;
+      select.appendChild(empty);
+      select.disabled = true;
+      return;
+    }
+    select.disabled = false;
+    state.pages.forEach(function (page) {
+      var option = elem("option", "", pageLabel(page));
+      option.value = page.pageId;
+      if (page.pageId === selectedId) option.selected = true;
+      select.appendChild(option);
+    });
+  }
+
+  function setSnapshotInputs(page) {
+    var latest = page && page.latestSnapshot ? page.latestSnapshot : {};
+    var engine = qs("[data-content-engine]");
+    var depth = qs("[data-content-depth]");
+    var references = qs("[data-content-n]");
+    if (engine) engine.value = latest.engine || (KA.state.engine === "yandex" ? "yandex" : "google");
+    if (depth) depth.value = String(latest.depth || 20);
+    if (references) references.value = String(latest.referencesRequested || 10);
+  }
+
+  async function loadPages(preferredId) {
+    var token = ++state.pageToken;
+    setRegistryStatus("Загрузка реестра…");
+    setDetailError("");
+    try {
+      var payload = await api("/api/content/pages");
+      if (token !== state.pageToken) return;
+      state.pages = payload.pages || [];
+      var binding = payload.projectId
+        ? "проект " + String(payload.projectId).slice(0, 8) + " · rev " + payload.registryRevision
+        : "реестр ещё не создан";
+      setRegistryStatus(binding);
+      var selected = preferredId || (state.page && state.page.pageId) || "";
+      var target = findPage(selected) || state.pages[0] || null;
+      fillPageSelect(target ? target.pageId : "");
+      if (!target) {
+        state.page = null;
+        state.snapshot = null;
+        renderEmpty();
+        return;
+      }
+      await loadPage(target.pageId);
+    } catch (err) {
+      if (token !== state.pageToken) return;
+      setRegistryStatus("Реестр недоступен: " + err.message, true);
+      setDetailError(err.message);
+      state.pages = [];
+      state.page = null;
+      state.snapshot = null;
+      fillPageSelect("");
+      renderEmpty();
+    }
+  }
+
+  async function loadGroups() {
+    if (state.groups && !state.groupsError) return;
+    try {
+      var payload = await api("/api/workspace/tree?tab=results&groups=1");
+      state.resultsTabId = Number(payload.tab_id || 0);
+      state.groups = [];
+      state.groupNames = {};
+      (function walk(nodes) {
+        (nodes || []).forEach(function (node) {
+          state.groups.push(node);
+          state.groupNames[Number(node.id)] = node.name;
+          walk(node.children);
+        });
+      })(payload.nodes);
+      state.groupsError = "";
+    } catch (err) {
+      state.groups = [];
+      state.groupNames = {};
+      state.groupsError = err.message;
+    }
+    fillGroupSelect();
+  }
+
+  function fillGroupSelect() {
+    var select = qs("[data-content-group-select]");
+    if (!select) return;
+    clear(select);
+    var placeholder = elem("option", "", "Добавить results-группу…");
+    placeholder.value = "";
+    select.appendChild(placeholder);
+    if (!state.groups || !state.groups.length) {
+      var unavailable = elem(
+        "option",
+        "",
+        state.groupsError ? "Группы недоступны" : "Нет results-групп"
+      );
+      unavailable.value = "";
+      unavailable.disabled = true;
+      select.appendChild(unavailable);
+      select.disabled = true;
+      return;
+    }
+    select.disabled = false;
+    state.groups.forEach(function (group) {
+      var option = elem(
+        "option",
+        "",
+        group.name + " (#" + group.id + ", строк " + Number(group.count || 0) + ")"
+      );
+      option.value = String(group.id);
+      select.appendChild(option);
+    });
+  }
+
+  async function loadPage(pageId) {
+    var page = findPage(pageId);
+    if (!page) {
+      state.page = null;
+      state.snapshot = null;
+      renderEmpty();
+      return;
+    }
+    var token = ++state.pageToken;
+    state.page = page;
+    state.snapshot = null;
+    state.snapshotError = "";
+    state.loading = true;
+    setDetailError("");
+    setSnapshotInputs(page);
+    fillPageSelect(page.pageId);
+    renderPage();
+    loadGroups();
+    try {
+      var snapshot = await api(
+        "/api/content/pages/" + encodeURIComponent(page.pageId) + "/snapshot"
+      );
+      if (token !== state.pageToken) return;
+      state.snapshot = snapshot.status === "NO_SNAPSHOT" ? null : snapshot;
+    } catch (err) {
+      if (token !== state.pageToken) return;
+      state.snapshotError = err.message;
+    } finally {
+      if (token === state.pageToken) {
+        state.loading = false;
+        renderPage();
+      }
+    }
+  }
+
+  function renderEmpty() {
+    var empty = qs("[data-content-empty]");
+    var card = qs("[data-content-card]");
+    var assign = qs("[data-content-assign]");
+    if (empty) empty.hidden = false;
+    if (card) card.hidden = true;
+    if (assign) assign.hidden = true;
+    var snapshotButton = qs("[data-content-snapshot]");
+    if (snapshotButton) snapshotButton.disabled = true;
+  }
+
+  function renderPage() {
+    var empty = qs("[data-content-empty]");
+    var card = qs("[data-content-card]");
+    var assign = qs("[data-content-assign]");
+    if (!state.page) {
+      renderEmpty();
+      return;
+    }
+    if (empty) empty.hidden = true;
+    if (card) card.hidden = false;
+    if (assign) assign.hidden = false;
+    renderMeta();
+    renderTabs();
+    renderSemantics();
+    renderReferences();
+    renderBrief();
+    renderHistory();
+    var snapshotButton = qs("[data-content-snapshot]");
+    if (snapshotButton) {
+      snapshotButton.disabled = readonly || state.busy || !state.page;
+      snapshotButton.textContent = state.busy ? "Фиксирую…" : "Зафиксировать вход";
+    }
+  }
+
+  function renderMeta() {
+    var host = qs("[data-content-meta]");
+    if (!host) return;
+    clear(host);
+    var page = state.page;
+    host.appendChild(elem("h3", "ka-content-title", page.workingTitle));
+    var target = elem("a", "ka-content-target-link", page.targetUrl);
+    target.href = page.targetUrl;
+    target.target = "_blank";
+    target.rel = "noopener";
+    host.appendChild(target);
+    var facts = [
+      "язык: " + page.language,
+      "тип: " + page.pageType,
+      "состояние: " + page.planningState,
+      "запись: rev " + page.recordRevision,
+      "pageId: " + page.pageId
+    ];
+    host.appendChild(elem("p", "ka-hint", facts.join(" · ")));
+    if (state.snapshot && state.snapshot.status === "ready"
+        && Number(state.snapshot.pageRecordRevision) !== Number(page.recordRevision)) {
+      host.appendChild(elem(
+        "p",
+        "ka-content-warning",
+        "Назначения изменены после снимка. Показан старый вход; зафиксируйте новый, чтобы строки и URL совпали."
+      ));
+    }
+  }
+
+  function renderTabs() {
+    qsa("[data-content-tab]").forEach(function (button) {
+      button.classList.toggle("active", button.dataset.contentTab === state.tab);
+    });
+    qsa("[data-content-panel]").forEach(function (panel) {
+      panel.hidden = panel.dataset.contentPanel !== state.tab;
+    });
+  }
+
+  function snapshotUnavailable(host, message) {
+    note(host, message, "ka-hint");
+  }
+
+  function renderSemantics() {
+    var host = qs("[data-content-semantics]");
+    if (!host) return;
+    clear(host);
+    if (state.loading) {
+      snapshotUnavailable(host, "Загрузка снимка входа…");
+      return;
+    }
+    if (state.snapshotError) {
+      note(host, "Снимок недоступен: " + state.snapshotError, "ka-content-warning");
+      return;
+    }
+    if (!state.snapshot) {
+      snapshotUnavailable(
+        host,
+        "Снимок входа не создан. Состав строк и master ID неизвестен до фиксации."
+      );
+      return;
+    }
+    if (state.snapshot.status === "BLOCKED_NO_SEMANTICS") {
+      note(
+        host,
+        "Снимок не создан: у страницы нет назначенной семантики. Добавьте results-группу.",
+        "ka-content-warning"
+      );
+      return;
+    }
+    if (state.snapshot.status !== "ready") {
+      note(host, "Состояние входа: " + state.snapshot.status, "ka-content-warning");
+      return;
+    }
+    var rows = state.snapshot.rows || [];
+    note(
+      host,
+      "Снимок " + state.snapshot.inputSnapshotId + " · строк: " + rows.length
+        + " · master ID: " + (state.snapshot.masterPhraseIds || []).length
+        + " · engine: " + state.snapshot.engine + " · глубина: " + state.snapshot.depth,
+      "ka-hint"
+    );
+    var groups = state.snapshot.groups || [];
+    var namespace = elem("div", "ka-content-chips");
+    if (!groups.length) {
+      namespace.appendChild(elem("span", "ka-content-chip", "Только явные строки"));
+    } else {
+      groups.forEach(function (group) {
+        namespace.appendChild(elem(
+          "span",
+          "ka-content-chip",
+          groupName(group.groupId) + " · tab " + group.tabId
+        ));
+      });
+    }
+    host.appendChild(namespace);
+    if (!rows.length) {
+      snapshotUnavailable(host, "В назначенной семантике нет строк.");
+      return;
+    }
+    var wrap = elem("div", "ka-content-table-wrap");
+    var table = elem("table", "ka-content-table");
+    var head = elem("thead");
+    var headRow = elem("tr");
+    ["Группа / namespace", "Row ID", "Master phrase ID", "Текст строки", "Tab"]
+      .forEach(function (title) { headRow.appendChild(elem("th", "", title)); });
+    head.appendChild(headRow);
+    table.appendChild(head);
+    var body = elem("tbody");
+    rows.forEach(function (row) {
+      var tr = elem("tr");
+      tr.appendChild(elem("td", "", groupName(row.groupId)));
+      tr.appendChild(elem("td", "mono", row.rowId));
+      tr.appendChild(elem("td", "mono", row.phraseId));
+      var textCell = elem("td", "");
+      textCell.appendChild(elem("span", "", fmt(row.text)));
+      if (row.masterText && row.masterText !== row.text) {
+        textCell.appendChild(elem("span", "ka-content-override", "master: " + row.masterText));
+      }
+      tr.appendChild(textCell);
+      tr.appendChild(elem("td", "", row.tab + " / " + row.tabId));
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+    wrap.appendChild(table);
+    host.appendChild(wrap);
+  }
+
+  function renderReferences() {
+    var host = qs("[data-content-references]");
+    if (!host) return;
+    clear(host);
+    if (state.loading) {
+      snapshotUnavailable(host, "Загрузка кандидатов…");
+      return;
+    }
+    if (state.snapshotError) {
+      note(host, "Кандидаты недоступны: " + state.snapshotError, "ka-content-warning");
+      return;
+    }
+    if (!state.snapshot) {
+      snapshotUnavailable(host, "Кандидаты не загружены: снимок входа не создан.");
+      return;
+    }
+    if (state.snapshot.status === "BLOCKED_NO_SEMANTICS") {
+      snapshotUnavailable(host, "Кандидаты не определены: нет назначенной семантики.");
+      return;
+    }
+    if (state.snapshot.status !== "ready") {
+      note(host, "Состояние входа: " + state.snapshot.status, "ka-content-warning");
+      return;
+    }
+    var candidates = state.snapshot.candidates || [];
+    var requested = Number(state.snapshot.referencesRequested || 10);
+    note(
+      host,
+      "N = " + requested + " · сохранённых кандидатов: " + candidates.length
+        + " · engine: " + state.snapshot.engine + " · глубина: " + state.snapshot.depth
+        + " · Disabled=0",
+      "ka-hint"
+    );
+    if (!candidates.length) {
+      snapshotUnavailable(
+        host,
+        "В сохранённой выдаче нет подходящих URL для этого входа."
+      );
+      return;
+    }
+    var selected = candidates.slice(0, requested);
+    var wrap = elem("div", "ka-content-table-wrap");
+    var table = elem("table", "ka-content-table");
+    var head = elem("thead");
+    var headRow = elem("tr");
+    ["#", "URL", "Фраз", "Входов", "Лучшая", "Средняя"]
+      .forEach(function (title) { headRow.appendChild(elem("th", "", title)); });
+    head.appendChild(headRow);
+    table.appendChild(head);
+    var body = elem("tbody");
+    selected.forEach(function (row, index) {
+      var tr = elem("tr");
+      tr.appendChild(elem("td", "mono", index + 1));
+      tr.appendChild(elem("td", "ka-content-url", row.url));
+      tr.appendChild(elem("td", "", row.phrases));
+      tr.appendChild(elem("td", "", row.cnt));
+      tr.appendChild(elem("td", "", row.npp));
+      tr.appendChild(elem("td", "", row.avg_position));
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+    wrap.appendChild(table);
+    host.appendChild(wrap);
+    if (candidates.length > requested) {
+      note(
+        host,
+        "Показаны первые " + requested + " из " + candidates.length
+          + "; остальные остаются в неизменном снимке кандидатов.",
+        "ka-hint"
+      );
+    }
+  }
+
+  function renderBrief() {
+    var host = qs("[data-content-brief]");
+    if (!host) return;
+    clear(host);
+    if (!state.page) {
+      note(host, "Страница не выбрана.");
+      return;
+    }
+    note(
+      host,
+      "Бриф и черновик не созданы. Этот срез фиксирует вход и референсы; "
+        + "захват тел, чтение и авторский бриф ещё не выполнялись.",
+      "ka-hint"
+    );
+  }
+
+  function renderHistory() {
+    var host = qs("[data-content-history]");
+    if (!host) return;
+    clear(host);
+    if (!state.page) {
+      note(host, "Страница не выбрана.");
+      return;
+    }
+    var latest = state.snapshot && state.snapshot.inputSnapshotId
+      ? state.snapshot
+      : state.page.latestSnapshot;
+    if (!latest) {
+      note(host, "Событий нет: вход ещё не фиксировался.");
+      return;
+    }
+    var wrap = elem("div", "ka-content-table-wrap");
+    var table = elem("table", "ka-content-table");
+    var head = elem("thead");
+    var headRow = elem("tr");
+    ["Событие", "Когда", "Снимок", "Строк", "Кандидатов"]
+      .forEach(function (title) { headRow.appendChild(elem("th", "", title)); });
+    head.appendChild(headRow);
+    table.appendChild(head);
+    var body = elem("tbody");
+    var tr = elem("tr");
+    var rowCount = latest.rowCount !== undefined
+      ? latest.rowCount
+      : (latest.rows ? latest.rows.length : "—");
+    var candidateCount = latest.candidateCount !== undefined
+      ? latest.candidateCount
+      : (latest.candidates ? latest.candidates.length : "—");
+    tr.appendChild(elem("td", "", "input snapshot"));
+    tr.appendChild(elem("td", "", latest.createdAt || "—"));
+    tr.appendChild(elem("td", "mono", latest.inputSnapshotId || "—"));
+    tr.appendChild(elem("td", "", fmt(rowCount)));
+    tr.appendChild(elem("td", "", fmt(candidateCount)));
+    body.appendChild(tr);
+    table.appendChild(body);
+    wrap.appendChild(table);
+    host.appendChild(wrap);
+  }
+
+  function showCreateForm(show) {
+    var form = qs("[data-content-create]");
+    if (!form) return;
+    form.hidden = !show;
+    if (show) {
+      var title = qs('[data-content-create] [name="title"]');
+      if (title) title.focus();
+    }
+  }
+
+  async function loadNativePreview() {
+    var host = qs("[data-content-migration-result]");
+    if (!host) return;
+    clear(host);
+    note(host, "Загрузка native-связей…");
+    try {
+      var data = await api("/api/content/migration/preview");
+      clear(host);
+      note(
+        host,
+        "Связей: " + data.associationCount + " · без URL: " + data.missingUrlCount
+          + " · nativeRevision: null · только просмотр",
+        "ka-hint"
+      );
+      var rows = data.associations || [];
+      if (!rows.length) {
+        note(host, "В проекте нет ResTable.idUrlSite-связей с непустым URL.");
+        return;
+      }
+      var wrap = elem("div", "ka-content-table-wrap");
+      var table = elem("table", "ka-content-table");
+      var head = elem("thead");
+      var headRow = elem("tr");
+      ["Row ID", "Область", "Название", "Tab", "URL", "Совпадение"]
+        .forEach(function (title) { headRow.appendChild(elem("th", "", title)); });
+      head.appendChild(headRow);
+      table.appendChild(head);
+      var body = elem("tbody");
+      rows.forEach(function (row) {
+        var tr = elem("tr");
+        tr.appendChild(elem("td", "mono", row.rowId));
+        tr.appendChild(elem("td", "", row.scope === "group" ? "группа" : "строка"));
+        tr.appendChild(elem("td", "", row.label));
+        tr.appendChild(elem("td", "", row.pane + " / " + row.tabId));
+        tr.appendChild(elem("td", "ka-content-url", row.url));
+        tr.appendChild(elem(
+          "td",
+          "",
+          row.issue ? row.issue : ((row.matchingPageIds || []).length
+            ? "совпадает страниц: " + row.matchingPageIds.length
+            : "—")
+        ));
+        body.appendChild(tr);
+      });
+      table.appendChild(body);
+      wrap.appendChild(table);
+      host.appendChild(wrap);
+    } catch (err) {
+      clear(host);
+      note(host, "Предпросмотр недоступен: " + err.message, "ka-content-warning");
+    }
+  }
+
+  function toggleMigrationPreview() {
+    var panel = qs("[data-content-migration-panel]");
+    if (!panel) return;
+    var show = panel.hidden;
+    panel.hidden = !show;
+    if (show) loadNativePreview();
+  }
+
+  async function createPage() {
+    if (readonly || state.busy) return;
+    setCreateError("");
+    var values = {
+      title: qs('[data-content-create] [name="title"]').value.trim(),
+      target_url: qs('[data-content-create] [name="target_url"]').value.trim(),
+      language: qs('[data-content-create] [name="language"]').value.trim(),
+      page_type: qs('[data-content-create] [name="page_type"]').value
+    };
+    if (!values.title || !values.target_url || !values.language) {
+      setCreateError("Заполните название, URL и язык.");
+      return;
+    }
+    state.busy = true;
+    var button = qs("[data-content-create-run]");
+    if (button) button.disabled = true;
+    try {
+      var result = await api("/api/content/pages", {
+        method: "POST",
+        body: formData(values)
+      });
+      qs('[data-content-create] [name="title"]').value = "";
+      qs('[data-content-create] [name="target_url"]').value = "";
+      showCreateForm(false);
+      setStatus("Страница добавлена: " + result.page.workingTitle);
+      await loadPages(result.page.pageId);
+    } catch (err) {
+      setCreateError(err.message);
+    } finally {
+      state.busy = false;
+      if (button) button.disabled = false;
+      renderPage();
+    }
+  }
+
+  async function assignGroup() {
+    if (readonly || state.busy || !state.page) return;
+    var select = qs("[data-content-group-select]");
+    var groupId = select ? select.value : "";
+    if (!groupId) {
+      setDetailError("Выберите results-группу.");
+      return;
+    }
+    setDetailError("");
+    state.busy = true;
+    renderPage();
+    var pageId = state.page.pageId;
+    try {
+      await api(
+        "/api/content/pages/" + encodeURIComponent(pageId) + "/assignments",
+        {
+          method: "POST",
+          body: formData({
+            group_id: groupId,
+            tab_id: state.resultsTabId === null ? "" : state.resultsTabId
+          })
+        }
+      );
+      setStatus("Группа добавлена в семантику страницы");
+      await loadPages(pageId);
+    } catch (err) {
+      setDetailError(err.message);
+    } finally {
+      state.busy = false;
+      renderPage();
+    }
+  }
+
+  async function buildSnapshot() {
+    if (readonly || state.busy || !state.page) return;
+    var engine = qs("[data-content-engine]").value;
+    var depth = Number(qs("[data-content-depth]").value);
+    var references = Number(qs("[data-content-n]").value);
+    if (!depth || depth < 1) {
+      setDetailError("Глубина SERP должна быть положительной.");
+      return;
+    }
+    if (!(references >= 5 && references <= 15)) {
+      setDetailError("N должно быть от 5 до 15.");
+      return;
+    }
+    setDetailError("");
+    state.busy = true;
+    renderPage();
+    var pageId = state.page.pageId;
+    try {
+      var built = await api(
+        "/api/content/pages/" + encodeURIComponent(pageId) + "/snapshot",
+        {
+          method: "POST",
+          body: formData({
+            engine: engine,
+            depth: String(depth),
+            references: String(references)
+          })
+        }
+      );
+      await loadPages(pageId);
+      if (!state.page || state.page.pageId !== pageId) return;
+      state.snapshot = built;
+      renderPage();
+      if (built.status === "BLOCKED_NO_SEMANTICS") {
+        setStatus("Вход не зафиксирован: нет назначенной семантики.", true);
+      } else {
+        setStatus("Вход зафиксирован: " + built.inputSnapshotId);
+      }
+    } catch (err) {
+      setDetailError(err.message);
+      setStatus("Ошибка фиксации входа: " + err.message, true);
+    } finally {
+      state.busy = false;
+      renderPage();
+    }
+  }
+
+  function setTab(tab) {
+    state.tab = tab;
+    renderTabs();
+  }
+
+  function openDialog() {
+    KA.openModal("content-pages");
+    state.tab = "semantics";
+    setCreateError("");
+    setDetailError("");
+    renderTabs();
+    loadPages(state.page ? state.page.pageId : "");
+  }
+
+  function bind() {
+    qsa("[data-content-new-toggle]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        if (readonly) return;
+        var form = qs("[data-content-create]");
+        showCreateForm(!!(form && form.hidden));
+      });
+    });
+    qsa("[data-content-create-cancel]").forEach(function (button) {
+      button.addEventListener("click", function () { showCreateForm(false); });
+    });
+    var createButton = qs("[data-content-create-run]");
+    if (createButton) createButton.addEventListener("click", createPage);
+    var refresh = qs("[data-content-refresh]");
+    if (refresh) {
+      refresh.addEventListener("click", function () {
+        loadPages(state.page ? state.page.pageId : "");
+      });
+    }
+    var migration = qs("[data-content-migration]");
+    if (migration) migration.addEventListener("click", toggleMigrationPreview);
+    var migrationClose = qs("[data-content-migration-close]");
+    if (migrationClose) {
+      migrationClose.addEventListener("click", function () {
+        var panel = qs("[data-content-migration-panel]");
+        if (panel) panel.hidden = true;
+      });
+    }
+    var pageSelect = qs("[data-content-page-select]");
+    if (pageSelect) {
+      pageSelect.addEventListener("change", function () {
+        setDetailError("");
+        loadPage(pageSelect.value);
+      });
+    }
+    qsa("[data-content-tab]").forEach(function (button) {
+      button.addEventListener("click", function () { setTab(button.dataset.contentTab); });
+    });
+    var assignButton = qs("[data-content-assign-run]");
+    if (assignButton) assignButton.addEventListener("click", assignGroup);
+    var snapshotButton = qs("[data-content-snapshot]");
+    if (snapshotButton) snapshotButton.addEventListener("click", buildSnapshot);
+    var assign = qs("[data-content-assign]");
+    if (assign) assign.hidden = true;
+  }
+
+  KA.registerAction("content-pages", openDialog);
+  bind();
+})();

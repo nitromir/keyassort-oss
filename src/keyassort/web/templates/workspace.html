@@ -243,6 +243,15 @@
     </div>
     <div class="ka-ribbon-group">
       <div class="ka-ribbon-buttons">
+        <button type="button" class="ka-ribbon-btn" data-action="content-pages">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h10l4 4v14H5z"/><path d="M9 8h6M9 12h6M9 16h4"/></svg>
+          <span>Страницы и референсы</span>
+        </button>
+      </div>
+      <div class="ka-ribbon-label">Контент</div>
+    </div>
+    <div class="ka-ribbon-group">
+      <div class="ka-ribbon-buttons">
         <button type="button" class="ka-ribbon-btn" data-action="find-replace">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M4 18h10M17 4v16"/><circle cx="9" cy="14" r="3"/></svg>
           <span>Найти/Заменить</span>
@@ -1824,6 +1833,108 @@
     </div>
   </div>
 
+  <div class="ka-overlay" data-modal="content-pages" hidden>
+    <div class="ka-dialog ka-dialog-wide ka-dialog-content" role="dialog" aria-modal="true" aria-labelledby="ka-content-title">
+      <div class="ka-dialog-head"><span id="ka-content-title">Страницы и референсы</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <div class="ka-content-toolbar">
+          <label class="ka-content-page-pick">
+            <span>Целевая страница</span>
+            <select data-content-page-select></select>
+          </label>
+          <button type="button" class="ka-btn" data-content-new-toggle>Новая страница</button>
+          <button type="button" class="ka-btn" data-content-refresh>Обновить реестр</button>
+          <button type="button" class="ka-btn" data-content-migration>Миграция native URL</button>
+          <span class="ka-hint" data-content-registry-status></span>
+        </div>
+
+        <div class="ka-content-create" data-content-create hidden>
+          <div class="ka-content-create-grid">
+            <label>Название<input type="text" name="title" maxlength="200" placeholder="CRM для агентства"></label>
+            <label>Целевой URL<input type="text" name="target_url" maxlength="2000" placeholder="https://example.com/blog/crm"></label>
+            <label>Язык<input type="text" name="language" maxlength="10" value="en"></label>
+            <label>Тип страницы
+              <select name="page_type">
+                <option value="editorial-article">Статья</option>
+                <option value="product-landing">Продуктовый лендинг</option>
+                <option value="comparison">Сравнение</option>
+                <option value="category">Категория</option>
+                <option value="other">Другое</option>
+              </select>
+            </label>
+          </div>
+          <div class="ka-content-create-foot">
+            <button type="button" class="ka-btn ka-btn-primary" data-content-create-run>Создать страницу</button>
+            <button type="button" class="ka-btn" data-content-create-cancel>Отмена</button>
+            <span class="ka-content-error-text" data-content-create-error hidden></span>
+          </div>
+        </div>
+
+        <div class="ka-content-migration" data-content-migration-panel hidden>
+          <div class="ka-content-migration-head">
+            <strong>Предпросмотр миграции native target URL</strong>
+            <button type="button" class="ka-icon-btn" data-content-migration-close>×</button>
+          </div>
+          <p class="ka-hint">Только чтение: ResTable.idUrlSite и UrlsAll.url. Комментарии, P_S5 и relevant-page не считаются владением. Запись в .kap и реестр не выполняется.</p>
+          <div data-content-migration-result></div>
+        </div>
+
+        <p class="ka-content-error-text" data-content-error hidden></p>
+
+        <div class="ka-content-empty" data-content-empty hidden>
+          <p>План страниц пуст.</p>
+          <p class="ka-hint">Создайте целевую страницу и назначьте ей results-группы из текущего проекта. Реестр хранится рядом с .kap и не входит в Save As.</p>
+        </div>
+
+        <div class="ka-content-card" data-content-card hidden>
+          <div class="ka-content-meta" data-content-meta></div>
+          <div class="ka-content-tabs" role="tablist">
+            <button type="button" role="tab" data-content-tab="semantics">Семантика</button>
+            <button type="button" role="tab" data-content-tab="references">Референсы</button>
+            <button type="button" role="tab" data-content-tab="brief">Бриф и черновик</button>
+            <button type="button" role="tab" data-content-tab="history">История</button>
+          </div>
+          <section data-content-panel="semantics">
+            <div class="ka-content-assign" data-content-assign hidden>
+              <label>Добавить results-группу
+                <select data-content-group-select></select>
+              </label>
+              <button type="button" class="ka-btn" data-content-assign-run>Добавить</button>
+            </div>
+            <div data-content-semantics></div>
+          </section>
+          <section data-content-panel="references" hidden>
+            <div data-content-references></div>
+          </section>
+          <section data-content-panel="brief" hidden>
+            <div data-content-brief></div>
+          </section>
+          <section data-content-panel="history" hidden>
+            <div data-content-history></div>
+          </section>
+        </div>
+      </div>
+      <div class="ka-dialog-foot ka-content-foot">
+        <div class="ka-content-snap-controls">
+          <label>Движок
+            <select data-content-engine>
+              <option value="google">Google</option>
+              <option value="yandex">Яндекс</option>
+            </select>
+          </label>
+          <label>Глубина SERP
+            <input type="number" min="1" max="100" value="20" data-content-depth>
+          </label>
+          <label>N
+            <input type="number" min="5" max="15" value="10" data-content-n>
+          </label>
+        </div>
+        <button type="button" class="ka-btn ka-btn-primary" data-content-snapshot disabled>Зафиксировать вход</button>
+        <button type="button" class="ka-btn" data-close>Закрыть</button>
+      </div>
+    </div>
+  </div>
+
   <div class="ka-overlay" data-modal="log" hidden>
     <div class="ka-dialog ka-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="ka-log-title">
       <div class="ka-dialog-head"><span id="ka-log-title">Лог</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
@@ -1872,4 +1983,5 @@
 <script src="/static/workspace-tools.js?v={{ asset_version }}" defer></script>
 <script src="/static/workspace-import.js?v={{ asset_version }}" defer></script>
 <script src="/static/workspace-find.js?v={{ asset_version }}" defer></script>
+<script src="/static/content.js?v={{ asset_version }}" defer></script>
 {% endblock %}

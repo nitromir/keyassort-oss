@@ -52,6 +52,7 @@ from keyassort.collect import (
     CollectionWriter,
     XmlRiverCollector,
 )
+from keyassort.content import ContentError, ContentService
 from keyassort.kap import KapProject
 from keyassort.niche import NicheAnalysis
 from keyassort.positions import PositionColumn, PositionStore
@@ -145,6 +146,7 @@ class WebError(Exception):
 # deliberately defensive: the UI must degrade to a readable message, never to
 # an unhandled 500.
 _CORE_ERRORS: tuple[type[BaseException], ...] = (
+    ContentError,
     sqlite3.Error,
     OSError,
     ValueError,
@@ -2751,6 +2753,7 @@ def create_app(
             (STATIC_DIR / "workspace.js").stat().st_mtime,
             (STATIC_DIR / "workspace-tools.js").stat().st_mtime,
             (STATIC_DIR / "workspace-import.js").stat().st_mtime,
+            (STATIC_DIR / "content.js").stat().st_mtime,
         )
         app.state.asset_version = str(int(asset_mtime))
     except OSError:
@@ -3091,6 +3094,111 @@ def create_app(
             "filtered": matcher is not None,
             "position_dates": position_dates,
         }
+
+    # -- content sidecar (planned pages, assignments, snapshots) -------------
+
+    @app.get("/api/content/migration/preview")
+    def content_migration_preview(request: Request):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(ContentService(project).preview_native_targets)
+
+    @app.get("/api/content/pages")
+    def content_pages(request: Request):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(ContentService(project).list_pages)
+
+    @app.get("/api/content/pages/{page_id}")
+    def content_page(request: Request, page_id: str):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(ContentService(project).get_page, page_id)
+
+    @app.post("/api/content/pages", dependencies=writable)
+    def content_page_create(
+        request: Request,
+        title: str = Form(""),
+        target_url: str = Form(""),
+        language: str = Form(""),
+        page_type: str = Form("editorial-article"),
+    ):
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            page = _call(
+                ContentService(project).create_page,
+                title=title,
+                target_url=target_url,
+                language=language,
+                page_type=page_type,
+            )
+            registry = ContentService(project).list_pages()
+        return {
+            "ok": True,
+            "page": page,
+            "registryRevision": registry["registryRevision"],
+        }
+
+    @app.post("/api/content/pages/{page_id}/assignments", dependencies=writable)
+    def content_assign(
+        request: Request,
+        page_id: str,
+        group_id: int | None = Form(None),
+        row_ids: str = Form(""),
+        tab_id: int | None = Form(None),
+        reason: str = Form(""),
+    ):
+        rows = [
+            int(value)
+            for value in re.split(r"[,;\s]+", row_ids.strip())
+            if value.isdigit()
+        ]
+        if group_id is None and not rows:
+            raise WebError("Укажите results-группу или строки", 400)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            service = ContentService(project)
+            if group_id is not None:
+                page = _call(
+                    service.assign_group, page_id, group_id, tab_id=tab_id
+                )
+            else:
+                page = _call(
+                    service.assign_rows, page_id, rows, reason=reason
+                )
+            registry = service.list_pages()
+        return {
+            "ok": True,
+            "page": page,
+            "registryRevision": registry["registryRevision"],
+        }
+
+    @app.post("/api/content/pages/{page_id}/snapshot", dependencies=writable)
+    def content_snapshot_build(
+        request: Request,
+        page_id: str,
+        engine: str = Form("google"),
+        depth: int = Form(20),
+        references: int = Form(10),
+    ):
+        if depth <= 0:
+            raise WebError("Глубина SERP должна быть положительной", 400)
+        engine_name = _normalize_engine(engine)
+        with _open(request.app.state.kap_path, readonly=False) as project:
+            snapshot = _call(
+                ContentService(project).build_snapshot,
+                page_id,
+                engine=engine_name,
+                depth=depth,
+                references=references,
+            )
+        return snapshot
+
+    @app.get("/api/content/pages/{page_id}/snapshot")
+    def content_snapshot_latest(request: Request, page_id: str):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            snapshot = _call(ContentService(project).latest_snapshot, page_id)
+        return snapshot or {"status": "NO_SNAPSHOT", "pageId": page_id}
+
+    @app.get("/api/content/snapshots/{snapshot_id}")
+    def content_snapshot(request: Request, snapshot_id: str):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(ContentService(project).read_snapshot, snapshot_id)
 
     @app.get("/api/workspace/phrases")
     def workspace_phrases(

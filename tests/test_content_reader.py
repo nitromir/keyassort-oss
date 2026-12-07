@@ -1,0 +1,167 @@
+"""Reader provider and immutable source store contracts."""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+from pathlib import Path
+
+import pytest
+
+from keyassort.content_reader import (
+    JinaReaderProvider,
+    ReaderUrlError,
+    validate_source_url,
+)
+from keyassort.content_sources import SourceError, SourceStore
+
+
+def _public_dns(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "keyassort.content_reader.socket.getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+
+
+class _Response:
+    def __init__(self, payload: dict, status: int = 200):
+        self.status = status
+        self.headers = {"Content-Type": "application/json"}
+        self._body = json.dumps(payload).encode("utf-8")
+
+    def read(self, limit: int) -> bytes:
+        return self._body[:limit]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args) -> None:
+        return None
+
+
+def test_source_store_is_content_addressed_and_chunked(tmp_path: Path) -> None:
+    store = SourceStore(tmp_path / "sample.kap")
+    text = "A" * 700 + "B" * 700
+    result = {
+        "status": "ok",
+        "title": "Title",
+        "text": text,
+        "raw_text": json.dumps({"content": text}),
+        "truncated": False,
+        "httpStatus": 200,
+        "contentType": "text/markdown",
+        "usage": {"tokens": 4},
+    }
+    first = store.save_capture(
+        project_id="p" * 32,
+        page_id="a" * 32,
+        task_id="t" * 32,
+        attempt_id="b" * 32,
+        input_snapshot_id="s" * 32,
+        requested_url="https://example.com/a",
+        provider="fake",
+        result=result,
+    )
+    again = store.save_capture(
+        project_id="p" * 32,
+        page_id="a" * 32,
+        task_id="t" * 32,
+        attempt_id="c" * 32,
+        input_snapshot_id="s" * 32,
+        requested_url="https://example.com/a",
+        provider="fake",
+        result=result,
+    )
+    assert first["sourceVersionId"] == again["sourceVersionId"]
+    assert again["attemptId"] == "b" * 32
+    assert first["language"] is None
+    assert first["rawBytes"] > first["cleanBytes"]
+
+    chunk = store.read_chunk(first["sourceVersionId"], offset=0, limit=500)
+    assert len(chunk["content"]) == 500
+    assert chunk["nextOffset"] == 500
+    assert chunk["done"] is False
+    rest = store.read_chunk(
+        first["sourceVersionId"], offset=chunk["nextOffset"], limit=500
+    )
+    assert rest["content"] == "A" * 200 + "B" * 300
+    assert rest["done"] is False
+    with pytest.raises(SourceError, match="invalid source"):
+        store.read_chunk("../../meta")
+
+
+def test_jina_success_keeps_raw_and_clean(monkeypatch) -> None:
+    _public_dns(monkeypatch)
+    payload = {
+        "code": 200,
+        "status": 20000,
+        "data": {
+            "title": "Example",
+            "url": "https://example.com/",
+            "finalUrl": "https://example.com/",
+            "content": "# Example\n\nBody",
+            "httpStatus": 200,
+            "usage": {"tokens": 12},
+        },
+    }
+    monkeypatch.setattr(
+        "keyassort.content_reader.urllib.request.urlopen",
+        lambda request, timeout: _Response(payload),
+    )
+    provider = JinaReaderProvider("test-key", timeout=5)
+    result = provider.capture("https://example.com/")
+    assert result["status"] == "ok"
+    assert result["kind"] is None
+    assert result["title"] == "Example"
+    assert result["text"].startswith("# Example")
+    assert json.loads(result["raw_text"])["data"]["title"] == "Example"
+    assert result["httpStatus"] == 200
+    assert result["usage"] == {"tokens": 12}
+    assert result["finalUrl"] == "https://example.com/"
+    assert "test-key" not in json.dumps(result)
+
+
+def test_jina_denied_and_timeout_are_distinct(monkeypatch) -> None:
+    _public_dns(monkeypatch)
+    error = urllib.error.HTTPError(
+        "https://r.jina.ai/https://example.com/",
+        401,
+        "Unauthorized",
+        {"Content-Type": "application/json"},
+        __import__("io").BytesIO(
+            json.dumps({"message": "Authentication required"}).encode("utf-8")
+        ),
+    )
+
+    def denied(request, timeout):
+        raise error
+
+    monkeypatch.setattr("keyassort.content_reader.urllib.request.urlopen", denied)
+    result = JinaReaderProvider("test-key", timeout=5).capture("https://example.com/")
+    assert result["status"] == "failed"
+    assert result["kind"] == "denied"
+    assert result["httpStatus"] == 401
+
+    def timeout(request, timeout):
+        raise TimeoutError("slow")
+
+    monkeypatch.setattr("keyassort.content_reader.urllib.request.urlopen", timeout)
+    unknown = JinaReaderProvider("test-key", timeout=5).capture("https://example.com/")
+    assert unknown["status"] == "unknown"
+    assert unknown["kind"] == "timeout_unknown"
+
+
+def test_reader_rejects_local_and_private_urls(monkeypatch) -> None:
+    _public_dns(monkeypatch)
+    for url in (
+        "http://127.0.0.1/x",
+        "http://localhost/x",
+        "http://10.0.0.5/x",
+        "file:///etc/passwd",
+        "https://user:pass@example.com/x",
+    ):
+        with pytest.raises(ReaderUrlError):
+            validate_source_url(url)
+    assert validate_source_url("https://example.com/a#frag") == (
+        "https://example.com/a"
+    )

@@ -53,6 +53,7 @@ from keyassort.collect import (
     XmlRiverCollector,
 )
 from keyassort.content import ContentError, ContentService
+from keyassort.content_sources import SourceStore
 from keyassort.content_tasks import TaskService, TaskWorker
 from keyassort.kap import KapProject
 from keyassort.niche import NicheAnalysis
@@ -3218,6 +3219,43 @@ def create_app(
         with _open(request.app.state.kap_path, readonly=True) as project:
             return _call(
                 TaskService(project).list_tasks, page_id.strip() or None
+            )
+
+    @app.get("/api/content/reader/capabilities")
+    def content_reader_capabilities(request: Request):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(TaskService(project).reader_capabilities)
+
+    @app.get("/api/content/sources")
+    def content_sources(
+        request: Request,
+        page_id: str = "",
+        task_id: str = "",
+        limit: int = 50,
+        offset: int = 0,
+    ):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(
+                SourceStore(project.path).list_sources,
+                page_id=page_id.strip(),
+                task_id=task_id.strip(),
+                limit=limit,
+                offset=offset,
+            )
+
+    @app.get("/api/content/sources/{source_id}")
+    def content_source(
+        request: Request,
+        source_id: str,
+        offset: int = 0,
+        limit: int = 4000,
+    ):
+        with _open(request.app.state.kap_path, readonly=True) as project:
+            return _call(
+                SourceStore(project.path).read_chunk,
+                source_id,
+                offset=offset,
+                limit=limit,
             )
 
     @app.get("/api/content/tasks/{task_id}")

@@ -14,6 +14,7 @@ pytest.importorskip("fastapi.testclient", reason="fastapi test client is require
 from fastapi.testclient import TestClient  # noqa: E402
 
 from keyassort.content import ContentService  # noqa: E402
+from keyassort.content_sources import SourceStore  # noqa: E402
 from keyassort.content_tasks import (  # noqa: E402
     FakeReaderProvider,
     TaskError,
@@ -109,6 +110,25 @@ def test_list_tasks_without_registry_is_empty(kap_path: Path) -> None:
     assert payload["active"] == 0
 
 
+def test_prepare_reports_jina_capability_without_calling(
+    project: KapProject, monkeypatch
+) -> None:
+    monkeypatch.setenv("JINA_API_KEY", "test-key")
+    page_id = _page_with_candidates(project, "https://example.com/jina-plan")
+    service = TaskService(project)
+    prepared = service.prepare(page_id, provider="jina")
+    assert prepared["canStart"] is True
+    assert prepared["capabilities"]["network"] is True
+    assert prepared["capabilities"]["paidRequests"] == 5
+    assert prepared["plan"]["provider"] == "jina"
+    capabilities = service.reader_capabilities()
+    jina = next(
+        provider for provider in capabilities["providers"] if provider["name"] == "jina"
+    )
+    assert jina["available"] is True
+    assert jina["paid"] is True
+
+
 def test_fake_worker_completes_references_goal(project: KapProject) -> None:
     page_id = _page_with_candidates(project, "https://example.com/task-page")
     service = TaskService(project)
@@ -145,10 +165,22 @@ def test_fake_worker_completes_references_goal(project: KapProject) -> None:
         "selected": 5,
         "reserved": 5,
         "captured": 5,
+        "partial": 0,
+        "failed": 0,
+        "unknown": 0,
+        "saved": 5,
         "inFlight": 0,
         "remaining": 0,
     }
     assert [item["url"] for item in final["captures"]] == plan["selectedUrls"]
+    assert all(item["sourceVersionId"] for item in final["captures"])
+    source = SourceStore(project.path).read_chunk(
+        final["captures"][0]["sourceVersionId"]
+    )
+    assert "Fake retained body" in source["content"]
+    assert source["meta"]["taskId"] == first["taskId"]
+    assert source["meta"]["language"] is None
+    assert source["meta"]["provider"] == "fake"
 
     events = service.read_events(first["taskId"])
     sequences = [event["sequence"] for event in events["events"]]
@@ -310,7 +342,10 @@ def test_start_rejects_a_different_plan_while_nonterminal(
     assert service.get_task(task["taskId"])["state"] == "queued"
 
 
-def test_task_http_routes_and_worker(kap_path: Path, tmp_path: Path) -> None:
+def test_task_http_routes_and_worker(
+    kap_path: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("JINA_API_KEY", raising=False)
     with KapProject(kap_path) as project:
         page_id = _page_with_candidates(project, "https://example.com/api-task-page")
     settings = tmp_path / "SettingsDB.db"
@@ -340,3 +375,32 @@ def test_task_http_routes_and_worker(kap_path: Path, tmp_path: Path) -> None:
         events = client.get(f"/api/content/tasks/{task_id}/events").json()
         assert events["events"][0]["type"] == "task_queued"
         assert events["events"][-1]["type"] == "task_succeeded"
+
+        source_id = item["captures"][0]["sourceVersionId"]
+        assert source_id
+        sources = client.get("/api/content/sources", params={"task_id": task_id}).json()
+        assert sources["total"] == 5
+        chunk = client.get(f"/api/content/sources/{source_id}").json()
+        assert "Fake retained body" in chunk["content"]
+        assert chunk["meta"]["taskId"] == task_id
+        assert chunk["done"] is True
+
+        capabilities = client.get("/api/content/reader/capabilities").json()
+        fake = next(
+            provider
+            for provider in capabilities["providers"]
+            if provider["name"] == "fake"
+        )
+        jina = next(
+            provider
+            for provider in capabilities["providers"]
+            if provider["name"] == "jina"
+        )
+        assert fake["available"] is True
+        assert jina["available"] is False
+        blocked = client.post(
+            "/api/content/tasks/prepare",
+            data={"page_id": page_id, "provider": "jina"},
+        ).json()
+        assert blocked["canStart"] is False
+        assert "not configured" in blocked["blockedReason"]

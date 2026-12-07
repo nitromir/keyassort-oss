@@ -22,6 +22,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .content import ContentError, ContentService
+from .content_reader import JinaReaderProvider, ReaderConfigError
+from .content_sources import SourceError, SourceStore
 
 __all__ = [
     "FakeReaderProvider",
@@ -33,7 +35,7 @@ __all__ = [
 
 TASK_SCHEMA_VERSION = 1
 SUPPORTED_GOALS = ("references",)
-SUPPORTED_PROVIDERS = ("fake",)
+SUPPORTED_PROVIDERS = ("fake", "jina")
 TERMINAL_STATES = ("succeeded", "failed", "cancelled", "stale")
 NONTERMINAL_STATES = (
     "queued",
@@ -140,8 +142,14 @@ class FakeReaderProvider:
             "status": "ok",
             "title": title,
             "text": text,
+            "raw_text": text,
             "truncated": False,
             "contentType": "text/plain",
+            "httpStatus": 200,
+            "finalUrl": url,
+            "usage": None,
+            "kind": None,
+            "error": None,
         }
 
 
@@ -259,17 +267,27 @@ class TaskService:
     def _summary(task: dict[str, Any]) -> dict[str, Any]:
         plan = task.get("plan") or {}
         attempts = task.get("attempts") or []
-        captured = [
+        captures = [
             {
                 "url": item.get("sourceUrl"),
+                "status": item.get("status"),
+                "sourceVersionId": (item.get("result") or {}).get("sourceVersionId"),
                 "title": (item.get("result") or {}).get("title"),
                 "bytes": (item.get("result") or {}).get("bytes"),
                 "truncated": bool((item.get("result") or {}).get("truncated")),
+                "httpStatus": (item.get("result") or {}).get("httpStatus"),
+                "errorKind": (item.get("result") or {}).get("errorKind"),
+                "error": (item.get("result") or {}).get("error"),
             }
             for item in attempts
-            if item.get("status") == "captured"
+            if (item.get("result") or {}).get("sourceVersionId")
         ]
-        in_flight = sum(1 for item in attempts if item.get("status") == "started")
+        statuses = [str(item.get("status") or "") for item in attempts]
+        captured = statuses.count("captured")
+        partial = statuses.count("partial")
+        failed = statuses.count("failed")
+        unknown = statuses.count("unknown")
+        in_flight = statuses.count("started")
         return {
             "taskId": task.get("taskId"),
             "schemaVersion": task.get("schemaVersion"),
@@ -300,14 +318,18 @@ class TaskService:
             "progress": {
                 "selected": len(plan.get("selectedUrls") or []),
                 "reserved": len(attempts),
-                "captured": len(captured),
+                "captured": captured,
+                "partial": partial,
+                "failed": failed,
+                "unknown": unknown,
+                "saved": len(captures),
                 "inFlight": in_flight,
                 "remaining": max(
                     0,
-                    len(plan.get("selectedUrls") or []) - len(captured) - in_flight,
+                    len(plan.get("selectedUrls") or []) - len(attempts),
                 ),
             },
-            "captures": captured,
+            "captures": captures,
             "result": task.get("result"),
             "failureReason": task.get("failureReason"),
             "lease": task.get("lease"),
@@ -347,6 +369,33 @@ class TaskService:
     # ------------------------------------------------------------------
     # prepare / start
     # ------------------------------------------------------------------
+    def reader_capabilities(self) -> dict[str, Any]:
+        jina = JinaReaderProvider.from_env()
+        return {
+            "default": "fake",
+            "providers": [
+                {
+                    "name": "fake",
+                    "available": True,
+                    "network": False,
+                    "paid": False,
+                    "note": "deterministic local bodies for lifecycle tests",
+                },
+                {
+                    "name": "jina",
+                    "available": jina is not None,
+                    "network": True,
+                    "paid": True,
+                    "endpoint": jina.endpoint if jina else None,
+                    "note": (
+                        "authenticated Reader request; token usage is billed by Jina"
+                        if jina
+                        else "JINA_API_KEY is not configured"
+                    ),
+                },
+            ],
+        }
+
     def prepare(
         self,
         page_id: str,
@@ -427,28 +476,31 @@ class TaskService:
             ),
             None,
         )
+        reader_ready = provider == "fake" or JinaReaderProvider.from_env() is not None
+        blocked = None
+        if not reader_ready:
+            blocked = f"{provider} reader is not configured"
+        elif not selected:
+            blocked = "input candidate set is empty"
+        elif active:
+            blocked = "a nonterminal task already exists for this page"
+        capabilities = {
+            "reader": provider,
+            "network": provider == "jina",
+            "executor": False,
+            "paidRequests": len(selected) if provider == "jina" else 0,
+        }
+        if provider == "jina":
+            capabilities["available"] = reader_ready
         return {
             "projectId": project_id,
             "pageId": page_id,
             "goal": goal,
             "provider": provider,
-            "canStart": bool(selected) and active is None,
-            "blockedReason": (
-                "input candidate set is empty"
-                if not selected
-                else (
-                    "a nonterminal task already exists for this page"
-                    if active
-                    else None
-                )
-            ),
+            "canStart": blocked is None,
+            "blockedReason": blocked,
             "existingTaskId": active.get("taskId") if active else None,
-            "capabilities": {
-                "reader": provider,
-                "network": False,
-                "executor": False,
-                "paidRequests": 0,
-            },
+            "capabilities": capabilities,
             "plan": plan,
         }
 
@@ -636,7 +688,9 @@ class TaskWorker:
     ) -> None:
         self.kap_path = Path(kap_path)
         self.tasks_dir = _task_dir(self.kap_path)
+        self.sources = SourceStore(self.kap_path)
         self.provider = provider or FakeReaderProvider()
+        self.jina_provider = None
         self.interval = max(0.05, float(interval))
         self.lease_seconds = max(1.0, float(lease_seconds))
         self.worker_id = uuid.uuid4().hex
@@ -721,6 +775,15 @@ class TaskWorker:
                     None,
                 )
                 if started_attempt is not None:
+                    recovered = self.sources.find_by_attempt(
+                        str(task.get("taskId") or ""),
+                        str(started_attempt.get("attemptId") or ""),
+                    )
+                    if recovered is not None:
+                        self._complete_from_source(task, started_attempt, recovered)
+                        if task.get("state") == "waiting_user":
+                            return
+                        continue
                     self._mark_unknown(task, started_attempt)
                     return
                 if state == "pausing" or task.get("requestedState") == "pause":
@@ -769,13 +832,26 @@ class TaskWorker:
                 attempt_id = attempt["attemptId"]
 
             try:
-                result = self.provider.capture(url)
+                result = self._provider_for(task).capture(url)
+            except ReaderConfigError as exc:
+                result = {
+                    "status": "failed",
+                    "kind": "config_error",
+                    "error": str(exc),
+                    "title": None,
+                    "text": "",
+                    "raw_text": "",
+                    "truncated": False,
+                    "bytes": 0,
+                }
             except Exception as exc:  # provider failure is a known outcome here
                 result = {
                     "status": "failed",
+                    "kind": "provider_exception",
                     "error": f"{exc.__class__.__name__}: {exc}",
                     "title": None,
                     "text": "",
+                    "raw_text": "",
                     "truncated": False,
                     "bytes": 0,
                 }
@@ -794,17 +870,78 @@ class TaskWorker:
                 )
                 if current is None or current.get("status") != "started":
                     return
-                current["status"] = (
-                    "captured" if result.get("status") == "ok" else "failed"
-                )
+                if result.get("status") == "unknown":
+                    current["status"] = "unknown"
+                    current["finishedAt"] = _now()
+                    current["result"] = {
+                        "error": result.get("error") or "delivery is unknown",
+                        "errorKind": result.get("kind") or "timeout_unknown",
+                        "httpStatus": result.get("httpStatus"),
+                        "sourceVersionId": None,
+                    }
+                    task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+                    task["updatedAt"] = _now()
+                    TaskService._append_event(
+                        task,
+                        "capture_unknown",
+                        {
+                            "attemptId": attempt_id,
+                            "url": url,
+                            "reason": current["result"]["error"],
+                        },
+                    )
+                    task["lease"] = None
+                    task["state"] = "waiting_user"
+                    task["phase"] = "capture"
+                    task["failureReason"] = (
+                        "a request was dispatched but its delivery is unknown; "
+                        "retrying could charge it again"
+                    )
+                    self._save(task)
+                    return
+
+                source_meta = None
+                save_error = None
+                clean_text = str(result.get("text") or "")
+                if clean_text.strip():
+                    try:
+                        source_meta = self.sources.save_capture(
+                            project_id=str(task.get("projectId") or ""),
+                            page_id=str(task.get("pageId") or ""),
+                            task_id=str(task.get("taskId") or ""),
+                            attempt_id=attempt_id,
+                            input_snapshot_id=str(
+                                (task.get("plan") or {}).get("inputSnapshotId") or ""
+                            ),
+                            requested_url=url,
+                            provider=str(task.get("provider") or ""),
+                            result=result,
+                        )
+                    except (SourceError, OSError) as exc:
+                        save_error = f"response received but save failed: {exc}"
+                elif result.get("status") in ("ok", "partial"):
+                    save_error = "reader returned no body to save"
+                if source_meta is not None and result.get("status") == "ok":
+                    current["status"] = "captured"
+                elif source_meta is not None and result.get("status") == "partial":
+                    current["status"] = "partial"
+                else:
+                    current["status"] = "failed"
                 current["finishedAt"] = _now()
                 current["result"] = {
                     "title": result.get("title"),
-                    "text": result.get("text") or "",
-                    "bytes": len(str(result.get("text") or "").encode("utf-8")),
+                    "text": clean_text,
+                    "bytes": len(clean_text.encode("utf-8")),
                     "truncated": bool(result.get("truncated")),
                     "contentType": result.get("contentType"),
-                    "error": result.get("error"),
+                    "error": save_error or result.get("error"),
+                    "errorKind": "save_failed" if save_error else result.get("kind"),
+                    "httpStatus": result.get("httpStatus"),
+                    "finalUrl": result.get("finalUrl"),
+                    "usage": result.get("usage"),
+                    "sourceVersionId": (
+                        source_meta.get("sourceVersionId") if source_meta else None
+                    ),
                 }
                 task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
                 task["updatedAt"] = _now()
@@ -818,6 +955,18 @@ class TaskWorker:
                             "title": current["result"].get("title"),
                             "bytes": current["result"]["bytes"],
                             "truncated": current["result"]["truncated"],
+                            "sourceVersionId": current["result"]["sourceVersionId"],
+                        },
+                    )
+                elif current["status"] == "partial":
+                    TaskService._append_event(
+                        task,
+                        "capture_partial",
+                        {
+                            "attemptId": attempt_id,
+                            "url": url,
+                            "reason": current["result"].get("error"),
+                            "sourceVersionId": current["result"]["sourceVersionId"],
                         },
                     )
                 else:
@@ -828,6 +977,9 @@ class TaskWorker:
                             "attemptId": attempt_id,
                             "url": url,
                             "error": current["result"].get("error"),
+                            "errorKind": current["result"].get("errorKind"),
+                            "httpStatus": current["result"].get("httpStatus"),
+                            "sourceVersionId": current["result"]["sourceVersionId"],
                         },
                     )
                 task["lease"] = None
@@ -835,8 +987,9 @@ class TaskWorker:
                 if current["status"] != "captured":
                     task["state"] = "waiting_user"
                     task["phase"] = "capture"
-                    task["failureReason"] = current["result"].get("error") or (
-                        "reader returned a failed response"
+                    task["failureReason"] = (
+                        current["result"].get("error")
+                        or "reader returned a non-ok result"
                     )
                     task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
                     task["updatedAt"] = _now()
@@ -859,6 +1012,18 @@ class TaskWorker:
                 ):
                     self._ack_pause(task)
                     return
+
+    def _provider_for(self, task: dict[str, Any]) -> Any:
+        name = str(task.get("provider") or "")
+        if name == "fake":
+            return self.provider
+        if name == "jina":
+            if self.jina_provider is None:
+                self.jina_provider = JinaReaderProvider.from_env()
+            if self.jina_provider is None:
+                raise ReaderConfigError("JINA_API_KEY is not configured")
+            return self.jina_provider
+        raise TaskError(f"unsupported reader provider: {name}")
 
     def _claim(self, task: dict[str, Any]) -> None:
         task["state"] = "collecting"
@@ -905,6 +1070,52 @@ class TaskWorker:
         task["updatedAt"] = _now()
         task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
         TaskService._append_event(task, "task_cancelled", {"acknowledged": True})
+        self._save(task)
+
+    def _complete_from_source(
+        self,
+        task: dict[str, Any],
+        attempt: dict[str, Any],
+        meta: dict[str, Any],
+    ) -> None:
+        capture_status = str(meta.get("captureStatus") or "failed")
+        status = {"ok": "captured", "partial": "partial"}.get(capture_status, "failed")
+        attempt["status"] = status
+        attempt["finishedAt"] = meta.get("capturedAt") or _now()
+        attempt["result"] = {
+            "title": meta.get("title"),
+            "text": "",
+            "bytes": int(meta.get("cleanBytes") or 0),
+            "truncated": bool(meta.get("truncated")),
+            "contentType": meta.get("contentType"),
+            "error": None
+            if status == "captured"
+            else ("recovered non-ok reader result"),
+            "errorKind": meta.get("errorKind"),
+            "httpStatus": meta.get("httpStatus"),
+            "finalUrl": meta.get("finalUrl"),
+            "usage": meta.get("usage"),
+            "sourceVersionId": meta.get("sourceVersionId"),
+        }
+        task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+        task["updatedAt"] = _now()
+        task["lease"] = None
+        TaskService._append_event(
+            task,
+            "capture_recovered",
+            {
+                "attemptId": attempt.get("attemptId"),
+                "url": attempt.get("sourceUrl"),
+                "sourceVersionId": meta.get("sourceVersionId"),
+                "status": status,
+            },
+        )
+        if status != "captured":
+            task["state"] = "waiting_user"
+            task["phase"] = "capture"
+            task["failureReason"] = (
+                "recovered a non-ok retained response; review before continuing"
+            )
         self._save(task)
 
     def _mark_unknown(self, task: dict[str, Any], attempt: dict[str, Any]) -> None:

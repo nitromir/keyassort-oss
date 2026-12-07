@@ -373,6 +373,10 @@ def test_content_screen_markup_uses_real_sidecar_api() -> None:
         "data-content-migration",
         "data-content-migration-panel",
         "data-content-task-prepare",
+        "data-content-provider",
+        'data-modal="content-source"',
+        "data-source-body",
+        "data-source-more",
         "data-task-strip",
         'data-modal="content-tasks"',
         "/static/content-tasks.js",
@@ -393,11 +397,15 @@ def test_content_screen_markup_uses_real_sidecar_api() -> None:
         "только просмотр",
         "/api/content/tasks/prepare",
         "/api/content/tasks",
+        "/api/content/reader/capabilities",
     ):
         assert marker in script, marker
     for marker in (
         "/api/content/tasks",
+        "/api/content/sources",
         "request_reserved",
+        "capture_partial",
+        "capture_recovered",
         "worker unknown",
         "ожидает подтверждения worker",
         "content-tasks",

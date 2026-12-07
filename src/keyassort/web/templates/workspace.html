@@ -1914,6 +1914,11 @@
                 <span class="ka-hint">fake provider · сеть не используется · 0 платных запросов</span>
               </div>
               <div class="ka-content-task-actions">
+                <label class="ka-inline-label">Reader
+                  <select data-content-provider>
+                    <option value="fake">fake (без сети)</option>
+                  </select>
+                </label>
                 <button type="button" class="ka-btn" data-content-task-prepare>Подготовить задачу</button>
                 <button type="button" class="ka-btn ka-btn-primary" data-content-task-start disabled>Старт</button>
               </div>
@@ -1970,6 +1975,20 @@
       </div>
       <div class="ka-dialog-foot">
         <button type="button" class="ka-btn" data-task-refresh>Обновить</button>
+        <button type="button" class="ka-btn" data-close>Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="ka-overlay" data-modal="content-source" hidden>
+    <div class="ka-dialog ka-dialog-wide ka-dialog-source" role="dialog" aria-modal="true" aria-labelledby="ka-content-source-title">
+      <div class="ka-dialog-head"><span id="ka-content-source-title">Сохранённое тело</span><button type="button" class="ka-icon-btn" data-close>×</button></div>
+      <div class="ka-dialog-body">
+        <p class="ka-hint" data-source-meta></p>
+        <pre class="ka-source-body" data-source-body></pre>
+      </div>
+      <div class="ka-dialog-foot">
+        <button type="button" class="ka-btn" data-source-more hidden>Загрузить продолжение</button>
         <button type="button" class="ka-btn" data-close>Закрыть</button>
       </div>
     </div>

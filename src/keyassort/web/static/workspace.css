@@ -1585,7 +1585,31 @@ body.ka-resizing { cursor: col-resize; user-select: none; }
   margin: 8px 0;
 }
 .ka-content-task-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
-.ka-content-task-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+.ka-content-task-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0; align-items: flex-end; }
+.ka-content-task-actions select { min-width: 150px; }
+.ka-dialog-source { width: min(900px, 96vw); }
+.ka-source-body {
+  margin: 0;
+  max-height: 52vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border: 1px solid #d5d5d5;
+  background: #fff;
+  padding: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.ka-task-capture-link {
+  border: 0;
+  background: transparent;
+  color: #145c33;
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+  padding: 0;
+}
+.ka-task-captures { margin: 0; padding-left: 18px; font-size: 12px; }
 .ka-task-strip {
   display: inline-flex;
   align-items: center;

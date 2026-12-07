@@ -23,6 +23,7 @@
     selectedId: "",
     detail: null,
     events: [],
+    source: null,
     polling: false,
     timer: null
   };
@@ -47,6 +48,8 @@
     worker_started: "worker принял",
     request_reserved: "запрос зарезервирован",
     capture_saved: "ответ сохранён",
+    capture_partial: "ответ сохранён частично",
+    capture_recovered: "ответ восстановлен",
     capture_failed: "ошибка ответа",
     capture_unknown: "доставка неизвестна",
     pause_requested: "пауза запрошена",
@@ -244,6 +247,9 @@
       "p",
       "",
       "URL: " + task.progress.captured + " сохранено из " + task.progress.selected
+        + " · partial: " + task.progress.partial
+        + " · failed: " + task.progress.failed
+        + " · unknown: " + task.progress.unknown
         + " · reserved: " + task.progress.reserved
         + " · in-flight: " + task.progress.inFlight
         + " · remaining: " + task.progress.remaining
@@ -260,12 +266,23 @@
     if ((task.captures || []).length) {
       var list = elem("ul", "ka-task-captures");
       task.captures.forEach(function (capture) {
-        list.appendChild(elem(
-          "li",
+        var item = elem("li");
+        item.appendChild(elem(
+          "span",
           "",
           (capture.title || "(без заголовка)") + " · " + capture.url
             + (capture.truncated ? " · truncated" : "")
         ));
+        if (capture.sourceVersionId) {
+          var open = elem("button", "ka-task-capture-link", "тело");
+          open.type = "button";
+          open.addEventListener("click", function () {
+            openSource(capture.sourceVersionId);
+          });
+          item.appendChild(document.createTextNode(" · "));
+          item.appendChild(open);
+        }
+        list.appendChild(item);
       });
       host.appendChild(list);
     }
@@ -325,6 +342,68 @@
     });
   }
 
+  async function openSource(sourceVersionId) {
+    var body = qs("[data-source-body]");
+    var meta = qs("[data-source-meta]");
+    var more = qs("[data-source-more]");
+    if (!body || !meta) return;
+    body.textContent = "Загрузка сохранённого тела…";
+    meta.textContent = "sourceVersionId: " + sourceVersionId;
+    if (more) more.hidden = true;
+    KA.openModal("content-source");
+    state.source = { id: sourceVersionId, nextOffset: 0, content: "" };
+    try {
+      var payload = await api(
+        "/api/content/sources/" + encodeURIComponent(sourceVersionId)
+        + "?offset=0&limit=4000"
+      );
+      state.source.content = payload.content || "";
+      state.source.nextOffset = payload.nextOffset;
+      body.textContent = state.source.content;
+      var info = payload.meta || {};
+      meta.textContent =
+        "sourceVersionId: " + sourceVersionId
+        + " · provider: " + (info.provider || "—")
+        + " · status: " + (info.captureStatus || "—")
+        + " · http: " + (info.httpStatus === null ? "—" : info.httpStatus)
+        + " · bytes: " + (info.cleanBytes || 0)
+        + " · language: unknown"
+        + (info.truncated ? " · truncated" : "")
+        + " · " + (payload.totalChars || 0) + " символов";
+      meta.appendChild(document.createElement("br"));
+      meta.appendChild(document.createTextNode(
+        (info.title || "(без заголовка)") + " · " + (info.requestedUrl || "")
+      ));
+      if (more) more.hidden = payload.nextOffset === null;
+    } catch (err) {
+      body.textContent = "Тело недоступно: " + err.message;
+    }
+  }
+
+  async function loadMoreSource() {
+    var source = state.source;
+    if (!source || source.nextOffset === null) return;
+    var body = qs("[data-source-body]");
+    var more = qs("[data-source-more]");
+    if (more) more.disabled = true;
+    try {
+      var payload = await api(
+        "/api/content/sources/" + encodeURIComponent(source.id)
+        + "?offset=" + source.nextOffset + "&limit=4000"
+      );
+      source.content += payload.content || "";
+      source.nextOffset = payload.nextOffset;
+      body.textContent = source.content;
+      if (more) {
+        more.hidden = payload.nextOffset === null;
+        more.disabled = false;
+      }
+    } catch (err) {
+      if (more) more.disabled = false;
+      setStatus("Продолжение тела недоступно: " + err.message, true);
+    }
+  }
+
   async function controlTask(action) {
     var task = selectedTask();
     if (!task) return;
@@ -358,6 +437,8 @@
     });
     var refreshButton = qs("[data-task-refresh]");
     if (refreshButton) refreshButton.addEventListener("click", function () { refresh(); });
+    var more = qs("[data-source-more]");
+    if (more) more.addEventListener("click", loadMoreSource);
     state.timer = setInterval(function () {
       if (!document.hidden) refresh();
     }, 1500);

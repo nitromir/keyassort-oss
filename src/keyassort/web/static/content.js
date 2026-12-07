@@ -31,6 +31,7 @@
     busy: false,
     taskPlan: null,
     taskKey: "",
+    taskProvider: "",
     taskId: null
   };
 
@@ -221,6 +222,7 @@
     state.snapshotError = "";
     state.taskPlan = null;
     state.taskKey = "";
+    state.taskProvider = "";
     state.taskId = null;
     resetTaskPanel();
     state.loading = true;
@@ -549,11 +551,42 @@
     if (start) start.disabled = true;
   }
 
+  async function loadReaderCapabilities() {
+    var select = qs("[data-content-provider]");
+    if (!select) return;
+    try {
+      var payload = await api("/api/content/reader/capabilities");
+      var current = select.value;
+      clear(select);
+      (payload.providers || []).forEach(function (provider) {
+        var option = elem(
+          "option",
+          "",
+          provider.name + (provider.network ? " (сеть, платно)" : " (без сети)")
+        );
+        option.value = provider.name;
+        option.disabled = !provider.available;
+        if (provider.name === current) option.selected = true;
+        select.appendChild(option);
+      });
+      if (!select.value) select.value = payload.default || "fake";
+      if (select.selectedOptions && select.selectedOptions[0]
+          && select.selectedOptions[0].disabled) {
+        select.value = "fake";
+      }
+    } catch (err) {
+      var plan = qs("[data-content-task-plan]");
+      if (plan) plan.textContent = "Capabilities reader недоступны: " + err.message;
+    }
+  }
+
   async function prepareTask() {
     if (readonly || state.busy || !state.page) return;
     var planHost = qs("[data-content-task-plan]");
     var start = qs("[data-content-task-start]");
     var button = qs("[data-content-task-prepare]");
+    var providerSelect = qs("[data-content-provider]");
+    var provider = providerSelect ? providerSelect.value : "fake";
     if (button) button.disabled = true;
     if (planHost) planHost.textContent = "Подготовка задачи…";
     if (start) start.disabled = true;
@@ -561,7 +594,7 @@
     try {
       var prepared = await api("/api/content/tasks/prepare", {
         method: "POST",
-        body: formData({ page_id: state.page.pageId, goal: "references", provider: "fake" })
+        body: formData({ page_id: state.page.pageId, goal: "references", provider: provider })
       });
       if (!prepared.canStart) {
         state.taskPlan = null;
@@ -574,9 +607,11 @@
         return;
       }
       state.taskPlan = prepared.plan;
+      state.taskProvider = provider;
       state.taskKey =
         prepared.plan.planDigest + ":" + Date.now().toString(36)
         + Math.random().toString(36).slice(2, 8);
+      var caps = prepared.capabilities || {};
       if (planHost) {
         planHost.textContent =
           "Снимок " + prepared.plan.inputSnapshotId
@@ -585,7 +620,8 @@
           + " · URL " + prepared.plan.selectedUrls.length
           + " из " + prepared.plan.candidateCount
           + " · бюджет " + prepared.plan.requestBudget
-          + " · fake provider, сеть не используется";
+          + " · reader " + provider
+          + (caps.network ? " · сеть, платных запросов: " + caps.paidRequests : " · без сети");
       }
       if (start) start.disabled = false;
     } catch (err) {
@@ -611,7 +647,7 @@
         body: formData({
           page_id: state.page.pageId,
           goal: "references",
-          provider: "fake",
+          provider: state.taskProvider || "fake",
           idempotency_key: state.taskKey || state.taskPlan.planDigest
         })
       });
@@ -802,6 +838,7 @@
       state.snapshot = built;
       state.taskPlan = null;
       state.taskKey = "";
+      state.taskProvider = "";
       resetTaskPanel("Снимок обновлён. Подготовьте задачу заново.");
       renderPage();
       if (built.status === "BLOCKED_NO_SEMANTICS") {
@@ -829,6 +866,7 @@
     setCreateError("");
     setDetailError("");
     renderTabs();
+    loadReaderCapabilities();
     loadPages(state.page ? state.page.pageId : "");
   }
 
@@ -878,6 +916,15 @@
     if (prepareButton) prepareButton.addEventListener("click", prepareTask);
     var startButton = qs("[data-content-task-start]");
     if (startButton) startButton.addEventListener("click", startTask);
+    var providerSelect = qs("[data-content-provider]");
+    if (providerSelect) {
+      providerSelect.addEventListener("change", function () {
+        state.taskPlan = null;
+        state.taskKey = "";
+        state.taskProvider = "";
+        resetTaskPanel("Reader изменён. Подготовьте задачу заново.");
+      });
+    }
     if (readonly) {
       if (prepareButton) prepareButton.disabled = true;
       if (startButton) startButton.disabled = true;

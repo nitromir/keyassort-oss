@@ -29,11 +29,16 @@ Fidelity notes:
 * ``top_urls_with_phrases()`` is the «ТОП выдачи по группе» view: for every
   URL it returns the phrases that rank for it with decrypted text and SERP
   position, so a UI can mark phrases directly (NIC-04).
+* Content scope: ``resolve_group_phrases``/``resolve_cluster_phrases`` freeze
+  explicit pane membership, and ``scan_urls`` is the one shared aggregation
+  for one or many groups.  It sorts by distinct master hits descending, then
+  exact URL ascending; depth is separate from the reference count.
 """
 
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Any, Iterable
 
 from . import crypto, db
 from .db import KapError
@@ -173,6 +178,147 @@ class NicheAnalysis:
             for row in conn.execute(sql, params)
         ]
 
+    def resolve_group_phrases(
+        self, group_ids: Iterable[int], *, tab_id: int | None = None
+    ) -> list[int]:
+        """Resolve results groups to distinct master phrase IDs.
+
+        One page may own several right-pane groups.  Membership is frozen
+        before any SERP aggregation: the recursive subtrees are unioned and
+        ``Phrases.Id`` is deduplicated, so a master present in two groups gets
+        one vote.  ``tab_id`` rejects a group from another workspace tab.
+        """
+        roots = sorted({int(value) for value in group_ids if int(value) > 0})
+        if not roots:
+            return []
+        conn = self._connection()
+        if not db.table_exists(conn, "ResTable"):
+            return []
+        payload = json.dumps(roots)
+        tab_where = " AND idTab = ?" if tab_id is not None else ""
+        params: list[Any] = [payload]
+        if tab_id is not None:
+            params.append(int(tab_id))
+        found = {
+            int(row[0])
+            for row in conn.execute(
+                "SELECT id FROM ResTable WHERE isGroup = 1 "
+                "AND id IN (SELECT value FROM json_each(?))" + tab_where,
+                params,
+            )
+        }
+        missing = [value for value in roots if value not in found]
+        if missing:
+            where = f" in tab {int(tab_id)}" if tab_id is not None else ""
+            raise KapError(
+                "results group not found" + where + ": "
+                + ", ".join(str(value) for value in missing)
+            )
+        rows = conn.execute(
+            "WITH RECURSIVE subtree(id) AS ("
+            "  SELECT id FROM ResTable WHERE isGroup = 1 "
+            "  AND id IN (SELECT value FROM json_each(?))"
+            "  UNION ALL"
+            "  SELECT r.id FROM ResTable r JOIN subtree s ON r.parentID = s.id"
+            "  WHERE r.isGroup = 1"
+            ") "
+            "SELECT DISTINCT leaf.PhraseID FROM ResTable leaf "
+            "JOIN subtree ON subtree.id = leaf.parentID "
+            "WHERE leaf.isGroup = 0 AND leaf.PhraseID > 0",
+            (payload,),
+        ).fetchall()
+        return sorted({int(row[0]) for row in rows})
+
+    def resolve_cluster_phrases(self, cluster_ids: Iterable[int]) -> list[int]:
+        """Resolve left-pane clusters to distinct ``Phrases.Id`` values."""
+        roots = sorted({int(value) for value in cluster_ids})
+        if not roots:
+            return []
+        conn = self._connection()
+        if not (
+            db.table_exists(conn, "Clusters")
+            and db.table_exists(conn, "Phrases")
+        ):
+            return []
+        rows = conn.execute(
+            "WITH RECURSIVE tree(id) AS ("
+            "  SELECT Id FROM Clusters WHERE Id IN (SELECT value FROM json_each(?))"
+            "  UNION ALL"
+            "  SELECT c.Id FROM Clusters c JOIN tree t ON c.ParentID = t.id"
+            ") "
+            "SELECT DISTINCT p.Id FROM Phrases p "
+            "WHERE p.Cluster IN (SELECT id FROM tree)",
+            (json.dumps(roots),),
+        ).fetchall()
+        return sorted({int(row[0]) for row in rows})
+
+    def scan_urls(
+        self,
+        phrase_ids: Iterable[int],
+        engine: str,
+        depth: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Aggregate stored SERP over an explicit master-phrase set.
+
+        ``depth`` is the SERP cutoff (``s.npp <= depth``); ``None`` keeps every
+        stored position, which is the legacy row-tops behaviour.  Each phrase
+        contributes its best position per exact stored URL; URL variants are
+        never merged.  Rows sort by distinct phrase hits descending, then exact
+        URL ascending; mean position is descriptive only.
+        """
+        ids = sorted({int(value) for value in phrase_ids if int(value) > 0})
+        if not ids:
+            return []
+        conn = self._connection()
+        if not (db.table_exists(conn, "SprUrls") and db.table_exists(conn, "UrlsAll")):
+            return []
+        depth_sql = ""
+        params: list[Any] = [json.dumps(ids), _engine_id(engine)]
+        if depth is not None:
+            depth_sql = " AND s.npp BETWEEN 1 AND ?"
+            params.append(max(1, int(depth)))
+        rows = conn.execute(
+            "SELECT url, COUNT(*) AS phrases, MIN(npp) AS npp, "
+            "SUM(hits) AS cnt, SUM(top_hits) AS cnt_top, "
+            "AVG(npp) AS avg_position FROM ("
+            "  SELECT u.url AS url, s.id_phrase AS phrase_id, "
+            "    MIN(s.npp) AS npp, COUNT(*) AS hits, "
+            "    SUM(CASE WHEN s.npp <= 10 THEN 1 ELSE 0 END) AS top_hits "
+            "  FROM SprUrls s "
+            "  JOIN UrlsAll u ON u.id = s.id_url "
+            "  JOIN json_each(?) pj ON pj.value = s.id_phrase "
+            "  WHERE s.SearchSystem = ?" + depth_sql +
+            "  AND s.Disabled = 0 AND u.url <> '' "
+            "  GROUP BY u.url, s.id_phrase"
+            ") GROUP BY url ORDER BY phrases DESC, url",
+            params,
+        ).fetchall()
+        return [
+            {
+                "url": str(row["url"]),
+                "phrases": int(row["phrases"]),
+                "npp": int(row["npp"]),
+                "cnt": int(row["cnt"]),
+                "cnt_top": int(row["cnt_top"] or 0),
+                "avg_position": round(float(row["avg_position"]), 2),
+            }
+            for row in rows
+        ]
+
+    def select_reference_candidates(
+        self,
+        phrase_ids: Iterable[int],
+        *,
+        engine: str,
+        depth: int,
+        references_requested: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Rank candidates for a content pack; depth and N stay separate."""
+        requested = int(references_requested)
+        if not 5 <= requested <= 15:
+            raise KapError("references_requested must be between 5 and 15")
+        return self.scan_urls(phrase_ids, engine, int(depth))[:requested]
+
     def top_urls(
         self, group_id: int, engine: str, top_n: int = 10
     ) -> list[tuple[str, int]]:
@@ -187,26 +333,11 @@ class NicheAnalysis:
             engine: ``"yandex"`` or ``"google"``.
             top_n: SERP depth (default 10).
         """
-        conn = self._connection()
-        if not (db.table_exists(conn, "SprUrls") and db.table_exists(conn, "UrlsAll")):
-            return []
-        rows = conn.execute(
-            "WITH RECURSIVE subtree(id) AS ("
-            "  SELECT id FROM ResTable WHERE id = ? AND isGroup = 1"
-            "  UNION ALL"
-            "  SELECT r.id FROM ResTable r JOIN subtree s ON r.parentID = s.id"
-            "  WHERE r.isGroup = 1"
-            ") "
-            "SELECT u.url AS url, count(DISTINCT s.id_phrase) AS n FROM SprUrls s "
-            "JOIN UrlsAll u ON u.id = s.id_url "
-            "JOIN ResTable leaf ON leaf.PhraseID = s.id_phrase AND leaf.isGroup = 0 "
-            "JOIN subtree ON subtree.id = leaf.parentID "
-            "WHERE s.SearchSystem = ? AND s.npp BETWEEN 1 AND ? "
-            "AND s.Disabled = 0 AND u.url <> '' "
-            "GROUP BY u.url ORDER BY n DESC, u.url",
-            (int(group_id), _engine_id(engine), max(1, int(top_n))),
-        ).fetchall()
-        return [(str(row["url"]), int(row["n"])) for row in rows]
+        phrase_ids = self.resolve_group_phrases([group_id])
+        return [
+            (row["url"], row["phrases"])
+            for row in self.scan_urls(phrase_ids, engine, top_n)
+        ]
 
     def top_urls_for_cluster(
         self, cluster_id: int, engine: str, top_n: int = 10
@@ -222,30 +353,11 @@ class NicheAnalysis:
             engine: ``"yandex"`` or ``"google"``.
             top_n: SERP depth (default 10).
         """
-        conn = self._connection()
-        if not (
-            db.table_exists(conn, "SprUrls")
-            and db.table_exists(conn, "UrlsAll")
-            and db.table_exists(conn, "Clusters")
-            and db.table_exists(conn, "Phrases")
-        ):
-            return []
-        rows = conn.execute(
-            "WITH RECURSIVE tree(id) AS ("
-            "  SELECT Id FROM Clusters WHERE Id = ?"
-            "  UNION ALL"
-            "  SELECT c.Id FROM Clusters c JOIN tree t ON c.ParentID = t.id"
-            ") "
-            "SELECT u.url AS url, count(DISTINCT s.id_phrase) AS n FROM SprUrls s "
-            "JOIN UrlsAll u ON u.id = s.id_url "
-            "JOIN Phrases p ON p.Id = s.id_phrase "
-            "WHERE p.Cluster IN (SELECT id FROM tree) "
-            "AND s.SearchSystem = ? AND s.npp BETWEEN 1 AND ? "
-            "AND s.Disabled = 0 AND u.url <> '' "
-            "GROUP BY u.url ORDER BY n DESC, u.url",
-            (int(cluster_id), _engine_id(engine), max(1, int(top_n))),
-        ).fetchall()
-        return [(str(row["url"]), int(row["n"])) for row in rows]
+        phrase_ids = self.resolve_cluster_phrases([cluster_id])
+        return [
+            (row["url"], row["phrases"])
+            for row in self.scan_urls(phrase_ids, engine, top_n)
+        ]
 
     def top_urls_for_phrase(
         self, phrase_id: int, engine: str, top_n: int = 10
@@ -304,45 +416,26 @@ class NicheAnalysis:
         ):
             return []
         if group_id is not None:
-            if not db.table_exists(conn, "ResTable"):
-                return []
-            rows = conn.execute(
-                "WITH RECURSIVE subtree(id) AS ("
-                "  SELECT id FROM ResTable WHERE id = ? AND isGroup = 1"
-                "  UNION ALL"
-                "  SELECT r.id FROM ResTable r JOIN subtree s ON r.parentID = s.id"
-                "  WHERE r.isGroup = 1"
-                ") "
-                "SELECT u.url AS url, s.id_phrase AS phrase_id, s.npp AS npp, "
-                "p.Phrase AS cipher FROM SprUrls s "
-                "JOIN UrlsAll u ON u.id = s.id_url "
-                "JOIN ResTable leaf ON leaf.PhraseID = s.id_phrase AND leaf.isGroup = 0 "
-                "JOIN subtree ON subtree.id = leaf.parentID "
-                "LEFT JOIN Phrases p ON p.Id = s.id_phrase "
-                "WHERE s.SearchSystem = ? AND s.npp BETWEEN 1 AND ? "
-                "AND s.Disabled = 0 AND u.url <> '' "
-                "ORDER BY u.url, s.npp, s.id_phrase",
-                (int(group_id), _engine_id(engine), max(1, int(top_n))),
-            ).fetchall()
+            phrase_ids = self.resolve_group_phrases([group_id])
         else:
-            if not db.table_exists(conn, "Clusters"):
-                return []
-            rows = conn.execute(
-                "WITH RECURSIVE tree(id) AS ("
-                "  SELECT Id FROM Clusters WHERE Id = ?"
-                "  UNION ALL"
-                "  SELECT c.Id FROM Clusters c JOIN tree t ON c.ParentID = t.id"
-                ") "
-                "SELECT u.url AS url, s.id_phrase AS phrase_id, s.npp AS npp, "
-                "p.Phrase AS cipher FROM SprUrls s "
-                "JOIN UrlsAll u ON u.id = s.id_url "
-                "JOIN Phrases p ON p.Id = s.id_phrase "
-                "WHERE p.Cluster IN (SELECT id FROM tree) "
-                "AND s.SearchSystem = ? AND s.npp BETWEEN 1 AND ? "
-                "AND s.Disabled = 0 AND u.url <> '' "
-                "ORDER BY u.url, s.npp, s.id_phrase",
-                (int(cluster_id), _engine_id(engine), max(1, int(top_n))),
-            ).fetchall()
+            phrase_ids = self.resolve_cluster_phrases([cluster_id])
+        if not phrase_ids:
+            return []
+        rows = conn.execute(
+            "SELECT u.url AS url, s.id_phrase AS phrase_id, s.npp AS npp, "
+            "p.Phrase AS cipher FROM SprUrls s "
+            "JOIN UrlsAll u ON u.id = s.id_url "
+            "JOIN json_each(?) pj ON pj.value = s.id_phrase "
+            "LEFT JOIN Phrases p ON p.Id = s.id_phrase "
+            "WHERE s.SearchSystem = ? AND s.npp BETWEEN 1 AND ? "
+            "AND s.Disabled = 0 AND u.url <> '' "
+            "ORDER BY u.url, s.npp, s.id_phrase",
+            (
+                json.dumps(phrase_ids),
+                _engine_id(engine),
+                max(1, int(top_n)),
+            ),
+        ).fetchall()
 
         by_url: dict[str, dict[int, dict[str, Any]]] = {}
         for row in rows:

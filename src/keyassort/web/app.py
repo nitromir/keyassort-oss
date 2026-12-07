@@ -7011,6 +7011,7 @@ def create_app(
         kind: str = "phrase",
         id: int = 0,
         engine: str = "google",
+        depth: int | None = None,
     ):
         """URL tops for one phrase or for a group/cluster subtree.
 
@@ -7019,7 +7020,8 @@ def create_app(
         ``kind="cluster"`` (left-pane ``Clusters``) aggregate every URL of the
         subtree: «Кол-во фраз» is the number of distinct phrases the URL ranks
         for and «Сред. позиция» is the mean ``npp``.  Rows are ordered by the
-        phrase count descending.
+        phrase count descending.  ``depth`` is an optional SERP cutoff; when
+        omitted the legacy route keeps every stored position.
         """
         normalized = _normalize_engine(engine)
         engine_id = _engine_code(normalized)
@@ -7031,6 +7033,8 @@ def create_app(
             raise WebError("Не указана фраза", 400)
         if scope == "group" and scope_id <= 0:
             raise WebError("Не указана группа", 400)
+        if depth is not None and int(depth) <= 0:
+            raise WebError("Глубина SERP должна быть больше 0", 400)
         rows: list[dict[str, Any]] = []
         with _open(request.app.state.kap_path, readonly=True) as project:
             conn = project.connection
@@ -7040,9 +7044,13 @@ def create_app(
                         "SELECT u.url AS url, s.npp AS npp FROM SprUrls s "
                         "JOIN UrlsAll u ON u.id = s.id_url "
                         "WHERE s.id_phrase = ? AND s.SearchSystem = ? "
-                        "AND s.Disabled = 0 AND u.url <> '' "
-                        "ORDER BY s.npp, s.rowid"
+                        "AND s.Disabled = 0 AND u.url <> ''"
                     )
+                    params: list[Any] = [scope_id, engine_id]
+                    if depth is not None:
+                        sql += " AND s.npp BETWEEN 1 AND ?"
+                        params.append(int(depth))
+                    sql += " ORDER BY s.npp, s.rowid"
                     rows = [
                         {
                             "url": str(row["url"]),
@@ -7052,75 +7060,16 @@ def create_app(
                             "phrases": 1,
                             "avg_position": int(row["npp"]),
                         }
-                        for row in conn.execute(sql, (scope_id, engine_id))
+                        for row in conn.execute(sql, params)
                     ]
                 elif scope == "group" and db.table_exists(conn, "ResTable"):
-                    sql = (
-                        "WITH RECURSIVE subtree(id) AS ("
-                        "  SELECT id FROM ResTable WHERE id = ? AND isGroup = 1"
-                        "  UNION ALL"
-                        "  SELECT r.id FROM ResTable r JOIN subtree s ON r.parentID = s.id"
-                        "  WHERE r.isGroup = 1"
-                        ") "
-                        "SELECT url, COUNT(*) AS phrases, MIN(npp) AS npp, "
-                        "SUM(hits) AS cnt, SUM(top_hits) AS cnt_top, "
-                        "AVG(npp) AS avg_position FROM ("
-                        "  SELECT u.url AS url, s.id_phrase AS phrase_id, MIN(s.npp) AS npp, "
-                        "    COUNT(*) AS hits, "
-                        "    SUM(CASE WHEN s.npp <= 10 THEN 1 ELSE 0 END) AS top_hits "
-                        "  FROM SprUrls s "
-                        "  JOIN UrlsAll u ON u.id = s.id_url "
-                        "  JOIN ResTable leaf ON leaf.PhraseID = s.id_phrase AND leaf.isGroup = 0 "
-                        "  JOIN subtree ON subtree.id = leaf.parentID "
-                        "  WHERE s.SearchSystem = ? AND s.Disabled = 0 AND u.url <> '' "
-                        "  GROUP BY u.url, s.id_phrase"
-                        ") GROUP BY url "
-                        "ORDER BY phrases DESC, url"
-                    )
-                    rows = [
-                        {
-                            "url": str(row["url"]),
-                            "phrases": int(row["phrases"]),
-                            "npp": int(row["npp"]),
-                            "cnt": int(row["cnt"]),
-                            "cnt_top": int(row["cnt_top"] or 0),
-                            "avg_position": round(float(row["avg_position"]), 2),
-                        }
-                        for row in conn.execute(sql, (scope_id, engine_id))
-                    ]
+                    niche = NicheAnalysis(project)
+                    phrase_ids = niche.resolve_group_phrases([scope_id])
+                    rows = niche.scan_urls(phrase_ids, normalized, depth)
                 elif scope == "cluster" and db.table_exists(conn, "Phrases"):
-                    sql = (
-                        "WITH RECURSIVE tree(id) AS ("
-                        "  SELECT Id FROM Clusters WHERE Id = ?"
-                        "  UNION ALL"
-                        "  SELECT c.Id FROM Clusters c JOIN tree t ON c.ParentID = t.id"
-                        ") "
-                        "SELECT url, COUNT(*) AS phrases, MIN(npp) AS npp, "
-                        "SUM(hits) AS cnt, SUM(top_hits) AS cnt_top, "
-                        "AVG(npp) AS avg_position FROM ("
-                        "  SELECT u.url AS url, s.id_phrase AS phrase_id, MIN(s.npp) AS npp, "
-                        "    COUNT(*) AS hits, "
-                        "    SUM(CASE WHEN s.npp <= 10 THEN 1 ELSE 0 END) AS top_hits "
-                        "  FROM SprUrls s "
-                        "  JOIN UrlsAll u ON u.id = s.id_url "
-                        "  JOIN Phrases p ON p.Id = s.id_phrase "
-                        "  WHERE p.Cluster IN (SELECT id FROM tree) "
-                        "  AND s.SearchSystem = ? AND s.Disabled = 0 AND u.url <> '' "
-                        "  GROUP BY u.url, s.id_phrase"
-                        ") GROUP BY url "
-                        "ORDER BY phrases DESC, url"
-                    )
-                    rows = [
-                        {
-                            "url": str(row["url"]),
-                            "phrases": int(row["phrases"]),
-                            "npp": int(row["npp"]),
-                            "cnt": int(row["cnt"]),
-                            "cnt_top": int(row["cnt_top"] or 0),
-                            "avg_position": round(float(row["avg_position"]), 2),
-                        }
-                        for row in conn.execute(sql, (scope_id, engine_id))
-                    ]
+                    niche = NicheAnalysis(project)
+                    phrase_ids = niche.resolve_cluster_phrases([scope_id])
+                    rows = niche.scan_urls(phrase_ids, normalized, depth)
         return {
             "kind": scope,
             "id": scope_id,

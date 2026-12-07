@@ -194,6 +194,29 @@ def test_group_aggregate_counts_phrases_and_average_position(
     assert payload["rows"][0]["url"] == "https://shared.example/"
 
 
+def test_group_depth_filters_serp_but_keeps_legacy_default(
+    client, kap_path: Path
+) -> None:
+    """Explicit depth is a SERP cutoff; no depth keeps old all-position view."""
+    group_id = _group_id(kap_path, "agency")
+    first_phrase = _phrase_id(kap_path, "crm for agency")
+    second_phrase = _phrase_id(kap_path, "best crm for agencies")
+    shared = _add_url(kap_path, "https://depth.example/")
+    _add_hit(kap_path, first_phrase, shared, 2)
+    _add_hit(kap_path, second_phrase, shared, 9)
+
+    shallow = client.get(
+        "/api/workspace/row-tops",
+        params={"kind": "group", "id": group_id, "engine": "google", "depth": 5},
+    ).json()
+    legacy = client.get(
+        "/api/workspace/row-tops",
+        params={"kind": "group", "id": group_id, "engine": "google"},
+    ).json()
+    assert [row["phrases"] for row in shallow["rows"]] == [1]
+    assert [row["phrases"] for row in legacy["rows"]] == [2]
+
+
 def test_group_url_expands_to_phrases_with_position(
     client, kap_path: Path
 ) -> None:

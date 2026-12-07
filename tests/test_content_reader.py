@@ -151,6 +151,56 @@ def test_jina_denied_and_timeout_are_distinct(monkeypatch) -> None:
     assert unknown["kind"] == "timeout_unknown"
 
 
+def test_jina_distinguishes_provider_error_partial_and_empty(monkeypatch) -> None:
+    _public_dns(monkeypatch)
+    error = urllib.error.HTTPError(
+        "https://r.jina.ai/https://example.com/",
+        503,
+        "Unavailable",
+        {"Content-Type": "application/json"},
+        __import__("io").BytesIO(b'{"message": "upstream unavailable"}'),
+    )
+
+    def unavailable(request, timeout):
+        raise error
+
+    monkeypatch.setattr("keyassort.content_reader.urllib.request.urlopen", unavailable)
+    result = JinaReaderProvider("test-key", timeout=5).capture("https://example.com/")
+    assert result["status"] == "failed"
+    assert result["kind"] == "provider_error"
+    assert result["httpStatus"] == 503
+
+    payload = {
+        "code": 200,
+        "data": {
+            "title": "Long",
+            "finalUrl": "https://example.com/",
+            "content": "x" * 40,
+            "httpStatus": 200,
+        },
+    }
+    monkeypatch.setattr(
+        "keyassort.content_reader.urllib.request.urlopen",
+        lambda request, timeout: _Response(payload),
+    )
+    monkeypatch.setattr("keyassort.content_reader.MAX_CLEAN_CHARS", 20)
+    partial = JinaReaderProvider("test-key", timeout=5).capture("https://example.com/")
+    assert partial["status"] == "partial"
+    assert partial["kind"] == "clean_truncated"
+    assert partial["truncated"] is True
+    assert len(partial["text"]) == 20
+
+    empty = dict(payload)
+    empty["data"] = dict(payload["data"], content="")
+    monkeypatch.setattr(
+        "keyassort.content_reader.urllib.request.urlopen",
+        lambda request, timeout: _Response(empty),
+    )
+    failed = JinaReaderProvider("test-key", timeout=5).capture("https://example.com/")
+    assert failed["status"] == "failed"
+    assert failed["kind"] == "empty_body"
+
+
 def test_reader_rejects_local_and_private_urls(monkeypatch) -> None:
     _public_dns(monkeypatch)
     for url in (

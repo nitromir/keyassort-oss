@@ -17,6 +17,7 @@ from keyassort.content import ContentService  # noqa: E402
 from keyassort.content_sources import SourceStore  # noqa: E402
 from keyassort.content_tasks import (  # noqa: E402
     FakeReaderProvider,
+    ReaderConfigError,
     TaskError,
     TaskService,
     TaskWorker,
@@ -110,6 +111,17 @@ def test_fake_reader_is_test_only(project: KapProject, monkeypatch) -> None:
     assert [item["name"] for item in capabilities["providers"]] == ["jina"]
     with pytest.raises(TaskError, match="test-only"):
         service.prepare("0" * 32, provider="fake")
+
+
+def test_worker_without_fake_provider_fails_closed(
+    project: KapProject, monkeypatch
+) -> None:
+    monkeypatch.delenv("KEYASSORT_CONTENT_FAKE", raising=False)
+    worker = TaskWorker(project.path)
+    assert worker.provider is None
+    with pytest.raises(ReaderConfigError, match="test-only"):
+        worker._provider_for({"provider": "fake"})
+    worker.stop()
 
 
 def test_list_tasks_without_registry_is_empty(kap_path: Path) -> None:

@@ -25,6 +25,8 @@ from .collect import CollectionSettings, CollectionWriter, XmlRiverCollector
 from .content import ContentError, ContentService
 from .content_artifacts import ArtifactService
 from .content_export import ExportService
+from .content_sources import SourceStore
+from .content_tasks import TaskService
 from .db import CLUSTER_TAB, RESULT_TAB, KapError
 from .kap import KapProject
 from .models import Group
@@ -290,6 +292,59 @@ def cmd_content_export(args: argparse.Namespace) -> int:
 def cmd_content_exports(args: argparse.Namespace) -> int:
     with _open(args, readonly=True) as project:
         payload = ExportService(project).list_exports(args.page or "")
+    _print_json(payload)
+    return 0
+
+
+def cmd_content_sources(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        payload = SourceStore(project.path).list_sources(
+            page_id=args.page or "",
+            task_id=args.task or "",
+            limit=args.limit,
+            offset=args.offset,
+        )
+    _print_json(payload)
+    return 0
+
+
+def cmd_content_source(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        payload = SourceStore(project.path).read_chunk(
+            args.source_id, offset=args.offset, limit=args.limit
+        )
+    _print_json(payload)
+    return 0
+
+
+def cmd_content_artifact(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        payload = ArtifactService(project).read_content(
+            args.version_id, offset=args.offset, limit=args.limit
+        )
+    _print_json(payload)
+    return 0
+
+
+def cmd_content_tasks(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        payload = TaskService(project).list_tasks(args.page or None)
+    _print_json(payload)
+    return 0
+
+
+def cmd_content_task(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        payload = TaskService(project).get_task(args.task_id)
+    _print_json(payload)
+    return 0
+
+
+def cmd_content_task_events(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        payload = TaskService(project).read_events(
+            args.task_id, after=args.after, limit=args.limit
+        )
     _print_json(payload)
     return 0
 
@@ -1411,6 +1466,47 @@ def build_parser() -> argparse.ArgumentParser:
     content_exports.add_argument("project")
     content_exports.add_argument("--page", default="")
     content_exports.set_defaults(func=cmd_content_exports)
+    content_sources = content_sub.add_parser(
+        "sources", help="list retained source versions"
+    )
+    content_sources.add_argument("project")
+    content_sources.add_argument("--page", default="")
+    content_sources.add_argument("--task", default="")
+    content_sources.add_argument("--limit", type=int, default=50)
+    content_sources.add_argument("--offset", type=int, default=0)
+    content_sources.set_defaults(func=cmd_content_sources)
+    content_source = content_sub.add_parser(
+        "source", help="read a bounded chunk of a retained body"
+    )
+    content_source.add_argument("project")
+    content_source.add_argument("source_id")
+    content_source.add_argument("--offset", type=int, default=0)
+    content_source.add_argument("--limit", type=int, default=4000)
+    content_source.set_defaults(func=cmd_content_source)
+    content_artifact = content_sub.add_parser(
+        "artifact", help="read a bounded chunk of a registered artifact"
+    )
+    content_artifact.add_argument("project")
+    content_artifact.add_argument("version_id")
+    content_artifact.add_argument("--offset", type=int, default=0)
+    content_artifact.add_argument("--limit", type=int, default=4000)
+    content_artifact.set_defaults(func=cmd_content_artifact)
+    content_tasks = content_sub.add_parser("tasks", help="list content tasks")
+    content_tasks.add_argument("project")
+    content_tasks.add_argument("--page", default="")
+    content_tasks.set_defaults(func=cmd_content_tasks)
+    content_task = content_sub.add_parser("task", help="read one content task")
+    content_task.add_argument("project")
+    content_task.add_argument("task_id")
+    content_task.set_defaults(func=cmd_content_task)
+    content_events = content_sub.add_parser(
+        "events", help="read task events after a sequence number"
+    )
+    content_events.add_argument("project")
+    content_events.add_argument("task_id")
+    content_events.add_argument("--after", type=int, default=0)
+    content_events.add_argument("--limit", type=int, default=200)
+    content_events.set_defaults(func=cmd_content_task_events)
 
     imp = subparsers.add_parser("import", help="import phrases from CSV or XLSX")
     imp.add_argument("project")

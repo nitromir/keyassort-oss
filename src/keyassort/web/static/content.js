@@ -702,7 +702,7 @@
       "p",
       "ka-hint",
       "ZIP собирается только из зарегистрированных файлов и версий тел. "
-        + "CLI: ka content export. MCP-адаптер в этой сборке не установлен."
+        + "CLI: ka content export. MCP: ka-content-mcp project.kap."
     ));
     var destinationLabel = elem("label", "ka-inline-label", "ZIP-файл ");
     var destinationInput = document.createElement("input");

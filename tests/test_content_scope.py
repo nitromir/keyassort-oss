@@ -18,7 +18,9 @@ def _group_id(project: KapProject, name: str) -> int:
 
 def _add_url(project: KapProject, url: str) -> int:
     conn = project.connection
-    row = conn.execute("SELECT id FROM UrlsAll WHERE url = ? LIMIT 1", (url,)).fetchone()
+    row = conn.execute(
+        "SELECT id FROM UrlsAll WHERE url = ? LIMIT 1", (url,)
+    ).fetchone()
     if row is not None:
         return int(row[0])
     cursor = conn.execute(
@@ -133,6 +135,35 @@ def test_scan_filters_disabled_and_depth_but_keeps_exact_url(
     full = niche.scan_urls(ids, "google")
     assert [(row["url"], row["cnt"]) for row in full] == [
         ("https://exact.example/a", 2)
+    ]
+
+
+def test_equal_hit_count_uses_exact_url_as_tie_breaker(project: KapProject) -> None:
+    agency = _group_id(project, "agency")
+    phrase = NicheAnalysis(project).resolve_group_phrases([agency])[0]
+    _add_hits(
+        project,
+        [
+            (phrase, "https://tie-z.example/page", 2, 2, 0),
+            (phrase, "https://tie-a.example/page", 1, 2, 0),
+            (phrase, "https://tie-m.example/page", 3, 2, 0),
+        ],
+    )
+    niche = NicheAnalysis(project)
+    ids = niche.resolve_group_phrases([agency])
+    rows = niche.scan_urls(ids, "google", depth=10)
+    assert [row["url"] for row in rows] == [
+        "https://tie-a.example/page",
+        "https://tie-m.example/page",
+        "https://tie-z.example/page",
+    ]
+    candidates = niche.select_reference_candidates(
+        ids, engine="google", depth=10, references_requested=5
+    )
+    assert [row["url"] for row in candidates] == [
+        "https://tie-a.example/page",
+        "https://tie-m.example/page",
+        "https://tie-z.example/page",
     ]
 
 

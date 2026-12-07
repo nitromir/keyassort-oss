@@ -287,6 +287,41 @@ def test_cli_content_commands_use_the_same_service(
     state = json.loads(capsys.readouterr().out)
     assert state["readiness"]["brief"] is True
 
+    source_id = task["captures"][0]["sourceVersionId"]
+    code = main(
+        [
+            "content",
+            "source",
+            str(project.path),
+            source_id,
+            "--limit",
+            "100",
+        ]
+    )
+    assert code == 0
+    chunk = json.loads(capsys.readouterr().out)
+    assert "Fake retained body" in chunk["content"]
+
+    code = main(["content", "sources", str(project.path), "--task", task["taskId"]])
+    assert code == 0
+    sources = json.loads(capsys.readouterr().out)
+    assert sources["total"] == 5
+
+    code = main(["content", "tasks", str(project.path), "--page", page_id])
+    assert code == 0
+    tasks = json.loads(capsys.readouterr().out)
+    assert [item["taskId"] for item in tasks["tasks"]] == [task["taskId"]]
+
+    code = main(["content", "task", str(project.path), task["taskId"]])
+    assert code == 0
+    single = json.loads(capsys.readouterr().out)
+    assert single["taskId"] == task["taskId"]
+
+    code = main(["content", "events", str(project.path), task["taskId"]])
+    assert code == 0
+    events = json.loads(capsys.readouterr().out)
+    assert events["events"][0]["type"] == "task_queued"
+
     code = main(["content", "exports", str(project.path), "--page", page_id])
     assert code == 0
     exports = json.loads(capsys.readouterr().out)

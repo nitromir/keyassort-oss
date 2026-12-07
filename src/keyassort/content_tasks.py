@@ -790,7 +790,10 @@ class TaskWorker:
         self.kap_path = Path(kap_path)
         self.tasks_dir = _task_dir(self.kap_path)
         self.sources = SourceStore(self.kap_path)
-        self.provider = provider or FakeReaderProvider()
+        # Fake only exists when a test process asks for it explicitly.
+        self.provider = provider
+        if self.provider is None and _fake_enabled():
+            self.provider = FakeReaderProvider()
         self.jina_provider = None
         self.interval = max(0.05, float(interval))
         self.lease_seconds = max(1.0, float(lease_seconds))
@@ -1117,6 +1120,10 @@ class TaskWorker:
     def _provider_for(self, task: dict[str, Any]) -> Any:
         name = str(task.get("provider") or "")
         if name == "fake":
+            if self.provider is None:
+                raise ReaderConfigError(
+                    "fake reader is test-only; set KEYASSORT_CONTENT_FAKE=1 for tests"
+                )
             return self.provider
         if name == "jina":
             if self.jina_provider is None:

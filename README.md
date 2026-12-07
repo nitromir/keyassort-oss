@@ -12,8 +12,8 @@ inspection; always keep backups of your `.kap` files.
 
 ## Status
 
-The toolkit is tested against a real 48 MB `.kap` project (285 tests pass).
-It covers the day-to-day operations on an existing `.kap` project:
+The toolkit is tested against a real 48 MB `.kap` project (826 tests pass,
+1 skipped). It covers the day-to-day operations on an existing `.kap` project:
 
 - open a `.kap` project read-only or read/write;
 - work in a KeyAssort-like dual-pane workspace: cluster and result trees,
@@ -29,6 +29,8 @@ It covers the day-to-day operations on an existing `.kap` project:
 - analyse top thematic sites and top URLs per phrase/group/cluster;
 - collect SERP, Wordstat and suggestions through XMLRiver;
 - split mixed-language groups and organise groups by language;
+- plan content pages, capture real references, register brief/map/draft/self-check
+  artifacts, and export a private page pack;
 - validate the database and vacuum it;
 - run everything from a CLI or a local web UI.
 
@@ -66,17 +68,27 @@ ka content pages project.kap --json
 ka content artifacts project.kap --page PAGE_ID --task TASK_ID
 ka content export project.kap --page PAGE_ID --task TASK_ID -o page-pack.zip --mode full
 ka content exports project.kap --page PAGE_ID
+ka content sources project.kap --task TASK_ID
+ka content source project.kap SOURCE_VERSION_ID --limit 4000
+ka content tasks project.kap --page PAGE_ID
+ka content task project.kap TASK_ID
 ka web project.kap --port 8765
+ka-content-mcp project.kap
 ```
 
-The content commands read and write only the `<project.kap>.content/` sidecar.
-`content export` accepts registered snapshots, artifacts and immutable source
-versions; `metadata` mode omits retained bodies. The Jina reader is the
-production default and is enabled only when `JINA_API_KEY` is present. The
-deterministic fake reader is test-only and is exposed only when
-`KEYASSORT_CONTENT_FAKE=1`. The same service backs the HTTP routes and
-the web UI. A scoped MCP adapter is not installed in this build; MCP parity is
-therefore explicitly unsupported, while CLI and HTTP share one operation layer.
+The content commands never write the `.kap` database. They use only the
+`<project.kap>.content/` sidecar; `content export` writes its ZIP to the chosen
+destination. `content export` accepts registered snapshots, artifacts and
+immutable source versions; `metadata` mode omits retained bodies. The Jina
+reader is the production default and is enabled only when `JINA_API_KEY` is
+present. The deterministic fake reader is test-only and is exposed only when
+`KEYASSORT_CONTENT_FAKE=1`. HTTP routes, the web UI, CLI and the MCP stdio
+server all use the same services.
+
+`ka-content-mcp` is scoped to one `.kap` file and exposes bounded reads plus
+private export. Task start/stop and KAP writes are not exposed through MCP;
+those remain HTTP/UI operations. The server speaks JSON-RPC over stdio, one
+JSON object per line, and never prints logs to stdout.
 
 ## Web UI
 

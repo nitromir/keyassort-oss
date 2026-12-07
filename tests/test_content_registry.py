@@ -406,7 +406,7 @@ def test_content_screen_markup_uses_real_sidecar_api() -> None:
         "self-check",
         "Регистрация отклонена",
         "Приватный экспорт",
-        "MCP-адаптер",
+        "ka-content-mcp",
         "ka content export",
     ):
         assert marker in script, marker

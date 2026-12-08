@@ -127,12 +127,17 @@ Second task: 821f62ca96414c91a066bfe5daf15254.
 | Outline | 4096 | 455 / 1820 / 2275 | 307.90 | stop, map/brief registered |
 | Section s1 | 4096 | 1775 / 1264 / 3039 | 243.56 | stop, checkpoint saved |
 | Section s2 | 4096 | 2105 / 532 / 2637 | 217.44 | stop, draft registered |
-| Self-check | 4096 | unknown | unknown | dispatched, response lost |
+| Self-check (original dispatch) | 4096 | unknown | unknown | harness ended in flight; delivery/usage remain unknown |
+| Self-check (authorized retry) | 4096 | 2597 / 4096 / 6693 | 191.71 | response received, `finish_reason=length`; invalid JSON; not registered |
 
 The coordinator's outer 1,200-second harness deadline terminated the process
-while self-check was in flight. This was a harness defect, not an application
-profile limit. It is not a provider timeout or a passed self-check. No complete
-page-pack ZIP was produced, success was not forced, and no paid repeat was sent.
+while the original self-check was in flight. This was a harness defect, not an
+application profile limit. The authorized retry returned a response, but it ended
+with `finish_reason=length` at 4,096 output tokens and failed JSON parsing
+(`Expecting value`, line 1 column 1). This is not a provider timeout or a passed
+self-check. The response body was not persisted, so only provider metadata and
+the parser failure are known. No complete page-pack ZIP was produced and success
+was not forced.
 
 The public artifact service reports brief=true, draft=true,
 selfCheckPassed=false, goalCompleted=false. Registered versions:
@@ -141,11 +146,14 @@ selfCheckPassed=false, goalCompleted=false. Registered versions:
 - brief: 743bae5075b9c2df1a557e5c7692ae15
 - draft: b22bc653e01b8a904784c78e78df9fa6
 
-Known second-run LLM usage is 9,547 tokens; the interrupted self-check retains
-15,621 held tokens (entry still reserved, actual=null). Unknown delivery is not
-zero usage. The first run's unknown reservation also remains unchanged. The
-stopped task remains waiting_agent until normal stale-owner recovery expires;
-it has not been manually rewritten to claim completion.
+Before retry, the second task had 9,547 known LLM tokens. The authorized retry
+settled 6,693 tokens (2,597 input / 4,096 output); current ledger totals are
+16,240 used, 15,621 held and 161,795 remaining. Original unknown self-check
+operation `1717ca0b65bd4c5d8484515c1eec574d` remains reserved (`actual=null`); it
+was not cleared or treated as zero. New operation `ed946825e7fb4bae9fe5f8368f05cbe5`
+is settled at 6,693 tokens. The first run's separate unknown reservation remains
+unchanged. The task is now `waiting_user`; readiness remains
+`selfCheckPassed=false`, `goalCompleted=false`, with no self-check artifact or ZIP.
 
 Local evidence: vikna-apk/review-checks/content-live-20261208/, especially
 profile-driven/provider-calls.json, llm-response-1..4.json, current-status.json,
@@ -165,10 +173,13 @@ and live-draft.md are real partial outputs, not an accepted/self-checked pack.
   above belongs to the previous UI pass.
 - The interruption exposed missing LLM recovery: Reader unknown retries existed,
   but authoring had no unresolved Reader attempt and could not resume. Same-task
-  retry_unknown now requires explicit paid consent, honors task revision, reuses
+  `retry_unknown` now requires paid consent, honors task revision, reuses
   checkpoints and the original ledger, and never clears the unknown reservation.
-  A UI control exposes that action; its click/confirmation flow has not yet been
-  browser-tested.
+  An authorized live retry reused the saved checkpoints and made exactly one
+  self-check dispatch; it made no Jina, reading, outline or section calls. The
+  response was truncated/non-JSON. The current retry path does not cover a known
+  malformed authoring response (`failureKind=null`); no further paid retry was
+  attempted. The UI click/confirmation flow remains untested.
 - A failing-first TaskService/TaskWorker regression reproduced the missing path.
   After the fix it completes with exactly one new self-check call, no Reader,
   reading, outline or section replay, a new ledger entry and unchanged held
@@ -178,9 +189,11 @@ and live-draft.md are real partial outputs, not an accepted/self-checked pack.
   suite result. Evidence: profile-targeted-checks.json and
   profile-ui-roundtrip.json in the coordinator evidence directory.
 
-Full live acceptance remains open pending an explicitly authorized new
-self-check attempt. Model self-check is heuristic, not independent factual
-verification. No publication or working-runtime change is implied.
+Full live acceptance remains open: the authorized retry returned truncated
+non-JSON output, so there is no self-check artifact or export. No further retry
+was attempted because the current recovery path does not cover this known-invalid
+response. Model self-check is heuristic, not independent factual verification.
+No publication or working-runtime change is implied.
 
 ## Historical records (superseded where different above)
 

@@ -37,11 +37,17 @@ def _page(kap_path: Path) -> str:
         return str(page["pageId"])
 
 
-def _run(kap_path: Path, messages: list[dict]) -> list[dict]:
+def _run(
+    kap_path: Path, messages: list[dict], allow_mutations: bool = False
+) -> list[dict]:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    argv = [sys.executable, "-m", "keyassort.content_mcp"]
+    if allow_mutations:
+        argv.append("--allow-mutations")
+    argv.append(str(kap_path))
     process = subprocess.run(
-        [sys.executable, "-m", "keyassort.content_mcp", str(kap_path)],
+        argv,
         input="\n".join(json.dumps(item, ensure_ascii=False) for item in messages)
         + "\n",
         capture_output=True,
@@ -153,3 +159,39 @@ def test_mcp_requires_a_real_project() -> None:
     )
     assert process.returncode == 2
     assert "project not found" in process.stderr
+
+
+def test_mcp_mutations_are_opt_in(kap_path: Path) -> None:
+    """P2-9: read-only by default; --allow-mutations unlocks the write tools."""
+    page_id = _page(kap_path)
+    prepare_call = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "content_task_prepare",
+            "arguments": {"page_id": page_id, "provider": "fake"},
+        },
+    }
+    readonly = _run(
+        kap_path,
+        [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, prepare_call],
+    )
+    readonly_by_id = {item["id"]: item for item in readonly}
+    listed = {item["name"] for item in readonly_by_id[1]["result"]["tools"]}
+    assert "content_task_prepare" not in listed
+    denied = readonly_by_id[2]["result"]
+    assert denied["isError"] is True
+    assert "mutations are disabled" in denied["content"][0]["text"]
+
+    allowed = _run(
+        kap_path,
+        [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, prepare_call],
+        allow_mutations=True,
+    )
+    allowed_by_id = {item["id"]: item for item in allowed}
+    unlocked = {item["name"] for item in allowed_by_id[1]["result"]["tools"]}
+    assert {"content_task_prepare", "content_task_start"} <= unlocked
+    payload = json.loads(allowed_by_id[2]["result"]["content"][0]["text"])
+    assert payload["pageId"] == page_id
+    assert payload["plan"] is not None

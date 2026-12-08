@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .content import ContentError, ContentService
+from .content import ContentError, ContentService, replace_retrying
 from .content_artifacts import ArtifactService
 from .content_sources import SourceError, SourceStore
 
@@ -59,7 +59,7 @@ def _atomic_json(path: Path, payload: Any) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        replace_retrying(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -154,8 +154,16 @@ class ExportService:
             entries[f"sources/{source_id}/clean.md"] = clean
             entries[f"sources/{source_id}/meta.json"] = _json_bytes(meta)
         artifact_records = []
+        self_check_state = state.get("selfCheck") or {}
+        current_check = self_check_state.get("current")
         for kind in ("brief", "map", "draft", "self_check"):
-            version = (state.get("latest") or {}).get(kind)
+            if kind == "self_check":
+                # KA-AUTO-28: only the *current* (matching) check may be exported
+                # as the article's self-check.  A stale or blocked check must
+                # never be shipped as a passed check for a newer draft.
+                version = current_check
+            else:
+                version = (state.get("latest") or {}).get(kind)
             if not version:
                 continue
             record = {
@@ -192,6 +200,11 @@ class ExportService:
             "pack": state.get("pack"),
             "sources": source_records,
             "artifacts": artifact_records,
+            "selfCheck": {
+                "state": self_check_state.get("state"),
+                "current": current_check is not None,
+                "artifactVersionId": (current_check or {}).get("artifactVersionId"),
+            },
             "mode": mode,
             "notes": [
                 "only registered sidecar data is included",
@@ -318,7 +331,7 @@ class ExportService:
                 os.fsync(handle.fileno())
             data = Path(temporary).read_bytes()
             digest = _sha256(data)
-            os.replace(temporary, target)
+            replace_retrying(temporary, target)
             return digest, len(data)
         finally:
             if os.path.exists(temporary):

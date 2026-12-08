@@ -378,6 +378,173 @@ def cmd_content_llm_profile(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cli_llm_profile() -> dict[str, Any] | None:
+    from .content_llm_store import LLMProfileStore, LLMProfileStoreError
+
+    try:
+        return LLMProfileStore().load()
+    except LLMProfileStoreError as exc:
+        raise ContentError(str(exc)) from exc
+
+
+def cmd_content_llm_profile_set(args: argparse.Namespace) -> int:
+    from .content_llm import LLMProfileError, profile_from_mapping
+    from .content_llm_store import LLMProfileStore, LLMProfileStoreError
+
+    # KA-AUTO-10: the CLI never takes a raw key.  Only an ``env:NAME``/``os:NAME``
+    # reference is accepted; the value is resolved server-side at call time.
+    secret_ref = args.secret_ref.strip()
+    profile = {
+        "base_url": args.base_url.strip(),
+        "model": args.model.strip(),
+        "secret_ref": secret_ref,
+        "timeout_seconds": float(args.timeout_seconds),
+        "max_output_tokens": int(args.max_output_tokens),
+        "context_window_tokens": args.context_window_tokens,
+        "temperature": args.temperature,
+        "allow_loopback": args.allow_loopback,
+        "input_token_bound": args.input_token_bound,
+    }
+    try:
+        validated = profile_from_mapping(profile)
+        saved = LLMProfileStore().save(validated.to_dict())
+    except (LLMProfileError, LLMProfileStoreError) as exc:
+        raise ContentError(str(exc)) from exc
+    _print_json({"ok": True, "profile": saved})
+    return 0
+
+
+def cmd_content_task_prepare(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        payload = TaskService(project).prepare(
+            args.page,
+            goal=args.goal,
+            provider=args.provider,
+            commission_draft=args.commission,
+            execution_mode=args.execution_mode,
+            llm_profile=_cli_llm_profile(),
+            max_total_tokens=args.max_total_tokens,
+            commission_reason=args.commission_reason,
+        )
+    _print_json(payload)
+    return 0
+
+
+def cmd_content_task_start(args: argparse.Namespace) -> int:
+    with _open(args, readonly=False) as project:
+        payload = TaskService(project).start(
+            args.page,
+            goal=args.goal,
+            provider=args.provider,
+            commission_draft=args.commission,
+            idempotency_key=args.idempotency_key,
+            expected_plan_digest=args.plan_digest,
+            expected_input_snapshot_id=args.snapshot or "",
+            expected_page_record_revision=args.page_record_revision,
+            execution_mode=args.execution_mode,
+            llm_profile=_cli_llm_profile(),
+            max_total_tokens=args.max_total_tokens,
+            commission_reason=args.commission_reason,
+        )
+    _print_json(payload)
+    return 0
+
+
+def cmd_content_task_control(args: argparse.Namespace) -> int:
+    """pause/cancel/resume/recover — мутации задачи через тот же сервис."""
+    with _open(args, readonly=False) as project:
+        service = TaskService(project)
+        if args.task_action == "recover":
+            payload = service.recover(
+                args.task_id,
+                args.recover_action,
+                attempt_id=args.attempt_id,
+                candidate_url=args.candidate_url,
+                reason=args.reason,
+                allow_paid=args.allow_paid,
+                expected_job_revision=args.job_revision,
+            )
+        else:
+            method = {
+                "pause": service.request_pause,
+                "cancel": service.request_cancel,
+                "resume": service.resume,
+            }[args.task_action]
+            payload = method(args.task_id)
+    _print_json(payload)
+    return 0
+
+
+def _cli_batch_prepare(project: KapProject, args: argparse.Namespace) -> dict[str, Any]:
+    from .content_batch import BatchService
+    from .content_llm import LLMProfileError, profile_digest, profile_from_mapping
+
+    raw = _cli_llm_profile()
+    if raw is None:
+        raise ContentError("LLM profile is not configured")
+    try:
+        profile = profile_from_mapping(raw)
+    except LLMProfileError as exc:
+        raise ContentError(str(exc)) from exc
+    content = ContentService(project)
+    pages = []
+    for page_id in args.page:
+        snapshot = content.latest_snapshot(page_id)
+        if snapshot is None:
+            raise ContentError(f"no input snapshot for page {page_id}")
+        page = content.get_page(page_id)
+        pages.append(
+            {
+                "pageId": page_id,
+                "pageTitle": page.get("workingTitle"),
+                "inputSnapshotId": snapshot.get("inputSnapshotId"),
+                "pageRecordRevision": snapshot.get("pageRecordRevision"),
+            }
+        )
+    return BatchService(project).prepare(
+        pages,
+        goal=args.goal,
+        provider=args.provider,
+        profile_digest=profile_digest(profile),
+        secret_ref=profile.secret_ref,
+        max_total_tokens=args.max_total_tokens,
+        commission_draft=args.commission,
+        idempotency_key=args.idempotency_key,
+        profile=profile.nonsecret(),
+    )
+
+
+def cmd_content_batch_prepare(args: argparse.Namespace) -> int:
+    with _open(args, readonly=True) as project:
+        payload = _cli_batch_prepare(project, args)
+    _print_json(payload)
+    return 0
+
+
+def cmd_content_batch_start(args: argparse.Namespace) -> int:
+    from .content_batch import BatchService
+
+    with _open(args, readonly=True) as project:
+        preview = _cli_batch_prepare(project, args)
+    with _open(args, readonly=False) as project:
+        payload = BatchService(project).start(
+            preview["plan"],
+            expected_plan_digest=args.plan_digest,
+            idempotency_key=args.idempotency_key,
+        )
+    _print_json(payload)
+    return 0
+
+
+def cmd_content_batch_control(args: argparse.Namespace) -> int:
+    from .content_batch import BatchService
+
+    with _open(args, readonly=False) as project:
+        payload = getattr(BatchService(project), args.batch_action)(args.batch_id)
+    _print_json(payload)
+    return 0
+
+
 def cmd_import(args: argparse.Namespace) -> int:
     if args.clear and args.group is not None:
         raise KapError("--clear clears the left tab; omit --group")
@@ -1553,6 +1720,112 @@ def build_parser() -> argparse.ArgumentParser:
     )
     content_profile.add_argument("project")
     content_profile.set_defaults(func=cmd_content_llm_profile)
+
+    content_profile_set = content_sub.add_parser(
+        "llm-profile-set",
+        help="store the nonsecret LLM profile (secret via os/env)",
+        allow_abbrev=False,
+    )
+    content_profile_set.add_argument("project")
+    content_profile_set.add_argument("--base-url", required=True)
+    content_profile_set.add_argument("--model", required=True)
+    content_profile_set.add_argument("--secret-ref", default="")
+    content_profile_set.add_argument("--timeout-seconds", type=float, default=120)
+    content_profile_set.add_argument("--max-output-tokens", type=int, default=4096)
+    content_profile_set.add_argument("--context-window-tokens", type=int, default=None)
+    content_profile_set.add_argument("--temperature", type=float, default=None)
+    content_profile_set.add_argument("--allow-loopback", action="store_true")
+    content_profile_set.add_argument("--input-token-bound", type=int, default=None)
+    content_profile_set.set_defaults(func=cmd_content_llm_profile_set)
+
+    _content_goal = ("references", "brief", "draft")
+
+    content_task_prepare = content_sub.add_parser(
+        "task-prepare", help="prepare a task and print its confirmed plan"
+    )
+    content_task_prepare.add_argument("project")
+    content_task_prepare.add_argument("--page", required=True)
+    content_task_prepare.add_argument("--goal", choices=_content_goal, default="references")
+    content_task_prepare.add_argument("--provider", choices=("fake", "jina"), default="jina")
+    content_task_prepare.add_argument("--commission", action="store_true")
+    content_task_prepare.add_argument(
+        "--execution-mode", choices=("manual", "auto"), default="manual"
+    )
+    content_task_prepare.add_argument("--max-total-tokens", type=int, default=0)
+    content_task_prepare.add_argument("--commission-reason", default="")
+    content_task_prepare.set_defaults(func=cmd_content_task_prepare)
+
+    content_task_start = content_sub.add_parser(
+        "task-start", help="start a task with the confirmed plan digest"
+    )
+    content_task_start.add_argument("project")
+    content_task_start.add_argument("--page", required=True)
+    content_task_start.add_argument("--plan-digest", required=True)
+    content_task_start.add_argument("--snapshot", default="")
+    content_task_start.add_argument("--page-record-revision", type=int, default=None)
+    content_task_start.add_argument("--goal", choices=_content_goal, default="references")
+    content_task_start.add_argument("--provider", choices=("fake", "jina"), default="jina")
+    content_task_start.add_argument("--commission", action="store_true")
+    content_task_start.add_argument("--idempotency-key", default="")
+    content_task_start.add_argument(
+        "--execution-mode", choices=("manual", "auto"), default="manual"
+    )
+    content_task_start.add_argument("--max-total-tokens", type=int, default=0)
+    content_task_start.add_argument("--commission-reason", default="")
+    content_task_start.set_defaults(func=cmd_content_task_start)
+
+    content_task_control = content_sub.add_parser(
+        "task-control", help="pause, cancel, resume or recover a task"
+    )
+    content_task_control.add_argument("project")
+    content_task_control.add_argument("task_id")
+    content_task_control.add_argument(
+        "task_action", choices=("pause", "cancel", "resume", "recover")
+    )
+    content_task_control.add_argument(
+        "--recover-action",
+        default="",
+        help="retry, retry_unknown, replace, skip or accept_limits",
+    )
+    content_task_control.add_argument("--attempt-id", default="")
+    content_task_control.add_argument("--candidate-url", default="")
+    content_task_control.add_argument("--reason", default="")
+    content_task_control.add_argument("--allow-paid", action="store_true")
+    content_task_control.add_argument("--job-revision", type=int, default=None)
+    content_task_control.set_defaults(func=cmd_content_task_control)
+
+    content_batch_prepare = content_sub.add_parser(
+        "batch-prepare", help="prepare a batch and print its confirmed plan"
+    )
+    content_batch_prepare.add_argument("project")
+    content_batch_prepare.add_argument("--page", action="append", required=True)
+    content_batch_prepare.add_argument("--goal", choices=_content_goal, default="draft")
+    content_batch_prepare.add_argument("--provider", choices=("fake", "jina"), default="jina")
+    content_batch_prepare.add_argument("--max-total-tokens", type=int, required=True)
+    content_batch_prepare.add_argument("--commission", action="store_true")
+    content_batch_prepare.add_argument("--idempotency-key", default="")
+    content_batch_prepare.set_defaults(func=cmd_content_batch_prepare)
+
+    content_batch_start = content_sub.add_parser(
+        "batch-start", help="start a batch with the confirmed plan digest"
+    )
+    content_batch_start.add_argument("project")
+    content_batch_start.add_argument("--page", action="append", required=True)
+    content_batch_start.add_argument("--plan-digest", required=True)
+    content_batch_start.add_argument("--goal", choices=_content_goal, default="draft")
+    content_batch_start.add_argument("--provider", choices=("fake", "jina"), default="jina")
+    content_batch_start.add_argument("--max-total-tokens", type=int, required=True)
+    content_batch_start.add_argument("--commission", action="store_true")
+    content_batch_start.add_argument("--idempotency-key", default="")
+    content_batch_start.set_defaults(func=cmd_content_batch_start)
+
+    content_batch_control = content_sub.add_parser(
+        "batch-control", help="pause, cancel or resume a batch"
+    )
+    content_batch_control.add_argument("project")
+    content_batch_control.add_argument("batch_id")
+    content_batch_control.add_argument("batch_action", choices=("pause", "cancel", "resume"))
+    content_batch_control.set_defaults(func=cmd_content_batch_control)
 
     imp = subparsers.add_parser("import", help="import phrases from CSV or XLSX")
     imp.add_argument("project")

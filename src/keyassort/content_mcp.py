@@ -2,8 +2,9 @@
 
 Run ``ka-content-mcp <project.kap>``.  The process is bound to one project and
 speaks JSON-RPC over stdio (one JSON object per line).  Every tool is a thin
-wrapper over the same services used by the HTTP routes and the CLI; task
-mutation and KAP writes are intentionally not exposed here.
+wrapper over the same services used by the HTTP routes and the CLI.  Reads are
+always available; task/batch mutations exist behind the explicit
+``--allow-mutations`` opt-in because a read tool must never spend money.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from .content_sources import SourceStore
 from .content_tasks import TaskService
 from .kap import KapProject
 
-__all__ = ["main", "serve", "TOOLS"]
+__all__ = ["MUTATION_TOOLS", "main", "serve", "TOOLS"]
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -164,6 +165,148 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+MUTATION_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "content_task_prepare",
+        "description": "Preview a task plan and its confirmed digest (spends nothing).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "page_id": {"type": "string"},
+                "goal": {"type": "string", "enum": ["references", "brief", "draft"]},
+                "provider": {"type": "string", "enum": ["fake", "jina"]},
+                "commission": {"type": "boolean"},
+                "execution_mode": {"type": "string", "enum": ["manual", "auto"]},
+                "max_total_tokens": {"type": "integer", "minimum": 0},
+                "commission_reason": {"type": "string"},
+            },
+            "required": ["page_id"],
+        },
+    },
+    {
+        "name": "content_task_start",
+        "description": (
+            "Start a task. Requires the confirmed plan digest from prepare; "
+            "this may spend money."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "page_id": {"type": "string"},
+                "plan_digest": {"type": "string"},
+                "goal": {"type": "string", "enum": ["references", "brief", "draft"]},
+                "provider": {"type": "string", "enum": ["fake", "jina"]},
+                "commission": {"type": "boolean"},
+                "idempotency_key": {"type": "string"},
+                "input_snapshot_id": {"type": "string"},
+                "page_record_revision": {"type": "integer"},
+                "execution_mode": {"type": "string", "enum": ["manual", "auto"]},
+                "max_total_tokens": {"type": "integer", "minimum": 0},
+                "commission_reason": {"type": "string"},
+            },
+            "required": ["page_id", "plan_digest"],
+        },
+    },
+    {
+        "name": "content_task_control",
+        "description": "Pause, cancel, resume or recover a task.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "action": {
+                    "type": "string",
+                    "enum": ["pause", "cancel", "resume", "recover"],
+                },
+                "recover_action": {"type": "string"},
+                "attempt_id": {"type": "string"},
+                "candidate_url": {"type": "string"},
+                "reason": {"type": "string"},
+                "allow_paid": {"type": "boolean"},
+                "expected_job_revision": {"type": "integer"},
+            },
+            "required": ["task_id", "action"],
+        },
+    },
+    {
+        "name": "content_batch_prepare",
+        "description": "Preview a batch plan and its confirmed digest (spends nothing).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "page_ids": {"type": "array", "items": {"type": "string"}},
+                "goal": {"type": "string", "enum": ["references", "brief", "draft"]},
+                "provider": {"type": "string", "enum": ["fake", "jina"]},
+                "max_total_tokens": {"type": "integer", "minimum": 1},
+                "commission": {"type": "boolean"},
+                "idempotency_key": {"type": "string"},
+            },
+            "required": ["page_ids", "max_total_tokens"],
+        },
+    },
+    {
+        "name": "content_batch_start",
+        "description": (
+            "Start a batch. Requires the confirmed plan digest from prepare; "
+            "this may spend money."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "page_ids": {"type": "array", "items": {"type": "string"}},
+                "plan_digest": {"type": "string"},
+                "goal": {"type": "string", "enum": ["references", "brief", "draft"]},
+                "provider": {"type": "string", "enum": ["fake", "jina"]},
+                "max_total_tokens": {"type": "integer", "minimum": 1},
+                "commission": {"type": "boolean"},
+                "idempotency_key": {"type": "string"},
+            },
+            "required": ["page_ids", "plan_digest", "max_total_tokens"],
+        },
+    },
+    {
+        "name": "content_batch_control",
+        "description": "Pause, cancel or resume a batch.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "batch_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["pause", "cancel", "resume"]},
+            },
+            "required": ["batch_id", "action"],
+        },
+    },
+    {
+        "name": "content_llm_profile_set",
+        "description": (
+            "Store the nonsecret LLM profile. Only an env:NAME or os:NAME "
+            "secret reference is accepted; a raw key is rejected."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "base_url": {"type": "string"},
+                "model": {"type": "string"},
+                "secret_ref": {"type": "string"},
+                "timeout_seconds": {"type": "number"},
+                "max_output_tokens": {"type": "integer"},
+                "context_window_tokens": {"type": "integer"},
+                "temperature": {"type": "number"},
+                "allow_loopback": {"type": "boolean"},
+                "input_token_bound": {"type": "integer"},
+            },
+            "required": ["base_url", "model"],
+        },
+    },
+]
+
+_MUTATION_NAMES = {tool["name"] for tool in MUTATION_TOOLS}
+
+
+def _tools(allow_mutations: bool) -> list[dict[str, Any]]:
+    return TOOLS + MUTATION_TOOLS if allow_mutations else TOOLS
+
+
 def _text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
@@ -193,7 +336,102 @@ def _int(args: dict[str, Any], name: str, default: int) -> int:
         raise ToolError(f"{name} must be an integer") from exc
 
 
-def _call_tool(project_path: str, name: str, args: dict[str, Any]) -> Any:
+def _int_or_none(args: dict[str, Any], name: str) -> int | None:
+    value = args.get(name)
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ToolError(f"{name} must be an integer") from exc
+
+
+def _float_or_none(args: dict[str, Any], name: str) -> float | None:
+    value = args.get(name)
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ToolError(f"{name} must be a number") from exc
+
+
+def _flag(args: dict[str, Any], name: str) -> bool:
+    value = args.get(name)
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def _page_ids(args: dict[str, Any]) -> list[str]:
+    value = args.get("page_ids")
+    if isinstance(value, str):
+        value = [item.strip() for item in value.split(",")]
+    if not isinstance(value, list):
+        raise ToolError("page_ids must be a list of page ids")
+    ids = [str(item).strip() for item in value if str(item).strip()]
+    if not ids:
+        raise ToolError("page_ids is required")
+    return ids
+
+
+def _llm_profile() -> dict[str, Any] | None:
+    from .content_llm_store import LLMProfileStore
+
+    return LLMProfileStore().load()
+
+
+def _batch_prepare(project_path: str, args: dict[str, Any]) -> Any:
+    from .content_batch import BatchService
+    from .content_llm import LLMProfileError, profile_digest, profile_from_mapping
+
+    raw = _llm_profile()
+    if raw is None:
+        raise ToolError("LLM profile is not configured")
+    try:
+        profile = profile_from_mapping(raw)
+    except LLMProfileError as exc:
+        raise ToolError(str(exc)) from exc
+    content = ContentService
+    pages = []
+    with KapProject(project_path, readonly=True) as project:
+        service = content(project)
+        for page_id in _page_ids(args):
+            snapshot = service.latest_snapshot(page_id)
+            if snapshot is None:
+                raise ToolError(f"no input snapshot for page {page_id}")
+            page = service.get_page(page_id)
+            pages.append(
+                {
+                    "pageId": page_id,
+                    "pageTitle": page.get("workingTitle"),
+                    "inputSnapshotId": snapshot.get("inputSnapshotId"),
+                    "pageRecordRevision": snapshot.get("pageRecordRevision"),
+                }
+            )
+        return BatchService(project).prepare(
+            pages,
+            goal=_optional(args, "goal") or "draft",
+            provider=_optional(args, "provider") or "jina",
+            profile_digest=profile_digest(profile),
+            secret_ref=profile.secret_ref,
+            max_total_tokens=_int(args, "max_total_tokens", 0),
+            commission_draft=_flag(args, "commission"),
+            idempotency_key=_optional(args, "idempotency_key"),
+            profile=profile.nonsecret(),
+        )
+
+
+def _call_tool(
+    project_path: str,
+    name: str,
+    args: dict[str, Any],
+    allow_mutations: bool = False,
+) -> Any:
+    if name in _MUTATION_NAMES and not allow_mutations:
+        raise ToolError(
+            "mutations are disabled; restart the server with --allow-mutations"
+        )
     if name == "content_pages":
         with KapProject(project_path, readonly=True) as project:
             return ContentService(project).list_pages()
@@ -266,6 +504,99 @@ def _call_tool(project_path: str, name: str, args: dict[str, Any]) -> Any:
                 task_id=_optional(args, "task_id"),
                 input_snapshot_id=_optional(args, "input_snapshot_id"),
             )
+    if name == "content_task_prepare":
+        with KapProject(project_path, readonly=True) as project:
+            return TaskService(project).prepare(
+                _require(args, "page_id"),
+                goal=_optional(args, "goal") or "references",
+                provider=_optional(args, "provider") or "jina",
+                commission_draft=_flag(args, "commission"),
+                execution_mode=_optional(args, "execution_mode") or "manual",
+                llm_profile=_llm_profile(),
+                max_total_tokens=_int(args, "max_total_tokens", 0),
+                commission_reason=_optional(args, "commission_reason"),
+            )
+    if name == "content_task_start":
+        with KapProject(project_path, readonly=False) as project:
+            return TaskService(project).start(
+                _require(args, "page_id"),
+                goal=_optional(args, "goal") or "references",
+                provider=_optional(args, "provider") or "jina",
+                commission_draft=_flag(args, "commission"),
+                idempotency_key=_optional(args, "idempotency_key"),
+                expected_plan_digest=_require(args, "plan_digest"),
+                expected_input_snapshot_id=_optional(args, "input_snapshot_id"),
+                expected_page_record_revision=_int_or_none(
+                    args, "page_record_revision"
+                ),
+                execution_mode=_optional(args, "execution_mode") or "manual",
+                llm_profile=_llm_profile(),
+                max_total_tokens=_int(args, "max_total_tokens", 0),
+                commission_reason=_optional(args, "commission_reason"),
+            )
+    if name == "content_task_control":
+        action = _require(args, "action")
+        with KapProject(project_path, readonly=False) as project:
+            service = TaskService(project)
+            if action == "recover":
+                return service.recover(
+                    _require(args, "task_id"),
+                    _require(args, "recover_action"),
+                    attempt_id=_optional(args, "attempt_id"),
+                    candidate_url=_optional(args, "candidate_url"),
+                    reason=_optional(args, "reason"),
+                    allow_paid=_flag(args, "allow_paid"),
+                    expected_job_revision=_int_or_none(args, "expected_job_revision"),
+                )
+            method = {
+                "pause": service.request_pause,
+                "cancel": service.request_cancel,
+                "resume": service.resume,
+            }.get(action)
+            if method is None:
+                raise ToolError("unknown task action")
+            return method(_require(args, "task_id"))
+    if name == "content_batch_prepare":
+        return _batch_prepare(project_path, args)
+    if name == "content_batch_start":
+        from .content_batch import BatchService
+
+        preview = _batch_prepare(project_path, args)
+        with KapProject(project_path, readonly=False) as project:
+            return BatchService(project).start(
+                preview["plan"],
+                expected_plan_digest=_require(args, "plan_digest"),
+                idempotency_key=_optional(args, "idempotency_key"),
+            )
+    if name == "content_batch_control":
+        from .content_batch import BatchService
+
+        action = _require(args, "action")
+        if action not in ("pause", "cancel", "resume"):
+            raise ToolError("unknown batch action")
+        with KapProject(project_path, readonly=False) as project:
+            return getattr(BatchService(project), action)(_require(args, "batch_id"))
+    if name == "content_llm_profile_set":
+        from .content_llm import LLMProfileError, profile_from_mapping
+        from .content_llm_store import LLMProfileStore, LLMProfileStoreError
+
+        profile = {
+            "base_url": _require(args, "base_url"),
+            "model": _require(args, "model"),
+            "secret_ref": _optional(args, "secret_ref"),
+            "timeout_seconds": _float_or_none(args, "timeout_seconds") or 120.0,
+            "max_output_tokens": _int(args, "max_output_tokens", 4096),
+            "context_window_tokens": _int_or_none(args, "context_window_tokens"),
+            "temperature": _float_or_none(args, "temperature"),
+            "allow_loopback": _flag(args, "allow_loopback"),
+            "input_token_bound": _int_or_none(args, "input_token_bound"),
+        }
+        try:
+            validated = profile_from_mapping(profile)
+            saved = LLMProfileStore().save(validated.to_dict())
+        except (LLMProfileError, LLMProfileStoreError) as exc:
+            raise ToolError(str(exc)) from exc
+        return {"ok": True, "profile": saved}
     raise ToolError(f"unknown tool: {name}")
 
 
@@ -277,7 +608,11 @@ def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
     }
 
 
-def _handle(project_path: str, request: Any) -> dict[str, Any] | None:
+def _handle(
+    project_path: str,
+    request: Any,
+    allow_mutations: bool = False,
+) -> dict[str, Any] | None:
     if not isinstance(request, dict):
         return _error(None, -32600, "invalid request")
     request_id = request.get("id")
@@ -305,7 +640,7 @@ def _handle(project_path: str, request: Any) -> dict[str, Any] | None:
         return {
             "jsonrpc": "2.0",
             "id": request_id,
-            "result": {"tools": TOOLS},
+            "result": {"tools": _tools(allow_mutations)},
         }
     if method == "tools/call":
         params = request.get("params") or {}
@@ -316,7 +651,7 @@ def _handle(project_path: str, request: Any) -> dict[str, Any] | None:
         if not isinstance(arguments, dict):
             return _error(request_id, -32602, "arguments must be an object")
         try:
-            payload = _call_tool(project_path, name, arguments)
+            payload = _call_tool(project_path, name, arguments, allow_mutations)
             result = {
                 "content": [{"type": "text", "text": _text(payload)}],
                 "isError": False,
@@ -341,6 +676,7 @@ def serve(
     project_path: str | Path,
     in_stream: BinaryIO,
     out_stream: BinaryIO,
+    allow_mutations: bool = False,
 ) -> None:
     path = str(Path(project_path))
     for raw in in_stream:
@@ -355,12 +691,15 @@ def serve(
                 if isinstance(request, list):
                     items = [
                         item
-                        for item in (_handle(path, entry) for entry in request)
+                        for item in (
+                            _handle(path, entry, allow_mutations)
+                            for entry in request
+                        )
                         if item is not None
                     ]
                     response = items or None
                 else:
-                    response = _handle(path, request)
+                    response = _handle(path, request, allow_mutations)
             except Exception as exc:  # keep the protocol alive on a bad call
                 response = _error(
                     request.get("id") if isinstance(request, dict) else None,
@@ -375,14 +714,24 @@ def serve(
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    allow_mutations = "--allow-mutations" in args
+    args = [arg for arg in args if arg != "--allow-mutations"]
     project = args[0] if args else ""
     if not project:
-        print("usage: ka-content-mcp <project.kap>", file=sys.stderr)
+        print(
+            "usage: ka-content-mcp [--allow-mutations] <project.kap>",
+            file=sys.stderr,
+        )
         return 2
     if not Path(project).is_file():
         print(f"project not found: {project}", file=sys.stderr)
         return 2
-    serve(project, sys.stdin.buffer, sys.stdout.buffer)
+    serve(
+        project,
+        sys.stdin.buffer,
+        sys.stdout.buffer,
+        allow_mutations=allow_mutations,
+    )
     return 0
 
 

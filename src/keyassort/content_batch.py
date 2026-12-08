@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from .content import ContentError, ContentService
+from .content import ContentError, ContentService, replace_retrying
 
 __all__ = [
     "BatchError",
@@ -36,6 +36,11 @@ BATCH_SCHEMA_VERSION = 1
 _ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _BATCH_LOCK = threading.RLock()
 
+# KA-AUTO-02 / D5: only a provider-wide failure pauses the whole batch.  A
+# page-local failure (a checkpoint write, an unknown delivery, a missing budget
+# for one page) keeps that page paused and frees the queue for the rest.
+_GLOBAL_FAILURE_KINDS = frozenset({"auth", "quota", "rate_limit", "budget_exhausted"})
+
 
 class BatchError(ContentError):
     """Invalid batch transition, binding or concurrent writer."""
@@ -43,6 +48,15 @@ class BatchError(ContentError):
 
 class BudgetError(BatchError):
     """A reservation cannot fit the confirmed token budget."""
+
+
+class _PlanStale(BatchError):
+    """The frozen batch page binding no longer matches the live page.
+
+    Raised before any reader/LLM dispatch so a page whose input snapshot or
+    assignments changed after the batch was confirmed is parked for a new
+    preview instead of being silently re-targeted to the newer snapshot.
+    """
 
 
 def _now() -> str:
@@ -64,7 +78,7 @@ def _atomic_json(path: Path, payload: Any) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        replace_retrying(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -495,15 +509,60 @@ class BatchService:
             batch = self.store.load(batch_id)
             if batch.get("state") != "paused":
                 raise BatchError("only a paused batch can resume")
+            # KA-AUTO-02: return operator-paused pages to an executable state so
+            # resume continues the same child task instead of skipping the page.
+            resumed: str | None = None
+            resumed_task: str = ""
+            for page in batch["plan"]["pages"]:
+                if page.get("state") == "paused" and page.get("resumable"):
+                    page["state"] = "running"
+                    page["reason"] = None
+                    page["resumable"] = False
+                    if resumed is None:
+                        resumed = str(page["pageId"])
+                        resumed_task = str(page.get("taskId") or "")
             batch["state"] = "queued"
             batch["phase"] = "queued"
             batch["requestedState"] = None
             batch["pauseReason"] = None
+            if resumed is not None:
+                batch["currentPageId"] = resumed
+                # KA-AUTO-02: the durable resume intent is the only thing that
+                # lets the runner continue a paused child.  A page paused
+                # individually (outside a batch command) carries no such intent
+                # and must not be silently resumed by a runner tick.
+                batch["resumeIntent"] = {"pageId": resumed, "taskId": resumed_task}
             batch["revision"] = int(batch.get("revision") or 0) + 1
             batch["updatedAt"] = _now()
             self._event(batch, "batch_resumed", {})
             self.store.save(batch)
             return self.summary(batch)
+
+    def consume_resume_intent(
+        self, batch_id: str, page_id: str, task_id: str
+    ) -> bool:
+        """Confirm and clear a durable batch-resume intent for one child.
+
+        KA-AUTO-02: the runner may continue a paused child only when the batch
+        itself was resumed for exactly that page/task.  An individual page pause
+        leaves no intent, so its child stays paused.  The intent is consumed
+        atomically so a later, unrelated individual pause is never resumed.
+        """
+        if not task_id:
+            return False
+        with _BATCH_LOCK, self.store.lock():
+            batch = self.store.load(batch_id)
+            intent = batch.get("resumeIntent") or {}
+            if (
+                str(intent.get("pageId") or "") != page_id
+                or str(intent.get("taskId") or "") != task_id
+            ):
+                return False
+            batch["resumeIntent"] = None
+            batch["revision"] = int(batch.get("revision") or 0) + 1
+            batch["updatedAt"] = _now()
+            self.store.save(batch)
+            return True
 
     def _request(self, batch_id: str, action: str, reason: str = "") -> dict[str, Any]:
         with _BATCH_LOCK, self.store.lock():
@@ -533,9 +592,13 @@ class BatchService:
                 if action == "cancel" and page["state"] in ("pending", "running"):
                     page["state"] = "skipped"
                     page["reason"] = "batch cancelled"
+                    page["resumable"] = False
                 elif action == "pause" and page["state"] == "running":
                     page["state"] = "paused"
                     page["reason"] = batch.get("pauseReason") or "paused by operator"
+                    # KA-AUTO-02: a resume must continue this page's child task
+                    # (only then is the page resumable), not skip it.
+                    page["resumable"] = bool(page.get("taskId"))
             batch["revision"] = int(batch.get("revision") or 0) + 1
             batch["updatedAt"] = _now()
             self._event(batch, f"batch_{batch['state']}", {"acknowledged": True})
@@ -580,6 +643,86 @@ class BatchService:
             batch["updatedAt"] = _now()
             self.store.save(batch)
             return self.summary(batch)
+
+    def ensure_page_batch(
+        self,
+        *,
+        page_id: str,
+        page_title: Any,
+        snapshot_id: str,
+        page_record_revision: int,
+        goal: str,
+        provider: str,
+        profile: Mapping[str, Any],
+        profile_digest: str,
+        secret_ref: str,
+        max_total_tokens: int,
+        task_id: str,
+    ) -> str:
+        """Durable single-page ledger for a standalone auto task (KA-AUTO-11).
+
+        A standalone autonomous run must be accounted by the same durable token
+        ledger as a batch, so an external auto-start can never dispatch with an
+        unbounded ``budget=None`` fallback.  Returns the batch id; the page is
+        already bound to ``task_id`` so the runner waits instead of dispatching
+        the same page twice.
+        """
+        for record in self.store.list():
+            for page in (record.get("plan") or {}).get("pages") or []:
+                if page.get("taskId") == task_id:
+                    return str(record["batchId"])
+        plan: dict[str, Any] = {
+            "schemaVersion": BATCH_SCHEMA_VERSION,
+            "projectId": self._project_id(),
+            "goal": goal,
+            "provider": provider,
+            "profileDigest": str(profile_digest or ""),
+            "secretRef": str(secret_ref or ""),
+            "maxTotalTokens": int(max_total_tokens),
+            "commissionDraft": goal == "draft",
+            "pages": [
+                {
+                    "order": 0,
+                    "pageId": page_id,
+                    "pageTitle": page_title,
+                    "inputSnapshotId": snapshot_id,
+                    "pageRecordRevision": int(page_record_revision or 0),
+                    "goal": goal,
+                    "commissionDraft": goal == "draft",
+                    "taskId": task_id,
+                    "state": "running",
+                    "reason": None,
+                }
+            ],
+            "llmProfile": dict(profile or {}),
+        }
+        plan["planDigest"] = hashlib.sha256(
+            _canonical(plan).encode("utf-8")
+        ).hexdigest()[:32]
+        plan["preparedAt"] = _now()
+        batch = {
+            "schemaVersion": BATCH_SCHEMA_VERSION,
+            "batchId": uuid.uuid4().hex,
+            "projectId": plan["projectId"],
+            "plan": plan,
+            "planDigest": plan["planDigest"],
+            "idempotencyKey": f"single:{task_id}",
+            "state": "running",
+            "phase": "running",
+            "requestedState": None,
+            "revision": 1,
+            "createdAt": _now(),
+            "updatedAt": _now(),
+            "events": [],
+            "ledger": {
+                "maxTotalTokens": int(max_total_tokens),
+                "entries": {},
+            },
+            "currentPageId": page_id,
+        }
+        with _BATCH_LOCK, self.store.lock():
+            self.store.save(batch)
+        return str(batch["batchId"])
 
     def reserve(
         self,
@@ -814,7 +957,9 @@ class BatchRunner:
         with KapProject(self.kap_path) as project:
             service = BatchService(project)
             batch = service.store.load(batch_id)
-            if _terminal(batch):
+            if _terminal(batch) or (
+                batch.get("state") == "paused" and not batch.get("requestedState")
+            ):
                 return
             tasks = TaskService(project)
             request = batch.get("requestedState")
@@ -827,15 +972,44 @@ class BatchRunner:
                     current_task = None
             if request:
                 if current_page and current_task and not _task_terminal(current_task):
-                    if request == "cancel" and current_task["state"] != "cancelling":
+                    state = str(current_task.get("state") or "")
+                    if request == "pause":
+                        # A child that has already come to rest (paused, or
+                        # waiting on a decision) has stopped dispatching work,
+                        # so the batch pause is confirmed and can be
+                        # acknowledged.  Only an in-flight or still-pausing
+                        # child keeps the request open.
+                        if state in ("paused", "waiting_user"):
+                            service.acknowledge(batch_id, request)
+                            return
+                        if state != "pausing":
+                            tasks.request_pause(current_task["taskId"])
+                        return
+                    if state != "cancelling":
                         tasks.request_cancel(current_task["taskId"])
-                    elif request == "pause" and current_task["state"] != "pausing":
-                        tasks.request_pause(current_task["taskId"])
                     return
                 service.acknowledge(batch_id, request)
                 return
             if current_page and current_task is not None:
-                if not _task_terminal(current_task) and current_task["state"] not in (
+                child_state = str(current_task.get("state") or "")
+                if child_state == "paused":
+                    # KA-AUTO-02: continue the same child only for a durable
+                    # batch-resume intent.  An individual page pause carries no
+                    # intent: keep it and free the queue for the other pages
+                    # (D5) instead of silently resuming it here.
+                    if service.consume_resume_intent(
+                        batch_id,
+                        str(current_page["pageId"]),
+                        str(current_task.get("taskId") or ""),
+                    ):
+                        try:
+                            tasks.resume(current_task["taskId"])
+                        except TaskError:
+                            pass
+                        return
+                    self._settle_page(service, batch_id, current_page, current_task)
+                    return
+                if not _task_terminal(current_task) and child_state not in (
                     "paused",
                     "waiting_user",
                 ):
@@ -884,13 +1058,23 @@ class BatchRunner:
                 return
             try:
                 task = self._start_task(service, tasks, batch, page, ledger["remaining"])
+            except _PlanStale as exc:
+                # The frozen page binding changed after the batch was confirmed:
+                # park the page for a new preview without any reader/LLM call.
+                service.mark_page(
+                    batch_id,
+                    page["pageId"],
+                    state="paused",
+                    reason=str(exc),
+                )
+                return
             except BatchError:
                 raise
             except (TaskError, ValueError) as exc:
                 service.mark_page(
                     batch_id,
                     page["pageId"],
-                    state="failed",
+                    state="paused" if getattr(exc, "stale", False) else "failed",
                     reason=str(exc),
                 )
                 return
@@ -939,7 +1123,12 @@ class BatchRunner:
                 state="paused",
                 reason=str(task.get("failureReason") or state or "needs a decision"),
             )
-        if task.get("failureKind") and state != "succeeded":
+        if str(task.get("failureKind") or "") in _GLOBAL_FAILURE_KINDS and (
+            state != "succeeded"
+        ):
+            # KA-AUTO-02/D5: a provider-wide failure (auth/quota/rate-limit or
+            # a shared token exhaustion) stops the whole batch.  A page-local
+            # failure keeps this page paused and lets the queue continue.
             service.pause(
                 batch_id,
                 reason=f"provider_stop:{task['failureKind']}",
@@ -992,6 +1181,8 @@ class BatchRunner:
             raise BatchError("batch has no pinned LLM profile")
         profile["secret_ref"] = plan["secretRef"]
         goal = str(plan.get("goal") or "brief")
+        frozen_snapshot = str(page.get("inputSnapshotId") or "")
+        frozen_revision = int(page.get("pageRecordRevision") or 0)
         prepared = tasks.prepare(
             page["pageId"],
             provider=plan.get("provider") or "jina",
@@ -1006,6 +1197,18 @@ class BatchRunner:
         if not prepared.get("canStart"):
             raise BatchError(str(prepared.get("blockedReason") or "task cannot start"))
         confirmed = prepared["plan"]
+        # The live page binding must still match what the batch was frozen with.
+        # If it drifted (a newer snapshot or page revision appeared after Start)
+        # the child task would adopt input the operator never confirmed, so park
+        # the page for a fresh preview instead of silently re-targeting it.
+        if (
+            str(confirmed.get("inputSnapshotId") or "") != frozen_snapshot
+            or int(confirmed.get("pageRecordRevision") or 0) != frozen_revision
+        ):
+            raise _PlanStale(
+                "input snapshot changed after the batch was confirmed; "
+                "prepare a new batch preview"
+            )
         return tasks.start(
             page["pageId"],
             provider=plan.get("provider") or "jina",
@@ -1017,8 +1220,8 @@ class BatchRunner:
             commission_reason="batch-commissioned article",
             batch_id=str(batch["batchId"]),
             expected_plan_digest=confirmed["planDigest"],
-            expected_input_snapshot_id=confirmed["inputSnapshotId"],
-            expected_page_record_revision=confirmed["pageRecordRevision"],
+            expected_input_snapshot_id=frozen_snapshot,
+            expected_page_record_revision=frozen_revision,
         )
 
 

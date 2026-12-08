@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .content import ContentError, ContentService
+from .content import ContentError, ContentService, replace_retrying
 from .content_sources import SourceError, SourceStore
 from .content_tasks import TaskService
 
@@ -35,6 +35,109 @@ KINDS = {
 AUTHORING_GOALS = ("brief", "draft")
 _ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _HEADING_RE = re.compile(r"^#{1,3} \S", re.MULTILINE)
+
+
+def _row_identity(row: Any) -> tuple[int, int, int]:
+    return (
+        int(row.get("rowId") or 0),
+        int(row.get("phraseId") or 0),
+        int(row.get("tabId") or 0),
+    )
+
+
+def _row_namespace(row: Any) -> str:
+    """The namespace a snapshot result row actually lives in (its tab)."""
+    return str(row.get("tab") or "").strip()
+
+
+_NAMESPACE_KEYS = ("namespace", "tab", "pane")
+
+
+def _declared_namespaces(item: Any) -> list[str]:
+    """Every namespace a query explicitly states (namespace/tab/pane)."""
+    return [
+        str(item.get(key)).strip()
+        for key in _NAMESPACE_KEYS
+        if item.get(key) not in (None, "")
+    ]
+
+
+def validate_row_dispositions(
+    snapshot: dict[str, Any],
+    queries: Any,
+    sections: Any,
+) -> list[dict[str, Any]]:
+    """KA-AUTO-05: nothing but the qualified row identity disposes a result row.
+
+    A snapshot can hold several result rows that share one master ``phraseId``
+    with different display text, so coverage by ``masterPhraseIds`` alone is not
+    proof that every row was considered.  Each row must be disposed exactly once
+    by its qualified identity (``rowId`` alongside its own ``phraseId`` and, when
+    supplied, ``tabId``), with a strict disposition: ``excluded`` plus a reason
+    or ``section:<known id>``.  A missing, duplicated, foreign or tab-mismatched
+    row, a missing section or an unknown disposition raises ``ValueError``.
+
+    A snapshot without resolved leaf rows (cluster-only scope) disposes nothing
+    and never invents a row id for the cluster namespace.  Returns the
+    normalised query list; the input is not mutated.
+    """
+    rows = snapshot.get("rows") or []
+    if not rows:
+        return [dict(item) for item in queries or [] if isinstance(item, dict)]
+    by_row = {
+        _row_identity(row)[0]: row
+        for row in rows
+        if isinstance(row, dict)
+    }
+    section_choices = {
+        f"section:{item.get('sectionId')}"
+        for item in sections or []
+        if isinstance(item, dict) and item.get("sectionId")
+    }
+    seen: set[int] = set()
+    normalised: list[dict[str, Any]] = []
+    for item in queries or []:
+        if not isinstance(item, dict):
+            raise ValueError("outline query must be an object")
+        try:
+            row_id = int(item.get("rowId"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("outline query has no result rowId") from exc
+        row = by_row.get(row_id)
+        if row is None:
+            raise ValueError("outline query is not a snapshot result row")
+        identity = _row_identity(row)
+        if int(item.get("phraseId") or 0) != identity[1]:
+            raise ValueError("outline query phraseId does not match its row")
+        if item.get("tabId") is not None and int(item.get("tabId") or 0) != identity[2]:
+            raise ValueError("outline query tabId does not match its row")
+        # KA-AUTO-05: a qualified identity is not enough; a query may not claim a
+        # foreign namespace (tab/pane) that the snapshot row does not live in.
+        # Every explicitly stated namespace field is checked, so a query cannot
+        # pass by naming the matching namespace while contradicting it elsewhere.
+        row_namespace = _row_namespace(row)
+        if row_namespace and any(
+            value != row_namespace for value in _declared_namespaces(item)
+        ):
+            raise ValueError("outline query namespace does not match its row")
+        if row_id in seen:
+            raise ValueError("outline disposes the same result row twice")
+        disposition = str(item.get("disposition") or "").strip()
+        if disposition == "excluded":
+            if not str(item.get("reason") or "").strip():
+                raise ValueError("excluded query needs a reason")
+        elif disposition.startswith("section:"):
+            if disposition not in section_choices:
+                raise ValueError("outline query points at a missing section")
+        else:
+            raise ValueError("outline query has an unknown disposition")
+        seen.add(row_id)
+        normalised.append(
+            {**item, "rowId": row_id, "phraseId": identity[1], "disposition": disposition}
+        )
+    if set(by_row) - seen:
+        raise ValueError("outline does not dispose every result row")
+    return normalised
 
 
 class ArtifactError(ContentError):
@@ -59,7 +162,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        replace_retrying(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -261,7 +364,9 @@ class ArtifactService:
                 page, snapshot, task, source_ids, snapshot_id
             )
         elif kind == "map":
-            parsed = self._validate_map(text, page_id, snapshot_id, task, source_ids)
+            parsed = self._validate_map(
+                text, page_id, snapshot_id, snapshot, task, source_ids
+            )
         elif kind == "draft":
             if not text.strip():
                 raise ArtifactError("draft.md is empty")
@@ -536,6 +641,7 @@ class ArtifactService:
         text: str,
         page_id: str,
         snapshot_id: str,
+        snapshot: dict[str, Any],
         task: dict[str, Any] | None,
         source_ids: list[str],
     ) -> dict[str, Any]:
@@ -573,13 +679,32 @@ class ArtifactService:
         queries = payload.get("queries") or []
         if not isinstance(queries, list):
             raise ArtifactError("map.json queries must be a list")
-        for item in queries:
-            if not isinstance(item, dict) or not item.get("disposition"):
-                raise ArtifactError("map.json query needs a disposition")
+        # KA-AUTO-05: an autonomous map must dispose every snapshot row by its
+        # qualified identity before it is written.  The mode comes from the task
+        # (schema), never from the submitted fields, so a map that simply omits
+        # every rowId cannot downgrade to the lenient master-phrase check.
+        is_auto = bool(task) and str(
+            (task.get("plan") or {}).get("executionMode") or ""
+        ) == "auto"
+        if is_auto:
             try:
-                int(item.get("phraseId"))
-            except (TypeError, ValueError) as exc:
-                raise ArtifactError("map.json query has no phraseId") from exc
+                payload["queries"] = validate_row_dispositions(
+                    snapshot, queries, payload.get("sections")
+                )
+            except ValueError as exc:
+                raise ArtifactError(
+                    f"map.json query disposition is invalid: {exc}"
+                ) from exc
+        else:
+            # Legacy manual map without qualified identities keeps the lenient
+            # per-query shape check for backward compatibility.
+            for item in queries:
+                if not isinstance(item, dict) or not item.get("disposition"):
+                    raise ArtifactError("map.json query needs a disposition")
+                try:
+                    int(item.get("phraseId"))
+                except (TypeError, ValueError) as exc:
+                    raise ArtifactError("map.json query has no phraseId") from exc
         limitations = payload.get("limitations") or []
         if not isinstance(limitations, list):
             raise ArtifactError("map.json limitations must be a list")
@@ -647,14 +772,38 @@ class ArtifactService:
                     raise ArtifactError(
                         "reading checkpoint block does not resolve in the source body"
                     )
-        master_ids = {int(value) for value in snapshot.get("masterPhraseIds") or []}
-        disposed = {
-            int(item.get("phraseId"))
-            for item in payload.get("queries") or []
-            if item.get("phraseId") is not None
-        }
-        if master_ids - disposed:
-            raise ArtifactError("map.json does not dispose every result row")
+        queries = [
+            item for item in payload.get("queries") or [] if isinstance(item, dict)
+        ]
+        # KA-AUTO-05: the strict validator is chosen by the task type/schema, not
+        # by whether this particular map happens to carry a rowId.  An auto map
+        # that simply omits every rowId must not fall back to the lenient
+        # master-phrase check; a legacy manual map without qualified identities
+        # keeps that compatibility check.
+        is_auto = bool(task) and str(
+            (task.get("plan") or {}).get("executionMode") or ""
+        ) == "auto"
+        if is_auto or any(item.get("rowId") is not None for item in queries):
+            try:
+                validate_row_dispositions(snapshot, queries, payload.get("sections"))
+            except ValueError as exc:
+                raise ArtifactError(
+                    f"map.json query disposition is invalid: {exc}"
+                ) from exc
+        else:
+            # Legacy map without qualified identities: keep the master-phrase
+            # coverage check.  It is stored for compatibility but is not proof
+            # of per-row completeness.
+            master_ids = {
+                int(value) for value in snapshot.get("masterPhraseIds") or []
+            }
+            disposed = {
+                int(item.get("phraseId"))
+                for item in queries
+                if item.get("phraseId") is not None
+            }
+            if master_ids - disposed:
+                raise ArtifactError("map.json does not dispose every result row")
         comparable = 0
         target_language = 0
         language = str(page.get("language") or "")

@@ -65,7 +65,9 @@ def _wait(service: TaskService, task_id: str, state: str) -> dict:
     raise AssertionError(f"task stayed {service.get_task(task_id)['state']}")
 
 
-def _packed_page(project: KapProject, target: str) -> tuple[str, dict]:
+def _packed_page(
+    project: KapProject, target: str, *, goal: str = "brief"
+) -> tuple[str, dict]:
     content = ContentService(project)
     page = content.create_page(title="Export page", target_url=target, language="en")
     content.assign_group(page["pageId"], _group(project, "agency"))
@@ -84,12 +86,16 @@ def _packed_page(project: KapProject, target: str) -> tuple[str, dict]:
         )
     content.build_snapshot(page["pageId"], engine="google", depth=20, references=5)
     service = TaskService(project)
-    prepared = service.prepare(page["pageId"], provider="fake", goal="brief")
+    commission = goal == "draft"
+    prepared = service.prepare(
+        page["pageId"], provider="fake", goal=goal, commission_draft=commission
+    )
     plan = prepared["plan"]
     task = service.start(
         page["pageId"],
         provider="fake",
-        goal="brief",
+        goal=goal,
+        commission_draft=commission,
         expected_plan_digest=plan["planDigest"],
         expected_input_snapshot_id=plan["inputSnapshotId"],
         expected_page_record_revision=plan["pageRecordRevision"],
@@ -135,20 +141,49 @@ def _packed_page(project: KapProject, target: str) -> tuple[str, dict]:
         "limitations": [],
     }
     artifacts = ArtifactService(project)
-    artifacts.register(
+    map_meta = artifacts.register(
         page["pageId"],
         "map",
         "map.json",
         json.dumps(map_payload),
         task_id=waiting["taskId"],
     )
-    artifacts.register(
+    brief_meta = artifacts.register(
         page["pageId"],
         "brief",
         "brief.md",
         "# Export brief\n\nBody",
         task_id=waiting["taskId"],
     )
+    if commission:
+        draft_meta = artifacts.register(
+            page["pageId"],
+            "draft",
+            "draft.md",
+            "# Export draft\n\nBody",
+            task_id=waiting["taskId"],
+            commission="test ordered draft",
+        )
+        artifacts.register(
+            page["pageId"],
+            "self_check",
+            "self-check.json",
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "pageId": page["pageId"],
+                    "inputSnapshotId": snapshot["inputSnapshotId"],
+                    "result": "passed",
+                    "artifactVersionIds": [
+                        map_meta["artifact"]["artifactVersionId"],
+                        brief_meta["artifact"]["artifactVersionId"],
+                        draft_meta["artifact"]["artifactVersionId"],
+                    ],
+                    "note": "author self-check against these versions",
+                }
+            ),
+            task_id=waiting["taskId"],
+        )
     return str(page["pageId"]), waiting
 
 
@@ -336,6 +371,58 @@ def test_cli_content_commands_use_the_same_service(
     exports = json.loads(capsys.readouterr().out)
     assert exports["total"] == 1
     assert exports["exports"][0]["sha256"] == payload["sha256"]
+
+
+def test_export_receipt_survives_a_restart(
+    project: KapProject, tmp_path: Path
+) -> None:
+    """QA28: после рестарта рецепт и архив остаются и воспроизводятся бит-в-бит."""
+    page_id, task = _packed_page(project, "https://example.com/export-restart")
+    destination = tmp_path / "restart-pack.zip"
+    first = ExportService(project).export_page(
+        page_id, str(destination), mode="full", task_id=task["taskId"]
+    )
+    assert destination.is_file()
+    # Рестарт сервера: свежий процесс открывает тот же сайдкар с диска.
+    with KapProject(project.path, readonly=True) as reopened:
+        service = ExportService(reopened)
+        listed = service.list_exports(page_id)
+        assert listed["total"] == 1
+        assert listed["exports"][0]["exportId"] == first["exportId"]
+        again = service.export_page(
+            page_id, str(destination), mode="full", task_id=task["taskId"]
+        )
+        # Архив детерминирован, поэтому повторный экспорт совпадает по sha256.
+        assert again["sha256"] == first["sha256"]
+    assert hashlib.sha256(destination.read_bytes()).hexdigest() == first["sha256"]
+    with zipfile.ZipFile(destination) as archive:
+        assert "manifest.json" in archive.namelist()
+
+
+def test_export_of_ordered_draft_keeps_current_self_check_after_restart(
+    project: KapProject, tmp_path: Path
+) -> None:
+    """QA28: заказанный draft и его актуальный self-check экспортируются после рестарта."""
+    page_id, task = _packed_page(
+        project, "https://example.com/export-draft", goal="draft"
+    )
+    destination = tmp_path / "draft-pack.zip"
+    first = ExportService(project).export_page(
+        page_id, str(destination), mode="full", task_id=task["taskId"]
+    )
+    with zipfile.ZipFile(destination) as archive:
+        names = archive.namelist()
+    assert any(name.startswith("artifacts/draft/") for name in names)
+    assert any(name.startswith("artifacts/self_check/") for name in names)
+    with KapProject(project.path, readonly=True) as reopened:
+        state = ArtifactService(reopened).read_page(page_id, task_id=task["taskId"])
+        assert state["latest"]["draft"] is not None
+        assert state["selfCheck"]["current"] is not None
+        again = ExportService(reopened).export_page(
+            page_id, str(destination), mode="full", task_id=task["taskId"]
+        )
+        assert again["sha256"] == first["sha256"]
+    assert hashlib.sha256(destination.read_bytes()).hexdigest() == first["sha256"]
 
 
 def test_export_rejects_sidecar_destination_and_tampered_body(

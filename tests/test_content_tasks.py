@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import sqlite3
 import threading
 import time
@@ -14,6 +15,7 @@ pytest.importorskip("fastapi.testclient", reason="fastapi test client is require
 
 from _web_client import WriteClient as TestClient  # noqa: E402
 
+from keyassort import content_tasks  # noqa: E402
 from keyassort.content import ContentService  # noqa: E402
 from keyassort.content_sources import SourceStore  # noqa: E402
 from keyassort.content_tasks import (  # noqa: E402
@@ -1035,6 +1037,169 @@ def test_task_http_routes_and_worker(
         ).json()
         assert blocked["canStart"] is False
         assert "not configured" in blocked["blockedReason"]
+
+
+def test_start_takes_the_cross_process_lock(
+    project: KapProject, monkeypatch
+) -> None:
+    """P2-10: старт берёт общий межпроцессный лок, иначе два процесса создадут
+    две задачи на одну страницу."""
+    probes: list[Path] = []
+    real = content_tasks._file_lock
+
+    def spy(path):
+        probes.append(Path(path))
+        return real(path)
+
+    monkeypatch.setattr(content_tasks, "_file_lock", spy)
+    service = TaskService(project)
+    page_id = _page_with_candidates(project, "https://lock.example/")
+    _start(service, page_id, provider="fake")
+    assert (service.tasks_dir / ".lock") in probes
+
+
+def _cancel_from_another_process(kap_path: str, task_id: str, started, done) -> None:
+    """The CLI/MCP cancel write from a genuinely separate OS process."""
+    from keyassort.content_tasks import TaskService
+    from keyassort.kap import KapProject
+
+    started.set()
+    with KapProject(kap_path) as project:
+        TaskService(project).request_cancel(task_id)
+    done.set()
+
+
+def test_worker_read_modify_write_is_cross_process_atomic(
+    project: KapProject, monkeypatch
+) -> None:
+    """KA-AUTO-08: worker completion and another process's control write must be
+    serialized.  Both take the same file lock, so a cancel requested between the
+    worker's read and write is never clobbered by a stale object (a lost cancel
+    would trigger a paid second dispatch).  Two real processes; the barrier is
+    the local completion write, not a sleep and not a lock-call spy.
+    """
+    page_id = _page_with_candidates(project, "https://rmw.example/")
+    service = TaskService(project)
+    task = _start(service, page_id, provider="fake")
+
+    class CountingProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self._inner = FakeReaderProvider()
+
+        def capture(self, url: str) -> dict:
+            self.calls += 1
+            return self._inner.capture(url)
+
+    provider = CountingProvider()
+    worker = TaskWorker(project.path, provider=provider, interval=0.5)
+
+    # Deterministic barrier between the worker's read and its task write: the
+    # worker pauses inside its completion write, holding the file lock after the
+    # fix.  save_capture is a real local-I/O seam inside that read-modify-write.
+    entered = threading.Event()
+    release = threading.Event()
+    real_save = worker.sources.save_capture
+
+    def blocking_save(*args, **kwargs):
+        entered.set()
+        release.wait(10)
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(worker.sources, "save_capture", blocking_save)
+    worker.start()
+    try:
+        assert entered.wait(10), "worker never reached the completion write"
+
+        ctx = multiprocessing.get_context("spawn")
+        started = ctx.Event()
+        done = ctx.Event()
+        proc = ctx.Process(
+            target=_cancel_from_another_process,
+            args=(str(project.path), task["taskId"], started, done),
+        )
+        proc.start()
+        try:
+            assert started.wait(10), "control process never issued the cancel"
+            # Fixed code: the worker holds the file lock, so the cancel waits.
+            # Broken code: no lock is held, so the cancel is written at once.
+            blocked = not done.wait(2.0)
+        finally:
+            release.set()
+        proc.join(timeout=10)
+        assert not proc.is_alive(), "control process hung"
+        assert done.is_set(), "cancel write never completed"
+        final = _wait(
+            service, task["taskId"], ("cancelled", "succeeded", "failed"), timeout=8
+        )
+    finally:
+        _stop(worker)
+
+    assert blocked is True, "the control write was not serialized behind the worker"
+    assert final["state"] == "cancelled"
+    assert final["requestedState"] is None
+    # The cancel must stop the pipeline instead of being clobbered.  On the base
+    # bug the stale completion overwrote the request and every reference was
+    # still fetched (all 5 dispatched, state succeeded).
+    assert provider.calls < 5, "a lost cancel let the whole reference set dispatch"
+
+
+def test_cli_task_mutations_use_the_same_service(project: KapProject, capsys) -> None:
+    """P2-8: CLI даёт те же mutation-команды, что и HTTP (prepare/start/control)."""
+    from keyassort.cli import main
+
+    page_id = _page_with_candidates(project, "https://cli-tasks.example/")
+    code = main(
+        [
+            "content",
+            "task-prepare",
+            str(project.path),
+            "--page",
+            page_id,
+            "--provider",
+            "fake",
+        ]
+    )
+    assert code == 0
+    prepared = json.loads(capsys.readouterr().out)
+    assert prepared["canStart"] is True
+    plan = prepared["plan"]
+
+    code = main(
+        [
+            "content",
+            "task-start",
+            str(project.path),
+            "--page",
+            page_id,
+            "--provider",
+            "fake",
+            "--plan-digest",
+            plan["planDigest"],
+            "--snapshot",
+            plan["inputSnapshotId"],
+        ]
+    )
+    assert code == 0
+    task = json.loads(capsys.readouterr().out)
+    assert task["state"] == "queued"
+
+    code = main(
+        ["content", "task-control", str(project.path), task["taskId"], "cancel"]
+    )
+    assert code == 0
+    cancelled = json.loads(capsys.readouterr().out)
+    assert cancelled["taskId"] == task["taskId"]
+
+
+def test_cli_task_start_requires_a_plan_digest(project: KapProject, capsys) -> None:
+    """P2-8: без подтверждённого плана CLI отказывает, как HTTP (guard платного старта)."""
+    from keyassort.cli import main
+
+    page_id = _page_with_candidates(project, "https://cli-guard.example/")
+    with pytest.raises(SystemExit) as excinfo:
+        main(["content", "task-start", str(project.path), "--page", page_id])
+    assert excinfo.value.code == 2
 
 
 def test_copywriting_entry_opens_existing_registry(kap_path: Path, tmp_path: Path) -> None:

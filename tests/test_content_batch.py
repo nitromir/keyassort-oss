@@ -433,3 +433,103 @@ def test_ledger_survives_reload(project: KapProject) -> None:
     fresh = BatchService(project).get(batch["batchId"])
     assert fresh["ledger"]["used"] == 20
     assert fresh["ledger"]["maxTotalTokens"] == 1000
+
+
+def test_runner_parks_page_when_snapshot_changes_after_batch_start(
+    project: KapProject, monkeypatch
+) -> None:
+    """KA-AUTO-01: a child task must never adopt a snapshot the operator did
+    not confirm, even when it arrives after the batch was accepted."""
+
+    from keyassort.content_batch import BatchRunner
+    from keyassort.content_llm import LLMProfile, profile_digest
+    from keyassort.content_tasks import TaskService
+    from test_content_tasks import _page_with_candidates
+
+    monkeypatch.setenv("TEST_LLM_KEY", "test-secret")
+    page_id = _page_with_candidates(project, "https://example.com/batch-frozen")
+    frozen = ContentService(project).latest_snapshot(page_id)
+    profile = LLMProfile(
+        base_url="https://llm.example/v1",
+        model="model-1",
+        secret_ref="env:TEST_LLM_KEY",
+    )
+    service = BatchService(project)
+    preview = service.prepare(
+        [{"pageId": page_id, "inputSnapshotId": frozen["inputSnapshotId"]}],
+        goal="brief",
+        provider="fake",
+        profile_digest=profile_digest(profile),
+        secret_ref=profile.secret_ref,
+        max_total_tokens=200000,
+        profile=profile.nonsecret(),
+    )
+    batch = service.start(
+        preview["plan"], expected_plan_digest=preview["plan"]["planDigest"]
+    )
+    # A fresh snapshot with a larger reference set arrives after Start, before
+    # this page is dispatched.
+    newer = ContentService(project).build_snapshot(
+        page_id, engine="google", depth=20, references=6
+    )
+    assert newer["inputSnapshotId"] != frozen["inputSnapshotId"]
+
+    BatchRunner(project.path).advance(batch["batchId"])
+
+    current = BatchService(project).get(batch["batchId"])
+    page = current["plan"]["pages"][0]
+    assert page["state"] == "paused", page
+    assert page["taskId"] is None, page
+    # No child task was created for the unconfirmed snapshot (0 provider calls).
+    assert TaskService(project).list_tasks(page_id)["tasks"] == []
+
+
+def test_batch_pause_completes_once_the_child_is_paused(
+    project: KapProject, monkeypatch
+) -> None:
+    """KA-AUTO-02: a batch pause must be acknowledged once the child task has
+    stopped, instead of staying requested forever and blocking resume."""
+
+    from keyassort.content_batch import BatchRunner
+    from keyassort.content_tasks import FakeReaderProvider, TaskService, TaskWorker
+
+    monkeypatch.setenv("TEST_LLM_KEY", "test-secret")
+    batch, _ = _auto_batch(
+        project,
+        [
+            "https://example.com/batch-pause-a",
+            "https://example.com/batch-pause-b",
+        ],
+    )
+    # Drive the runner once so the first page owns a live child task.
+    BatchRunner(project.path).advance(batch["batchId"])
+    running = BatchService(project).get(batch["batchId"])
+    child_id = running["plan"]["pages"][0]["taskId"]
+    assert child_id, running
+
+    tasks = TaskService(project)
+    tasks.request_pause(child_id)  # child: queued -> pausing
+    BatchService(project).pause(batch["batchId"])  # batch: requestedState=pause
+
+    worker = TaskWorker(
+        project.path, provider=FakeReaderProvider(delay=0), interval=0.02
+    )
+    worker.start()
+    try:
+        deadline = time.monotonic() + 10
+        current = BatchService(project).get(batch["batchId"])
+        while time.monotonic() < deadline:
+            current = BatchService(project).get(batch["batchId"])
+            if current["state"] == "paused":
+                break
+            time.sleep(0.02)
+    finally:
+        worker.stop()
+
+    # The batch acknowledged the pause: no forever-pending requestedState.
+    assert current["state"] == "paused", current
+    assert current["requestedState"] is None, current
+    assert tasks.get_task(child_id)["state"] == "paused"
+    # Resume is accepted again and does not recreate the child task.
+    resumed = BatchService(project).resume(batch["batchId"])
+    assert resumed["state"] in ("queued", "running"), resumed

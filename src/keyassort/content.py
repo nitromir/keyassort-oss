@@ -15,6 +15,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +45,25 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def replace_retrying(temporary: str | Path, target: str | Path) -> None:
+    """Atomically move *temporary* onto *target*, tolerating Windows busies.
+
+    Windows can transiently deny ``os.replace`` with ``WinError 5`` while a
+    concurrent unlocked reader (a worker/UI poll) still holds the destination
+    open.  The read side already retries that window, so the writer must too
+    rather than leaking a spurious ``PermissionError`` that callers misread as
+    a save failure.
+    """
+    for attempt in range(10):
+        try:
+            os.replace(temporary, target)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.01 * (attempt + 1))
+
+
 def _atomic_write(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(
@@ -55,7 +75,7 @@ def _atomic_write(path: Path, payload: Any) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        replace_retrying(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)

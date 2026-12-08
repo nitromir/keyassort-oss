@@ -17,13 +17,14 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 from urllib.parse import urlsplit
 
-from .content import ContentError, ContentService
-from .content_batch import BatchError, BudgetError
+from .content import ContentError, ContentService, replace_retrying
+from .content_batch import BatchError, BudgetError, _file_lock
 from .content_llm import (
     LLMProfileError,
     profile_digest,
@@ -85,7 +86,7 @@ def _atomic_write(path: Path, payload: Any) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        replace_retrying(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -117,6 +118,32 @@ def _task_files(directory: Path) -> list[Path]:
 
 def _task_dir(kap_path: str | Path) -> Path:
     return Path(str(Path(kap_path)) + ".content") / "tasks"
+
+
+@contextmanager
+def _task_lock(path: Path) -> Iterator[None]:
+    """Межпроцессный замок старта задачи (тот же файловый лок, что у батчей)."""
+    try:
+        with _file_lock(path):
+            yield
+    except BatchError as exc:
+        raise TaskError(str(exc)) from exc
+
+
+@contextmanager
+def _task_write(tasks_dir: Path) -> Iterator[None]:
+    """Одна атомарная задача read-modify-write.
+
+    ``_TASK_LOCK`` (reentrant ``threading.RLock``) синхронизирует только потоки
+    одного процесса; ``_task_lock`` — общий файловый лок, который сериализует
+    запись между процессами (web/CLI/MCP и worker).  Оба берутся в одном
+    порядке (``_TASK_LOCK`` затем файловый лок) на всех write-путях, поэтому
+    инверсии нет.  Блок нельзя вкладывать в другой ``_task_write`` и нельзя
+    удерживать на время сети: ``_file_lock`` не реентерабелен, а сетевой вызов
+    должен идти вне лока (KA-AUTO-08).
+    """
+    with _TASK_LOCK, _task_lock(tasks_dir / ".lock"):
+        yield
 
 
 def _clean_text(value: Any) -> str:
@@ -328,6 +355,18 @@ class TaskService:
         failed = statuses.count("failed")
         unknown = statuses.count("unknown")
         in_flight = statuses.count("started")
+        # KA-AUTO-06: surface the LLM authoring local-save stage so the UI can
+        # offer the recovery action instead of leaving the task stuck.  Only a
+        # safe descriptor is exposed; the retained answer stays on disk.
+        active_recovery = task.get("authoringRecovery")
+        authoring_recovery = None
+        if isinstance(active_recovery, dict):
+            retained = active_recovery.get("retained")
+            authoring_recovery = {
+                "kind": active_recovery.get("kind") or "save_failed",
+                "stage": active_recovery.get("stage") or "authoring",
+                "available": isinstance(retained, dict) and bool(retained),
+            }
         return {
             "taskId": task.get("taskId"),
             "schemaVersion": task.get("schemaVersion"),
@@ -350,6 +389,7 @@ class TaskService:
             "failureKind": task.get("failureKind"),
             "limitedReason": task.get("limitedReason"),
             "recovery": task.get("recovery"),
+            "authoringRecovery": authoring_recovery,
             "result": task.get("result"),
             "attempts": [
                 {
@@ -659,7 +699,7 @@ class TaskService:
         commission_reason: str = "",
         batch_id: str = "",
     ) -> dict[str, Any]:
-        with _TASK_LOCK:
+        with _task_write(self.tasks_dir):
             return self._start(
                 page_id,
                 goal=goal,
@@ -687,9 +727,13 @@ class TaskService:
 
     @staticmethod
     def _stale(reason: str) -> TaskError:
-        return TaskError(
+        error = TaskError(
             f"confirmed preview plan is stale: {reason}; prepare the task again"
         )
+        # Machine-readable marker so callers (e.g. the batch runner) can park
+        # the page for a new preview instead of treating it as a hard failure.
+        error.stale = True
+        return error
 
     def _start(
         self,
@@ -826,7 +870,7 @@ class TaskService:
         after it has checked the files, schemas and version bindings.  HTTP and
         UI clients never submit a completion receipt directly.
         """
-        with _TASK_LOCK:
+        with _task_write(self.tasks_dir):
             task = self._load(task_id)
             if task.get("goal") not in ("brief", "draft"):
                 raise TaskError("task goal does not include authoring")
@@ -856,6 +900,8 @@ class TaskService:
             task["state"] = "succeeded"
             task["phase"] = "done"
             task["requestedState"] = None
+            task["failureReason"] = None
+            task["failureKind"] = None
             task["lease"] = None
             task["finishedAt"] = _now()
             task["updatedAt"] = _now()
@@ -884,7 +930,7 @@ class TaskService:
     # controls
     # ------------------------------------------------------------------
     def request_pause(self, task_id: str) -> dict[str, Any]:
-        with _TASK_LOCK:
+        with _task_write(self.tasks_dir):
             return self._request_pause(task_id)
 
     def _request_pause(self, task_id: str) -> dict[str, Any]:
@@ -931,7 +977,7 @@ class TaskService:
         return self._summary(task)
 
     def request_cancel(self, task_id: str) -> dict[str, Any]:
-        with _TASK_LOCK:
+        with _task_write(self.tasks_dir):
             return self._request_cancel(task_id)
 
     def _request_cancel(self, task_id: str) -> dict[str, Any]:
@@ -965,7 +1011,7 @@ class TaskService:
         return self._summary(task)
 
     def resume(self, task_id: str) -> dict[str, Any]:
-        with _TASK_LOCK:
+        with _task_write(self.tasks_dir):
             return self._resume(task_id)
 
     def _resume(self, task_id: str) -> dict[str, Any]:
@@ -974,8 +1020,28 @@ class TaskService:
             raise TaskError("only a paused task can resume")
         if task.get("requestedState"):
             raise TaskError("pause/cancel request is still pending")
-        task["state"] = "collecting" if task.get("phase") == "capture" else "queued"
+        if task.get("authoringRecovery"):
+            # KA-AUTO-06: a save failure raced with the pause and kept the
+            # already-received answer.  Persist it locally instead of resuming
+            # into a repeat request.
+            return self._recover_authoring_local_save(task, task_id)
+        if task.get("phase") == "authoring":
+            # An authoring task resumes into authoring, not the capture loop.
+            task["state"] = "waiting_agent"
+            # KA-AUTO-08: a confirmed quiescent pause released the pipeline, so
+            # ownership is transferred by clearing it.  A new worker may then
+            # claim atomically and continue from the durable checkpoint instead
+            # of being treated as an interrupted unknown delivery.
+            task["authoringWorkerId"] = None
+            task["authoringStartedAt"] = None
+            task["authoringHeartbeatAt"] = None
+        else:
+            task["state"] = (
+                "collecting" if task.get("phase") == "capture" else "queued"
+            )
         task["lease"] = None
+        task["failureReason"] = None
+        task["failureKind"] = None
         task["updatedAt"] = _now()
         self._append_event(task, "task_resumed", {"state": task["state"]})
         self._save(task)
@@ -999,7 +1065,7 @@ class TaskService:
         replacement must come from the frozen snapshot candidates.  Skipping
         and accepting a limited pack keep their diagnostic receipts.
         """
-        with _TASK_LOCK:
+        with _task_write(self.tasks_dir):
             task = self._load(task_id)
             if task.get("state") != "waiting_user":
                 raise TaskError("task does not wait for a user decision")
@@ -1089,7 +1155,14 @@ class TaskService:
                     task["failureReason"] = None
                     self._save(task)
                 return self._summary(task)
+            if action == "local_save" and task.get("authoringRecovery") is not None:
+                return self._recover_authoring_local_save(task, task_id)
             if target is None:
+                if action == "local_save":
+                    raise TaskError(
+                        "the received result is no longer available; it cannot be "
+                        "saved locally and a retry would call the provider"
+                    )
                 raise TaskError("no unresolved attempt to recover")
             source_url = str(target.get("sourceUrl") or "")
             if action == "local_save":
@@ -1234,6 +1307,51 @@ class TaskService:
             )
             self._save(task)
             return self._summary(task)
+
+    def _recover_authoring_local_save(
+        self, task: dict[str, Any], task_id: str
+    ) -> dict[str, Any]:
+        """Write a received-but-unsaved LLM result to the checkpoint (KA-AUTO-06).
+
+        The provider answer was already received and settled before the local
+        write failed.  This persists the retained state verbatim, so no provider
+        call is made and the known usage is not repeated or zeroed.  Called
+        inside ``_task_write``; it only writes the authoring checkpoint.
+        """
+        from .content_authoring import write_authoring_checkpoint
+
+        retained = (task.get("authoringRecovery") or {}).get("retained")
+        if not isinstance(retained, dict) or not retained:
+            # volatile answer is gone; retrying would call the provider again.
+            raise TaskError(
+                "the received authoring result is no longer available; it cannot "
+                "be saved locally and a retry would call the provider"
+            )
+        if str(retained.get("taskId") or "") != task_id:
+            raise TaskError("retained authoring result belongs to another task")
+        checkpoint = (
+            Path(str(self.project.path) + ".content")
+            / "authoring"
+            / f"{task_id}.json"
+        )
+        try:
+            write_authoring_checkpoint(checkpoint, retained)
+        except OSError as exc:
+            raise TaskError(f"local save failed again: {exc}") from exc
+        task["authoringRecovery"] = None
+        task["failureKind"] = None
+        task["failureReason"] = None
+        task["lease"] = None
+        task["requestedState"] = None
+        # The retained checkpoint is durable now, so any worker may continue.
+        task["authoringWorkerId"] = None
+        task["state"] = "waiting_agent"
+        task["phase"] = "authoring"
+        task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+        task["updatedAt"] = _now()
+        self._append_event(task, "authoring_recovered", {"localSave": True})
+        self._save(task)
+        return self._summary(task)
 
     def _finish_limited(self, task: dict[str, Any], reason: str) -> None:
         task["limitedReason"] = reason
@@ -1390,12 +1508,17 @@ class TaskWorker:
             ):
                 owner = initial.get("authoringWorkerId")
                 if owner and owner != self.worker_id:
+                    # KA-AUTO-08: never declare a live owner dead.  Only a
+                    # claim that did not refresh within the grace window is
+                    # treated as abandoned and marked unknown (no blind replay).
+                    if not self._authoring_owner_expired(initial):
+                        return
                     self._mark_authoring_unknown(path)
                     return
                 self._process_authoring(path)
                 return
         while True:
-            with _TASK_LOCK:
+            with _task_write(self.tasks_dir):
                 task = _read_json(path)
                 if not isinstance(task, dict):
                     return
@@ -1521,7 +1644,7 @@ class TaskWorker:
                     "bytes": 0,
                 }
 
-            with _TASK_LOCK:
+            with _task_write(self.tasks_dir):
                 task = _read_json(path)
                 if not isinstance(task, dict):
                     return
@@ -1700,15 +1823,82 @@ class TaskWorker:
             return "cancel"
         if task.get("requestedState") == "pause" or task.get("state") == "pausing":
             return "pause"
-        if task.get("state") in ("paused", "cancelled", "succeeded", "failed", "stale"):
+        if task.get("state") in (
+            "paused",
+            "cancelled",
+            "succeeded",
+            "failed",
+            "stale",
+            "waiting_user",
+        ):
+            # KA-AUTO-08: a waiting_user task is not a licence to keep
+            # dispatching.  The worker that lost the article must stop issuing
+            # new (paid) calls instead of overwriting a takeover decision.
             return "stop"
+        if str(task.get("authoringWorkerId") or "") not in ("", self.worker_id):
+            # KA-AUTO-08: another worker owns the claim; stop dispatching so two
+            # live workers never run the same article twice.
+            return "stop"
+        self._touch_authoring_heartbeat(task_id)
         return "run"
+
+    def _touch_authoring_heartbeat(self, task_id: str) -> None:
+        """Refresh the live owner heartbeat between stages (KA-AUTO-08)."""
+        path = self.tasks_dir / f"{task_id}.json"
+        with _task_write(self.tasks_dir):
+            try:
+                task = _read_json(path)
+            except TaskError:
+                return
+            if str(task.get("authoringWorkerId") or "") != self.worker_id:
+                return
+            task["authoringHeartbeatAt"] = _now()
+            self._save(task)
+
+    def _authoring_timeout(self, task: Mapping[str, Any]) -> float:
+        profile = (task.get("plan") or {}).get("llmProfile") or {}
+        try:
+            value = float(profile.get("timeout_seconds") or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        return value if value > 0 else 120.0
+
+    def _authoring_owner_expired(self, task: Mapping[str, Any]) -> bool:
+        """True once an unrefreshed authoring claim may be treated as dead.
+
+        KA-AUTO-08: the window is driven by the live owner heartbeat, never by
+        the age of the whole article.  A single request may run up to the
+        profile timeout and the pipeline issues several, so the claim must stay
+        valid across every stage; only a heartbeat that stopped refreshing may
+        be reclaimed.
+        """
+        heartbeat = str(
+            task.get("authoringHeartbeatAt") or task.get("authoringStartedAt") or ""
+        )
+        if not heartbeat:
+            return True
+        try:
+            parsed = datetime.fromisoformat(heartbeat)
+        except ValueError:
+            return True
+        age = (datetime.now(timezone.utc) - parsed).total_seconds()
+        window = max(self.lease_seconds * 4, self._authoring_timeout(task) * 2, 60.0)
+        return age > window
 
     def _mark_authoring_unknown(self, path: Path) -> None:
         """A different worker saw an in-flight authoring task: no blind replay."""
-        with _TASK_LOCK:
+        with _task_write(self.tasks_dir):
             task = _read_json(path)
             if not isinstance(task, dict):
+                return
+            if task.get("state") not in ("waiting_agent", "running"):
+                return
+            if not task.get("authoringWorkerId"):
+                return
+            # KA-AUTO-08: re-check the heartbeat under the write lock.  A live
+            # owner refreshes it while its long request runs, so an outer
+            # snapshot that merely looked stale must not declare it dead.
+            if not self._authoring_owner_expired(task):
                 return
             task["state"] = "waiting_user"
             task["phase"] = "authoring"
@@ -1722,27 +1912,55 @@ class TaskWorker:
             TaskService._append_event(task, "authoring_interrupted", {})
             self._save(task)
 
+    def _block_authoring(self, path: Path, reason: str) -> None:
+        """Stop autonomous authoring before dispatch (KA-AUTO-11)."""
+        with _task_write(self.tasks_dir):
+            task = _read_json(path)
+            if not isinstance(task, dict):
+                return
+            task["state"] = "waiting_user"
+            task["phase"] = "authoring"
+            task["lease"] = None
+            task["failureKind"] = "budget_missing"
+            task["failureReason"] = reason
+            task["updatedAt"] = _now()
+            task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+            TaskService._append_event(task, "authoring_blocked", {"reason": reason})
+            self._save(task)
+
     def _process_authoring(self, path: Path) -> None:
         from .content_authoring import (
             AuthoringBlocked,
             AuthoringError,
             AuthoringPaused,
             AuthoringPipeline,
+            AuthoringSaveFailed,
         )
         from .content_llm import LLMError, OpenAIChatTransport
 
-        with _TASK_LOCK:
+        with _task_write(self.tasks_dir):
             task = _read_json(path)
             if not isinstance(task, dict):
                 return
             if task.get("state") not in ("waiting_agent", "running"):
+                return
+            # KA-AUTO-08: the claim is only exclusive when the owner is
+            # re-checked under the same lock that grants it.  Two workers that
+            # both passed the outer owner check must not both begin the same
+            # authoring work and issue two identical provider calls.
+            owner = task.get("authoringWorkerId")
+            if owner and owner != self.worker_id:
                 return
             if task.get("state") == "running":
                 task["state"] = "waiting_agent"
             task["phase"] = "authoring"
             task["lease"] = None
             task["authoringWorkerId"] = self.worker_id
-            task["authoringStartedAt"] = task.get("authoringStartedAt") or _now()
+            task["authoringStartedAt"] = _now()
+            # KA-AUTO-08: the heartbeat starts with the claim so the owner is
+            # never judged dead by the age of the whole article before the
+            # first stage refreshes it.
+            task["authoringHeartbeatAt"] = task["authoringStartedAt"]
             task["updatedAt"] = _now()
             task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
             TaskService._append_event(task, "authoring_started", {})
@@ -1765,36 +1983,57 @@ class TaskWorker:
             )
             with KapProject(self.kap_path) as project:
                 budget = None
+                budget_error = None
                 try:
                     from .content_batch import BatchBudget, BatchService, BatchStore
 
+                    service = BatchService(project)
+                    page_id = str(task.get("pageId") or "")
                     batch_id = str(plan.get("batchId") or "")
                     if batch_id:
-                        budget = BatchBudget(
-                            BatchService(project),
-                            batch_id,
-                            str(task.get("pageId") or ""),
-                        )
+                        budget = BatchBudget(service, batch_id, page_id)
                     else:
                         for record in BatchStore(self.kap_path).list():
-                            if record.get("state") in (
-                                "succeeded",
-                                "failed",
-                                "cancelled",
-                            ):
-                                continue
                             for page in (record.get("plan") or {}).get("pages") or []:
                                 if page.get("taskId") == task_id:
                                     budget = BatchBudget(
-                                        BatchService(project),
-                                        record["batchId"],
-                                        page["pageId"],
+                                        service, record["batchId"], page["pageId"]
                                     )
                                     break
                             if budget is not None:
                                 break
-                except (BatchError, OSError):
+                        if budget is None:
+                            # KA-AUTO-11: a standalone auto run must be accounted
+                            # by a durable single-page ledger.  Never fall back to
+                            # an unbounded ``budget=None``.
+                            single_id = service.ensure_page_batch(
+                                page_id=page_id,
+                                page_title=plan.get("pageTitle"),
+                                snapshot_id=str(plan.get("inputSnapshotId") or ""),
+                                page_record_revision=int(
+                                    plan.get("pageRecordRevision") or 0
+                                ),
+                                goal=str(plan.get("goal") or "brief"),
+                                provider=str(plan.get("provider") or "jina"),
+                                profile=plan.get("llmProfile") or {},
+                                profile_digest=str(plan.get("llmProfileDigest") or ""),
+                                secret_ref=str(plan.get("llmSecretRef") or ""),
+                                max_total_tokens=int(plan.get("maxTotalTokens") or 0),
+                                task_id=task_id,
+                            )
+                            budget = BatchBudget(service, single_id, page_id)
+                except (BatchError, OSError) as exc:
                     budget = None
+                    budget_error = str(exc)
+                if budget is None:
+                    # A budget that cannot be established must block before any
+                    # dispatch, never run unbounded.
+                    self._block_authoring(
+                        path,
+                        "autonomous authoring has no durable token budget: "
+                        + (budget_error or "ledger unavailable"),
+                    )
+                    return
                 pipeline = AuthoringPipeline(
                     project,
                     task,
@@ -1804,7 +2043,7 @@ class TaskWorker:
                 )
                 result = pipeline.run()
         except AuthoringPaused as exc:
-            with _TASK_LOCK:
+            with _task_write(self.tasks_dir):
                 current = _read_json(path)
                 if not isinstance(current, dict):
                     return
@@ -1817,6 +2056,42 @@ class TaskWorker:
                     self._ack_cancel(current)
                 else:
                     self._ack_pause(current)
+            return
+        except AuthoringSaveFailed as exc:
+            # KA-AUTO-06: ответ получен и разобран, но локальная запись
+            # checkpoint не удалась. Удерживаем полученный результат в задаче
+            # для local-save recovery; доставка/биллинг уже состоялись и не
+            # повторяются молча.
+            with _task_write(self.tasks_dir):
+                current = _read_json(path)
+                if not isinstance(current, dict):
+                    return
+                current["failureReason"] = str(exc)
+                current["failureKind"] = "save_failed"
+                current["phase"] = "authoring"
+                current["lease"] = None
+                current["updatedAt"] = _now()
+                current["jobRevision"] = int(current.get("jobRevision") or 0) + 1
+                # Keep the retained answer before any control acknowledgement:
+                # a pause/cancel that raced this failure must not drop it and
+                # force the same chunk to be requested again.
+                current["authoringRecovery"] = {
+                    "kind": "save_failed",
+                    "stage": "authoring",
+                    "retained": exc.retained,
+                    "receivedAt": _now(),
+                }
+                TaskService._append_event(
+                    current,
+                    "authoring_save_failed",
+                    {"reason": str(exc)},
+                )
+                if self._ack_pending_control(current):
+                    # _ack_pause/_ack_cancel persist the whole record, including
+                    # the retained answer.
+                    return
+                current["state"] = "waiting_user"
+                self._save(current)
             return
         except (
             AuthoringBlocked,
@@ -1831,7 +2106,7 @@ class TaskWorker:
             TypeError,
             ValueError,
         ) as exc:
-            with _TASK_LOCK:
+            with _task_write(self.tasks_dir):
                 current = _read_json(path)
                 if not isinstance(current, dict):
                     return
@@ -1853,7 +2128,7 @@ class TaskWorker:
                 current["state"] = "waiting_user"
                 self._save(current)
             return
-        with _TASK_LOCK:
+        with _task_write(self.tasks_dir):
             current = _read_json(path)
             if not isinstance(current, dict):
                 return

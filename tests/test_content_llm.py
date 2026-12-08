@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import socket
 import urllib.error
+import urllib.request
 
 import pytest
 
@@ -210,3 +212,215 @@ def test_transport_rejects_output_above_profile_limit() -> None:
     transport = OpenAIChatTransport(_profile(), secret="secret", opener=lambda *_: None)
     with pytest.raises(LLMError, match="profile limit"):
         transport.complete([{"role": "user", "content": "x"}], max_output_tokens=1001)
+
+
+# KA-AUTO-07: provider free text is untrusted and is redacted before it becomes
+# an LLMError.  Assertions return only bool/code so a failure never prints the
+# synthetic secret value.
+_SENTINEL = "sentinel-secret-42abc"
+
+
+def _leaked(exc: BaseException, needle: str) -> bool:
+    return needle in str(exc)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"error": {"message": "bad key sentinel-secret-42abc"}}',
+        b'bad key sentinel-secret-42abc',  # non-JSON provider body
+        b'{"error": {"message": "Bearer sentinel-secret-42abc"}}',
+        b'{"error": {"message": "https://u:sentinel-secret-42abc@llm.example/v1"}}',
+        b'{"error": {"message": ""}}',  # falls back to exc.reason
+    ],
+)
+def test_provider_http_error_never_retains_the_secret(body: bytes) -> None:
+    def opener(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, 401, "Unauthorized sentinel-secret-42abc",
+            {}, io.BytesIO(body),
+        )
+
+    with pytest.raises(LLMError) as caught:
+        OpenAIChatTransport(_profile(), secret=_SENTINEL, opener=opener).complete(
+            [{"role": "user", "content": "Hi"}]
+        )
+    assert caught.value.kind == "auth"
+    assert caught.value.http_status == 401
+    assert _leaked(caught.value, _SENTINEL) is False
+
+
+def test_provider_connection_error_never_retains_the_secret() -> None:
+    def opener(request, timeout):
+        raise urllib.error.URLError(OSError(f"socket refused {_SENTINEL}"))
+
+    with pytest.raises(LLMError) as caught:
+        OpenAIChatTransport(_profile(), secret=_SENTINEL, opener=opener).complete(
+            [{"role": "user", "content": "Hi"}]
+        )
+    assert caught.value.kind == "transport"
+    assert _leaked(caught.value, _SENTINEL) is False
+
+
+def test_transport_oserror_never_retains_the_secret() -> None:
+    def opener(request, timeout):
+        raise OSError(f"socket failed {_SENTINEL}")
+
+    with pytest.raises(LLMError) as caught:
+        OpenAIChatTransport(_profile(), secret=_SENTINEL, opener=opener).complete(
+            [{"role": "user", "content": "Hi"}]
+        )
+    assert caught.value.kind == "transport"
+    assert _leaked(caught.value, _SENTINEL) is False
+
+
+# KA-AUTO-09: the endpoint is resolved, every A/AAAA answer is checked, and the
+# socket is pinned to the verified address, so a DNS name cannot smuggle a
+# private/loopback address past ``LLMProfile.validate``.  No real DNS or socket
+# is used here: ``resolver``/``connector`` are injected and the default ``_open``
+# runs, so the acceptance path (resolve -> check -> pin -> connect) is exercised.
+class _Connector:
+    """Records the address the transport tried to connect to, then refuses."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    def __call__(self, address, timeout, source_address=None):  # noqa: ANN001
+        self.calls.append((address, timeout, source_address))
+        raise OSError("no socket in tests")
+
+
+def _resolver_for(*addresses: str):
+    def resolve(host: str, port: int) -> list[str]:
+        return list(addresses)
+
+    return resolve
+
+
+def test_public_answer_pins_the_socket_to_the_verified_address() -> None:
+    connector = _Connector()
+    transport = OpenAIChatTransport(
+        _profile(), secret="secret",
+        resolver=_resolver_for("8.8.8.8"), connector=connector,
+    )
+    with pytest.raises(LLMError) as caught:
+        transport.complete([{"role": "user", "content": "Hi"}])
+    assert caught.value.kind == "transport"
+    # Connected to the resolved IP, never the hostname ``llm.example``.
+    assert [call[0] for call in connector.calls] == [("8.8.8.8", 443)]
+
+
+def test_private_answer_is_rejected_before_any_socket() -> None:
+    connector = _Connector()
+    transport = OpenAIChatTransport(
+        _profile(), secret="secret",
+        resolver=_resolver_for("10.0.0.5"), connector=connector,
+    )
+    with pytest.raises(LLMError) as caught:
+        transport.complete([{"role": "user", "content": "Hi"}])
+    assert caught.value.kind == "endpoint_policy"
+    assert caught.value.dispatched is False
+    assert connector.calls == []
+
+
+def test_mixed_public_and_private_answers_are_rejected() -> None:
+    connector = _Connector()
+    transport = OpenAIChatTransport(
+        _profile(), secret="secret",
+        resolver=_resolver_for("8.8.8.8", "10.0.0.5"), connector=connector,
+    )
+    with pytest.raises(LLMError) as caught:
+        transport.complete([{"role": "user", "content": "Hi"}])
+    assert caught.value.kind == "endpoint_policy"
+    assert connector.calls == []
+
+
+def test_unresolvable_host_never_reaches_the_socket() -> None:
+    connector = _Connector()
+
+    def resolve(host: str, port: int) -> list[str]:
+        raise socket.gaierror("name or service not known")
+
+    transport = OpenAIChatTransport(
+        _profile(), secret="secret", resolver=resolve, connector=connector
+    )
+    with pytest.raises(LLMError) as caught:
+        transport.complete([{"role": "user", "content": "Hi"}])
+    assert caught.value.kind == "endpoint_policy"
+    assert connector.calls == []
+
+
+def test_loopback_answer_needs_allow_loopback(monkeypatch) -> None:
+    with pytest.raises(LLMProfileError):
+        _profile(base_url="https://127.0.0.1/v1")  # no allow_loopback
+    # KA-AUTO-09: the server-side permission must be live, not only the stored
+    # profile flag.
+    monkeypatch.setenv("KEYASSORT_CONTENT_LLM_ALLOW_LOOPBACK", "1")
+    connector = _Connector()
+    transport = OpenAIChatTransport(
+        _profile(base_url="https://127.0.0.1/v1", allow_loopback=True),
+        secret="secret",
+        resolver=_resolver_for("127.0.0.1"), connector=connector,
+    )
+    with pytest.raises(LLMError) as caught:
+        transport.complete([{"role": "user", "content": "Hi"}])
+    assert caught.value.kind == "transport"
+    assert connector.calls[0][0] == ("127.0.0.1", 443)
+
+
+def test_stored_loopback_profile_is_refused_without_live_permission(monkeypatch) -> None:
+    # KA-AUTO-09: a legacy/stored profile with allow_loopback=True must not
+    # bypass a revoked server permission at use time.
+    monkeypatch.delenv("KEYASSORT_CONTENT_LLM_ALLOW_LOOPBACK", raising=False)
+    connector = _Connector()
+    transport = OpenAIChatTransport(
+        _profile(base_url="https://127.0.0.1/v1", allow_loopback=True),
+        secret="secret",
+        resolver=_resolver_for("127.0.0.1"), connector=connector,
+    )
+    with pytest.raises(LLMError) as caught:
+        transport.complete([{"role": "user", "content": "Hi"}])
+    assert caught.value.kind == "endpoint_policy"
+    assert connector.calls == []
+
+
+def test_server_allowlist_permits_a_named_private_host() -> None:
+    connector = _Connector()
+    transport = OpenAIChatTransport(
+        _profile(
+            base_url="https://internal.example/v1",
+            allowed_private_hosts=("internal.example",),
+        ),
+        secret="secret",
+        resolver=_resolver_for("10.0.0.5"), connector=connector,
+    )
+    with pytest.raises(LLMError) as caught:
+        transport.complete([{"role": "user", "content": "Hi"}])
+    assert caught.value.kind == "transport"
+    assert connector.calls[0][0] == ("10.0.0.5", 443)
+
+
+def test_connection_seam_is_rebound_to_the_pinned_address() -> None:
+    from keyassort.content_llm import _PinnedHTTPSConnection
+
+    connector = _Connector()
+    connection = _PinnedHTTPSConnection(
+        "llm.example", pinned_address="203.0.113.9", connector=connector, timeout=5
+    )
+    # ``HTTPConnection.__init__`` binds ``_create_connection`` to
+    # ``socket.create_connection``; the pin must replace that instance binding.
+    assert connection._create_connection != socket.create_connection
+    with pytest.raises(OSError):
+        connection._create_connection(("llm.example", 8443), 5, None)
+    assert connector.calls[0][0] == ("203.0.113.9", 8443)
+
+
+def test_redirects_are_refused_without_following() -> None:
+    from keyassort.content_llm import _NoRedirect
+
+    with pytest.raises(LLMError) as caught:
+        _NoRedirect().redirect_request(
+            urllib.request.Request("https://llm.example/v1"),
+            None, 302, "Found", {}, "https://evil.example/v1",
+        )
+    assert caught.value.kind == "endpoint_redirect"

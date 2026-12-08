@@ -18,6 +18,8 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
+from .content import replace_retrying
+
 __all__ = ["SecretStore", "SecretStoreError", "default_secret_path", "available"]
 
 
@@ -184,7 +186,7 @@ class SecretStore:
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
+            replace_retrying(temporary, self.path)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)

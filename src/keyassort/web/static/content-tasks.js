@@ -294,7 +294,7 @@
         "",
         "Результат: " + (task.result.goalCompleted ? "цель выполнена" : "не выполнена")
           + " · captured " + task.result.captured
-          + " · failed " + task.result.failed
+          + " · failed " + (task.result.failed || task.progress.failed || 0)
       ));
     }
     if ((task.captures || []).length) {
@@ -382,6 +382,24 @@
         row.appendChild(skip);
         recovery.appendChild(row);
       });
+      if (task.authoringRecovery) {
+        var authoring = elem("div", "ka-task-recovery-row");
+        authoring.appendChild(elem(
+          "span",
+          "",
+          "LLM: " + (task.authoringRecovery.kind || "save_failed")
+            + (task.authoringRecovery.available ? "" : " · результат недоступен")
+        ));
+        if (task.authoringRecovery.available) {
+          var saveLocal = elem("button", "ka-task-capture-link", "сохранить локально");
+          saveLocal.type = "button";
+          saveLocal.addEventListener("click", function () {
+            recoverTask(task.taskId, "local_save", "");
+          });
+          authoring.appendChild(saveLocal);
+        }
+        recovery.appendChild(authoring);
+      }
       var limited = elem("button", "ka-task-capture-link", "принять ограниченный набор");
       limited.type = "button";
       limited.addEventListener("click", function () {
@@ -395,7 +413,7 @@
 
     var terminal = ["succeeded", "failed", "cancelled", "stale"].indexOf(task.state) !== -1;
     controls.pause.hidden = terminal
-      || ["paused", "pausing", "cancelling", "waiting_user", "waiting_agent"].indexOf(task.state) !== -1;
+      || ["paused", "pausing", "cancelling", "waiting_user"].indexOf(task.state) !== -1;
     controls.cancel.hidden = terminal || task.state === "cancelling";
     controls.resume.hidden = task.state !== "paused";
     controls.pause.disabled = !!task.requestedState;

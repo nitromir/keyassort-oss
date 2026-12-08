@@ -2766,6 +2766,12 @@ def create_app(
         os.environ.get("KEYASSORT_CONTENT_WRITE_PROJECT", str(project_path))
     ).expanduser().resolve()
     app.state.llm_profile_store = LLMProfileStore()
+    #: A browser form may *request* loopback, but only an operator-set server
+    #: flag can grant it, so a remote page can never widen server-side access
+    #: to a private endpoint (KA-AUTO-09).
+    app.state.llm_allow_loopback = os.environ.get(
+        "KEYASSORT_CONTENT_LLM_ALLOW_LOOPBACK", ""
+    ).strip().lower() in ("1", "true", "on", "yes")
     #: Process-local progress of running collection requests (3.3).  The
     #: collector is synchronous, so the UI polls this while the POST is open
     #: and after an abort/error.
@@ -3440,8 +3446,10 @@ def create_app(
             "max_output_tokens": int(max_output_tokens),
             "context_window_tokens": context_window_tokens,
             "temperature": temperature,
-            "allow_loopback": allow_loopback.strip().lower()
-            in ("1", "true", "on", "yes"),
+            "allow_loopback": (
+                allow_loopback.strip().lower() in ("1", "true", "on", "yes")
+                and bool(getattr(request.app.state, "llm_allow_loopback", False))
+            ),
             "input_token_bound": input_token_bound,
         }
         try:
@@ -6826,7 +6834,9 @@ def create_app(
             user = os.environ.get("XMLRIVER_USER", "").strip()
             key = os.environ.get("XMLRIVER_KEY", "").strip()
             if not url:
-                url = CollectionSettings.from_settings_db().google_url
+                url = CollectionSettings.from_settings_db(
+                    request.app.state.settings_db
+                ).google_url
             if not url and not key:
                 return {"balance": None}
             try:

@@ -38,6 +38,27 @@ def _page_form(target: str = "https://ours.example/audit") -> dict[str, str]:
     return {"title": "Synthetic security probe", "target_url": target, "language": "en"}
 
 
+def test_balance_uses_only_the_selected_app_settings(kap_path: Path, tmp_path: Path, monkeypatch) -> None:
+    from keyassort.collect import CollectionSettings
+
+    monkeypatch.setenv("KEYASSORT_CONTENT_WORKER", "0")
+    monkeypatch.setenv("KEYASSORT_AUTOCHECK_DAEMON", "0")
+    for name in ("XMLRIVER_URL", "XMLRIVER_KEY", "XMLRIVER_USER"):
+        monkeypatch.delenv(name, raising=False)
+    selected = tmp_path / "SettingsDB.db"
+    seen = []
+
+    def settings(cls, path=None):
+        assert path == selected
+        seen.append(path)
+        return CollectionSettings()
+
+    monkeypatch.setattr(CollectionSettings, "from_settings_db", classmethod(settings))
+    with TestClient(_app(kap_path, tmp_path)) as client:
+        assert client.get("/api/workspace/balance").json() == {"balance": None}
+    assert selected in seen
+
+
 def test_content_write_rejects_untrusted_origin_before_side_effect(
     kap_path: Path, tmp_path: Path, monkeypatch
 ) -> None:
@@ -231,3 +252,43 @@ def test_llm_profile_round_trip_never_returns_a_secret(
         assert readback.status_code == 200
         assert readback.json()["configured"] is True
         assert "sk-" not in readback.text
+
+
+def test_llm_loopback_form_cannot_widen_server_permissions(
+    kap_path: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """KA-AUTO-09: the browser may request loopback, but only the server flag
+    grants it, so a page cannot point the transport at a private endpoint."""
+    monkeypatch.setenv("KEYASSORT_CONTENT_WORKER", "0")
+    monkeypatch.setenv(
+        "KEYASSORT_CONTENT_LLM_PROFILE", str(tmp_path / "llm-profile.json")
+    )
+    monkeypatch.delenv("KEYASSORT_CONTENT_LLM_ALLOW_LOOPBACK", raising=False)
+    app = _app(kap_path, tmp_path)
+    with WriteClient(app) as client:
+        denied = client.post(
+            "/api/content/llm/profile",
+            data={
+                "base_url": "https://llm.example/v1",
+                "model": "model-1",
+                "secret_ref": "env:TEST_LLM_KEY",
+                "allow_loopback": "on",
+            },
+        )
+        assert denied.status_code == 200, denied.text
+        assert denied.json()["profile"]["allow_loopback"] is False
+
+    monkeypatch.setenv("KEYASSORT_CONTENT_LLM_ALLOW_LOOPBACK", "1")
+    app = _app(kap_path, tmp_path)
+    with WriteClient(app) as client:
+        granted = client.post(
+            "/api/content/llm/profile",
+            data={
+                "base_url": "http://127.0.0.1:9000/v1",
+                "model": "model-1",
+                "secret_ref": "env:TEST_LLM_KEY",
+                "allow_loopback": "on",
+            },
+        )
+        assert granted.status_code == 200, granted.text
+        assert granted.json()["profile"]["allow_loopback"] is True

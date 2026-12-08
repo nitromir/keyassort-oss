@@ -12,6 +12,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -169,8 +170,13 @@ class LLMProfile:
             raise LLMProfileError(
                 "secret reference must be env:NAME or os:NAME, not a raw key"
             )
-        if not (1 <= int(self.timeout_seconds) <= 600):
-            raise LLMProfileError("LLM timeout must be 1..600 seconds")
+        if (
+            not isinstance(self.timeout_seconds, (int, float))
+            or isinstance(self.timeout_seconds, bool)
+            or not math.isfinite(self.timeout_seconds)
+            or self.timeout_seconds <= 0
+        ):
+            raise LLMProfileError("LLM timeout must be a positive finite number")
         if not (1 <= int(self.max_output_tokens) <= 200000):
             raise LLMProfileError("LLM max output tokens are invalid")
         if self.context_window_tokens is not None and int(

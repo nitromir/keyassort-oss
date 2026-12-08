@@ -5,10 +5,11 @@ Baseline: `8330804`; this change adds the ribbon, saved-position overview, one
 Chat Completions profile, durable batches with a token ledger, and the
 server-side reading/brief/sections/self-check pipeline.
 
-All checks below are synthetic: pytest fixtures build a throw-away `.kap`,
-a sidecar and a fake reader/Chat transport. No live provider, real key,
-publication, corpus migration or live project was used. Real Jina/LLM smoke was
-**not run** and is not claimed.
+Earlier checks used synthetic readers/transports and throw-away projects. The
+profile-driven follow-up below also used real Jina and the requested local LLM
+on a separate test KAP. It produced registered map/brief/draft artifacts, but
+**has not completed self-check**. No publication, corpus migration or working
+project modification was performed.
 
 ## Current acceptance — 2026-12-08
 
@@ -17,8 +18,9 @@ and exercised the UI, rather than treating service tests as UI acceptance.
 
 - Full self-check requests use the transport's actual JSON encoder, including
   model, extra fields, temperature and output limit. The UTF-8 envelope plus
-  chat framing is capped at 12,000 bytes and reduced for a pinned input/context
-  allowance before dispatch. This is a conservative byte bound, not a tokenizer.
+  chat framing is bounded by the pinned input/context allowance before dispatch.
+  The 12,000-byte fallback applies only if both declared bounds are absent and
+  is disclosed in the profile UI. This is a conservative byte bound, not a tokenizer.
 - Large records carry every article/brief/row/evidence/fragment character in
   addressed contiguous slices, a bounded continuity summary and a final
   cross-phase coherence call. Any blocked phase blocks the result. A summary
@@ -80,9 +82,105 @@ inspection evidence, not shipped screenshots.
   server-side rejection cases. It is not a live adversarial-model guarantee.
 - Self-check remains heuristic, not independent factual verification; continuity
   summaries are model-produced. Too-small declared contexts block before calls.
-- The complete repository suite, real paid LLM/Jina/XMLRiver, publication and
-  modification of working KAP projects were not performed. The final stand was
-  separate from the user's runtime.
+- The complete repository suite, real XMLRiver, publication and modification of
+  working KAP projects were not performed. Real Jina/LLM follow-up results and
+  remaining gaps are recorded below; all stands were separate from the user's runtime.
+
+## Profile-driven live follow-up — 2026-12-08 (incomplete)
+
+### Configuration, not model calibration
+
+- Real requests used the exact requested model id DeepSeek-v4.1-Flash-EXL3 at
+  http://127.0.0.1:18888/v1. Responses name the canonical model
+  DeepSeek-V4.1-Flash-1017; the requested id was not substituted.
+- The second test profile used context 250,000 tokens (the user's 250K setting),
+  output 4,096 (existing profile default), and HTTP timeout 600 s (an explicit
+  harness setting). These are not measured model norms or numerical product
+  requirements. Default timeout remains visible at 120 s; positive finite
+  values above 600 s are now accepted.
+- Profiled reading, outline, sections and self-check use the configured output
+  allowance, not additional 900/3000/target-word-derived ceilings.
+- Self-check no longer imposes 12,000 bytes over a declared context, a separate
+  600-byte/100-character summary cap, or an arbitrary 2,048 minimum. The entire
+  summary counts towards the next full JSON-envelope bound; insufficient space
+  blocks rather than truncates. No declared bounds means the disclosed
+  12,000-byte fallback, not an unlimited request.
+
+### Real calls and registered artifacts
+
+Both runs used https://www.iana.org/help/example-domains with three synthetic
+relevant queries. Only one candidate was available despite requesting five
+references: this is a functional smoke, not full SEO research. There were two
+real Jina captures, each HTTP 200, 2,514 characters and reported usage 666 tokens;
+observed durations were 1.34 s and 2.49 s.
+
+The first run received reading (1,596 tokens, 56.05 s), then outline timed out
+at 120.03 s with unknown delivery. Its durable used+held total, 6,344, was not
+cleared. The second budget was 193,656 = 200,000 minus that first total; 200,000
+was the test harness budget, not a new product requirement.
+
+Second task: 821f62ca96414c91a066bfe5daf15254.
+
+| Stage | Output allowance | Actual input / output / total tokens | Seconds | Result |
+|---|---:|---:|---:|---|
+| Reading | 4096 | 859 / 737 / 1596 | 216.23 | stop, checkpoint saved |
+| Outline | 4096 | 455 / 1820 / 2275 | 307.90 | stop, map/brief registered |
+| Section s1 | 4096 | 1775 / 1264 / 3039 | 243.56 | stop, checkpoint saved |
+| Section s2 | 4096 | 2105 / 532 / 2637 | 217.44 | stop, draft registered |
+| Self-check | 4096 | unknown | unknown | dispatched, response lost |
+
+The coordinator's outer 1,200-second harness deadline terminated the process
+while self-check was in flight. This was a harness defect, not an application
+profile limit. It is not a provider timeout or a passed self-check. No complete
+page-pack ZIP was produced, success was not forced, and no paid repeat was sent.
+
+The public artifact service reports brief=true, draft=true,
+selfCheckPassed=false, goalCompleted=false. Registered versions:
+
+- map: 3c3b260f81ef76bc9dcca1bad9c459e2
+- brief: 743bae5075b9c2df1a557e5c7692ae15
+- draft: b22bc653e01b8a904784c78e78df9fa6
+
+Known second-run LLM usage is 9,547 tokens; the interrupted self-check retains
+15,621 held tokens (entry still reserved, actual=null). Unknown delivery is not
+zero usage. The first run's unknown reservation also remains unchanged. The
+stopped task remains waiting_agent until normal stale-owner recovery expires;
+it has not been manually rewritten to claim completion.
+
+Local evidence: vikna-apk/review-checks/content-live-20261208/, especially
+profile-driven/provider-calls.json, llm-response-1..4.json, current-status.json,
+and registered files in the KAP sidecar. Standalone live-map.json, live-brief.md
+and live-draft.md are real partial outputs, not an accepted/self-checked pack.
+
+### Profile UI, recovery and targeted checks
+
+- Browser Save -> HTTP GET -> reload preserved timeout/output/loopback with
+  context/input fields empty (900 / 8192 / null / null), then populated
+  (600 / 4096 / 250000 / 240000). Loopback permission was explicitly enabled on
+  the isolated stand. No actual credential was entered.
+- The form was visually inspected at approximately 832x854 and in a logical
+  1366x900 same-origin iframe scaled only for capture, not OS-window resizing.
+  The latter dialog measured 1057/1057 client/scroll width, document width 1366.
+  New-form 1024/1178 inspection was not completed; the earlier layout matrix
+  above belongs to the previous UI pass.
+- The interruption exposed missing LLM recovery: Reader unknown retries existed,
+  but authoring had no unresolved Reader attempt and could not resume. Same-task
+  retry_unknown now requires explicit paid consent, honors task revision, reuses
+  checkpoints and the original ledger, and never clears the unknown reservation.
+  A UI control exposes that action; its click/confirmation flow has not yet been
+  browser-tested.
+- A failing-first TaskService/TaskWorker regression reproduced the missing path.
+  After the fix it completes with exactly one new self-check call, no Reader,
+  reading, outline or section replay, a new ledger entry and unchanged held
+  unknown usage. Missing-consent and stale-revision requests are rejected.
+- Final narrow selection: **17 passed, 70 deselected (11.24 s)**. Changed Python
+  files pass Ruff; both content JS files pass node --check. This is not a full
+  suite result. Evidence: profile-targeted-checks.json and
+  profile-ui-roundtrip.json in the coordinator evidence directory.
+
+Full live acceptance remains open pending an explicitly authorized new
+self-check attempt. Model self-check is heuristic, not independent factual
+verification. No publication or working-runtime change is implied.
 
 ## Historical records (superseded where different above)
 

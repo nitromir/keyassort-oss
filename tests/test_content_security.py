@@ -223,8 +223,9 @@ def test_every_content_write_route_rejects_the_same_bad_policy(
         assert response.status_code == 403, (filled, response.text)
 
 
+@pytest.mark.parametrize("context,input_bound", [("", ""), ("250000", "240000")])
 def test_llm_profile_round_trip_never_returns_a_secret(
-    kap_path: Path, tmp_path: Path, monkeypatch
+    kap_path: Path, tmp_path: Path, monkeypatch, context: str, input_bound: str
 ) -> None:
     monkeypatch.setenv("KEYASSORT_CONTENT_WORKER", "0")
     monkeypatch.setenv(
@@ -241,6 +242,10 @@ def test_llm_profile_round_trip_never_returns_a_secret(
                 "base_url": "https://llm.example/v1",
                 "model": "model-1",
                 "secret_ref": "env:TEST_LLM_KEY",
+                "timeout_seconds": "900",
+                "max_output_tokens": "8192",
+                "context_window_tokens": context,
+                "input_token_bound": input_bound,
             },
         )
         assert saved.status_code == 200, saved.text
@@ -251,6 +256,11 @@ def test_llm_profile_round_trip_never_returns_a_secret(
         readback = client.get("/api/content/llm/profile")
         assert readback.status_code == 200
         assert readback.json()["configured"] is True
+        profile = readback.json()["profile"]
+        assert profile["timeout_seconds"] == 900
+        assert profile["max_output_tokens"] == 8192
+        assert profile["context_window_tokens"] == (int(context) if context else None)
+        assert profile["input_token_bound"] == (int(input_bound) if input_bound else None)
         assert "sk-" not in readback.text
 
 

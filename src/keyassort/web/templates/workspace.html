@@ -1963,8 +1963,24 @@
                 <label class="ka-inline-label">Ссылка на ключ
                   <input type="text" data-content-llm-secret-ref placeholder="env:OPENAI_API_KEY">
                 </label>
+                <label class="ka-inline-label">Таймаут запроса, с
+                  <input type="number" min="0" step="any" value="120" data-content-llm-timeout>
+                </label>
+                <label class="ka-inline-label">Максимум токенов ответа
+                  <input type="number" min="1" step="1" value="4096" data-content-llm-output>
+                </label>
+                <label class="ka-inline-label">Контекст модели, токенов
+                  <input type="number" min="1" step="1" data-content-llm-context>
+                </label>
+                <label class="ka-inline-label">Подтверждённый предел входа
+                  <input type="number" min="1" step="1" data-content-llm-input>
+                </label>
+                <label class="ka-inline-label">
+                  <input type="checkbox" data-content-llm-loopback> Локальный endpoint (нужно разрешение сервера)
+                </label>
                 <button type="button" class="ka-btn" data-content-llm-save>Сохранить профиль</button>
               </div>
+              <p class="ka-hint">Параметры задаёт оператор, это не измеренные возможности модели. Если контекст и предел входа пусты, self-check использует запасной предел 12 000 байт. Указанные границы проверяются консервативно по байтам JSON-запроса, не токенизатором.</p>
               <p class="ka-hint">Ключ хранится в ОС или переменной окружения. Значение ключа в интерфейс не возвращается.</p>
             </div>
             <div class="ka-content-task-box">

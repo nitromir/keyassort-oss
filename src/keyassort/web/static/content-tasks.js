@@ -397,6 +397,14 @@
             recoverTask(task.taskId, "local_save", "");
           });
           authoring.appendChild(saveLocal);
+        } else if (task.authoringRecovery.action === "retry_unknown") {
+          var retryAuthoring = elem("button", "ka-task-capture-link", "продолжить LLM (возможен повторный расход)");
+          retryAuthoring.type = "button";
+          retryAuthoring.addEventListener("click", function () {
+            if (!window.confirm("Последний LLM-запрос мог быть списан. Продолжить с сохранённого этапа, сохранив неизвестный резерв?")) return;
+            recoverTask(task.taskId, "retry_unknown", "", "", true);
+          });
+          authoring.appendChild(retryAuthoring);
         }
         recovery.appendChild(authoring);
       }

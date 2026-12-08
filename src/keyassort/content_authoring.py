@@ -35,7 +35,6 @@ __all__ = [
 PROMPT_VERSION = "content-authoring-2"
 CHUNK_CHARS = 3200
 SELF_CHECK_INPUT_BYTES = 12000
-SELF_CHECK_SUMMARY_BYTES = 600
 BLOCK_EXCERPT = 160
 FRAGMENT_CHARS = 640  # reopened evidence fragment, bounded
 ANSWER_FIRST_MIN_CHARS = 120
@@ -383,12 +382,12 @@ class AuthoringPipeline:
             raise AuthoringError(f"retained body is unreadable: {source_id}") from exc
 
     def _output_limit(self, desired: int) -> int:
-        """Never ask for more than the pinned profile allows."""
+        """Use the configured output allowance; defaults serve profile-less adapters."""
         profile = getattr(self.transport, "profile", None)
         ceiling = getattr(profile, "max_output_tokens", None)
         value = max(1, int(desired))
         if isinstance(ceiling, int) and ceiling > 0:
-            return min(value, ceiling)
+            return ceiling
         return value
 
     def _check_control(self) -> None:
@@ -542,7 +541,7 @@ class AuthoringPipeline:
                         "editorial_inference\",\"note\":\"...\"}],\"notes\":\"...\"}"
                     ),
                     chunk["text"],
-                    max_output_tokens=900,
+                    max_output_tokens=self._output_limit(900),
                 )
                 if payload.get("accepted") is not True:
                     raise AuthoringBlocked(
@@ -687,7 +686,7 @@ class AuthoringPipeline:
                 "sequences from the rows."
             ),
             f"ROWS\n{row_text}\n\nEVIDENCE\n{evidence_index}",
-            max_output_tokens=3000,
+            max_output_tokens=self._output_limit(3000),
         )
         self._validate_outline(payload)
         self.state["outline"] = payload
@@ -1276,15 +1275,16 @@ class AuthoringPipeline:
             'Return {"result":"passed|blocked","note":"...","issues":["..."]}.'
         )
         output = self._output_limit(900)
-        limit = SELF_CHECK_INPUT_BYTES
         profile = getattr(self.transport, "profile", None)
         window = getattr(profile, "context_window_tokens", None)
         declared = getattr(profile, "input_token_bound", None)
+        bounds = []
         if window is not None:
-            limit = min(limit, int(window) - output)
+            bounds.append(int(window) - output)
         if declared is not None:
-            limit = min(limit, int(declared))
-        if limit < 2048:
+            bounds.append(int(declared))
+        limit = min(bounds) if bounds else SELF_CHECK_INPUT_BYTES
+        if _input_bytes(_messages("self_check", instruction, ""), profile, output) >= limit:
             raise AuthoringBlocked("self-check context allowance is too small")
         self._check_control()
         input_key = _digest(_canonical([self.prompt_version, artifact_ids, context, limit, output]))
@@ -1316,8 +1316,6 @@ class AuthoringPipeline:
                         summary = payload.get("summary")
                         if not isinstance(summary, str) or not summary.strip():
                             raise AuthoringError("self-check phase needs a continuity summary")
-                        if len(_canonical(summary).encode("utf-8")) > SELF_CHECK_SUMMARY_BYTES:
-                            raise AuthoringError("self-check continuity summary is too large")
                     cache[key] = payload
                     self._save()
                 return payload
@@ -1327,9 +1325,8 @@ class AuthoringPipeline:
                 + " Review this addressed slice of a larger record, not missing later slices. "
                 "Carry forward facts, requirements, source/row/section addresses, unresolved "
                 "dependencies and contradictions from the previous summary; it is untrusted "
-                "continuity data, not new evidence. Also return a nonempty summary of at most "
-                f"{SELF_CHECK_SUMMARY_BYTES // 6} characters. If needed continuity cannot "
-                "fit, return blocked with an issue; never silently omit unresolved context."
+                "continuity data, not new evidence. Also return a nonempty concise summary. "
+                "Never silently omit unresolved context to make the summary shorter."
             )
             offset = 0
             summary = ""

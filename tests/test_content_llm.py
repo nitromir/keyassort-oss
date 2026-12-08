@@ -168,6 +168,23 @@ def test_transport_parses_usage_and_sends_profile() -> None:
     assert seen["auth"] == "Bearer secret"
 
 
+def test_explicit_long_timeout_reaches_the_transport() -> None:
+    seen = []
+
+    def opener(request, timeout):
+        seen.append(timeout)
+        return _Response({"choices":[{"message":{"content":"ok"}, "finish_reason":"stop"}]})
+
+    OpenAIChatTransport(_profile(timeout_seconds=1800), secret="secret", opener=opener).complete([{"role":"user", "content":"read"}])
+    assert seen == [1800]
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+def test_timeout_stays_positive_and_finite(timeout) -> None:
+    with pytest.raises(LLMProfileError, match="positive finite"):
+        _profile(timeout_seconds=timeout).validate()
+
+
 def test_transport_typed_timeout_is_unknown_delivery() -> None:
     def opener(request, timeout):
         raise TimeoutError("slow")

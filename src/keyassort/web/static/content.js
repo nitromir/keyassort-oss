@@ -1248,6 +1248,15 @@
       if (ref && state.llmProfile) {
         ref.value = state.llmProfile.secret_ref || "";
       }
+      if (state.llmProfile) {
+        [["timeout", "timeout_seconds"], ["output", "max_output_tokens"],
+          ["context", "context_window_tokens"], ["input", "input_token_bound"]].forEach(function (field) {
+          var node = qs("[data-content-llm-" + field[0] + "]");
+          if (node) node.value = state.llmProfile[field[1]] == null ? "" : String(state.llmProfile[field[1]]);
+        });
+        var loopback = qs("[data-content-llm-loopback]");
+        if (loopback) loopback.checked = !!state.llmProfile.allow_loopback;
+      }
       if (status) {
         status.textContent = payload.configured
           ? "Сохранён · " + (payload.profile.model || "") + " · " + (payload.profile.base_url || "")
@@ -1275,7 +1284,12 @@
         body: formData({
           base_url: url.value.trim(),
           model: model.value.trim(),
-          secret_ref: ref.value.trim()
+          secret_ref: ref.value.trim(),
+          timeout_seconds: qs("[data-content-llm-timeout]").value,
+          max_output_tokens: qs("[data-content-llm-output]").value,
+          context_window_tokens: qs("[data-content-llm-context]").value,
+          input_token_bound: qs("[data-content-llm-input]").value,
+          allow_loopback: qs("[data-content-llm-loopback]").checked ? "1" : ""
         })
       });
       await loadProfile();

@@ -377,6 +377,61 @@ def test_pause_after_self_check_resumes_without_repeating_the_answer(project: Ka
     assert resumed_transport.calls == []
 
 
+def test_all_authoring_stages_use_the_configured_output_limit(project: KapProject) -> None:
+    from test_content_authoring import _capture
+    from keyassort.content_llm import LLMProfile
+
+    page_id = _page_with_candidates(project, "https://example.com/profile-output")
+    task = _capture(project, page_id)
+    limits = []
+
+    class RecordingTransport(FakeChatTransport):
+        def complete(self, messages, *, max_output_tokens=None):
+            limits.append(max_output_tokens)
+            return super().complete(messages, max_output_tokens=max_output_tokens)
+
+    transport = RecordingTransport(_responses(project, page_id))
+    transport.profile = LLMProfile(base_url="https://llm.example/v1", model="test", secret_ref="env:TEST_LLM_KEY", max_output_tokens=4096, context_window_tokens=64000)
+    assert AuthoringPipeline(project, task, transport=transport).run()["checks"]["result"] == "passed"
+    assert len(limits) == 7
+    assert set(limits) == {4096}
+
+
+def test_self_check_uses_the_declared_context_not_the_fallback(project: KapProject) -> None:
+    from keyassort.content_authoring import SELF_CHECK_INPUT_BYTES, _input_bytes
+    from keyassort.content_llm import LLMProfile
+
+    page_id = _page_with_candidates(project, "https://example.com/profile-context")
+    snapshot_id = ContentService(project).latest_snapshot(page_id)["inputSnapshotId"]
+    transport = FakeChatTransport([json.dumps({"result":"passed", "note":"checked", "issues":[]})])
+    transport.profile = LLMProfile(base_url="https://llm.example/v1", model="test", secret_ref="env:TEST_LLM_KEY", max_output_tokens=4096, context_window_tokens=64000)
+    pipeline = AuthoringPipeline(project, _pipeline_task(page_id, snapshot_id), transport=transport)
+    pipeline.state["briefText"] = "requirements " * 2000
+    pipeline.state["map"] = {"queries":[{"rowId":1}]}
+    checks = pipeline.self_check([])
+    assert checks["result"] == "passed"
+    assert checks["inputByteLimit"] == 64000 - 4096
+    assert len(transport.calls) == 1
+    assert _input_bytes(transport.calls[0], transport.profile, 4096) > SELF_CHECK_INPUT_BYTES
+
+
+def test_continuity_summary_is_bounded_by_the_next_request_not_600_bytes(project: KapProject) -> None:
+    from keyassort.content_authoring import _input_bytes
+    from keyassort.content_llm import LLMProfile
+
+    page_id = _page_with_candidates(project, "https://example.com/profile-summary")
+    snapshot_id = ContentService(project).latest_snapshot(page_id)["inputSnapshotId"]
+    payload = json.dumps({"result":"passed", "note":"checked", "issues":[], "summary":"x" * 700})
+    transport = FakeChatTransport([payload] * 100)
+    transport.profile = LLMProfile(base_url="https://llm.example/v1", model="test", secret_ref="env:TEST_LLM_KEY", max_output_tokens=900, context_window_tokens=4096)
+    pipeline = AuthoringPipeline(project, _pipeline_task(page_id, snapshot_id), transport=transport)
+    pipeline.state["briefText"] = "requirements " * 1500
+    pipeline.state["map"] = {"queries":[{"rowId":1}]}
+    assert pipeline.self_check([])["result"] == "passed"
+    assert len(transport.calls) > 2
+    assert all(_input_bytes(call, transport.profile, 900) + 900 <= 4096 for call in transport.calls)
+
+
 def test_source_prompt_injection_stays_data(project: KapProject, monkeypatch) -> None:
     """QA12: instructions inside a source body never become the pipeline's own."""
     monkeypatch.setenv("TEST_LLM_KEY", "test-secret")
@@ -1040,3 +1095,64 @@ def test_export_does_not_ship_a_stale_passed_self_check(
     with zipfile.ZipFile(destination) as archive:
         names = archive.namelist()
     assert not any(name.startswith("artifacts/self_check/") for name in names)
+
+
+def test_paid_authoring_retry_reuses_checkpoints_and_keeps_unknown_budget(
+    project: KapProject, monkeypatch
+) -> None:
+    from keyassort.content_llm import LLMError
+    from keyassort.content_tasks import TaskError
+
+    monkeypatch.setenv("TEST_LLM_KEY", "test-secret")
+    page_id, task = _auto_task_at_authoring(
+        project, "https://example.com/retry-self-check", goal="draft"
+    )
+    service = TaskService(project)
+    responses = _responses(project, page_id, draft=True)
+    responses[-1] = LLMError(
+        "timed out; delivery unknown", kind="timeout", dispatched=True,
+        delivery_uncertain=True,
+    )
+    first = FakeChatTransport(responses)
+    worker = TaskWorker(project.path, interval=.02, llm_transport_factory=lambda _p: first)
+    worker.start()
+    try:
+        failed = _wait(service, task["taskId"], ("waiting_user",))
+    finally:
+        worker.stop()
+    assert failed["failureKind"] == "timeout"
+    assert failed["authoringRecovery"]["action"] == "retry_unknown"
+    with pytest.raises(TaskError, match="changed"):
+        service.recover(
+            task["taskId"], "retry_unknown", allow_paid=True,
+            expected_job_revision=failed["jobRevision"] - 1,
+        )
+    before = BatchService(project).list()["batches"][0]["ledger"]
+    assert before["held"] > 0
+    assert before["unknown"] == 1
+    with pytest.raises(TaskError, match="confirm"):
+        service.recover(task["taskId"], "retry_unknown")
+    resumed = service.recover(
+        task["taskId"], "retry_unknown", allow_paid=True,
+        expected_job_revision=failed["jobRevision"],
+    )
+    assert resumed["state"] == "waiting_agent"
+    assert resumed["captures"] == failed["captures"]
+    retry = FakeChatTransport([
+        json.dumps({"result": "passed", "note": "checked", "issues": []})
+    ])
+    worker = TaskWorker(project.path, interval=.02, llm_transport_factory=lambda _p: retry)
+    worker.start()
+    try:
+        final = _wait(service, task["taskId"], ("succeeded", "waiting_user"))
+    finally:
+        worker.stop()
+    assert final["state"] == "succeeded", final
+    assert len(retry.calls) == 1
+    assert retry.calls[0][-1]["content"].startswith("Stage: self_check")
+    after = BatchService(project).list()["batches"][0]["ledger"]
+    assert after["held"] == before["held"]
+    assert after["unknown"] == 1
+    assert len(after["entries"]) == len(before["entries"]) + 1
+    artifacts = ArtifactService(project).read_page(page_id, task_id=task["taskId"])
+    assert artifacts["readiness"]["goalCompleted"] is True

@@ -67,6 +67,16 @@ class TaskError(ContentError):
     """Invalid task request or impossible lifecycle transition."""
 
 
+def _authoring_retry_available(task: Mapping[str, Any]) -> bool:
+    return (
+        task.get("state") == "waiting_user"
+        and task.get("phase") == "authoring"
+        and (task.get("plan") or {}).get("executionMode") == "auto"
+        and task.get("failureKind") in ("unknown_delivery", "timeout", "transport")
+        and not task.get("authoringRecovery")
+    )
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -366,6 +376,13 @@ class TaskService:
                 "kind": active_recovery.get("kind") or "save_failed",
                 "stage": active_recovery.get("stage") or "authoring",
                 "available": isinstance(retained, dict) and bool(retained),
+            }
+        elif _authoring_retry_available(task):
+            authoring_recovery = {
+                "kind": task["failureKind"],
+                "stage": "authoring",
+                "available": False,
+                "action": "retry_unknown",
             }
         return {
             "taskId": task.get("taskId"),
@@ -1157,6 +1174,25 @@ class TaskService:
                 return self._summary(task)
             if action == "local_save" and task.get("authoringRecovery") is not None:
                 return self._recover_authoring_local_save(task, task_id)
+            if action == "retry_unknown" and not attempt_id and _authoring_retry_available(task):
+                if allow_paid is not True:
+                    raise TaskError("unknown LLM retry may be charged again; confirm it")
+                task["state"] = "waiting_agent"
+                task["requestedState"] = None
+                task["lease"] = None
+                task["authoringWorkerId"] = None
+                task["authoringStartedAt"] = None
+                task["authoringHeartbeatAt"] = None
+                task["failureKind"] = None
+                task["failureReason"] = None
+                task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+                task["updatedAt"] = _now()
+                self._append_event(
+                    task, "authoring_retry_requested",
+                    {"allowPaid": True, "reason": reason_text or None},
+                )
+                self._save(task)
+                return self._summary(task)
             if target is None:
                 if action == "local_save":
                     raise TaskError(

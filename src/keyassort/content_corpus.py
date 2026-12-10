@@ -250,8 +250,11 @@ class CorpusStage:
                         for item in (staked[eid].get(field) for eid in ids)
                         if isinstance(item, str)
                     ]
-                    if any(item != wanted for item in stated) or (
-                        value is not None and wanted not in stated
+                    # Контракт шаблона допускает "speaker":null:Claim не
+                    # утверждает голос, атрибуция остаётся в доказательстве.
+                    if value is not None and (
+                        any(item != wanted for item in stated)
+                        or wanted not in stated
                     ):
                         raise AuthoringResponseError(
                             f"select_evidence: unsupported {field} {value!r} "

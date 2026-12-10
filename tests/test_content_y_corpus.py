@@ -467,6 +467,24 @@ def test_substituted_speaker_is_refused(project) -> None:
     assert pipeline.state["evidence"] == before
 
 
+def test_a_claim_with_a_null_speaker_keeps_the_evidence_voice(project) -> None:
+    """Шаблон инструкции разрешает "speaker":null: это не подмена голоса."""
+    page_id = _page_with_candidates(project, "https://example.com/y-tariff-null-speaker")
+    pipeline, _task, snapshot, plan, vendor, _review = _tariff_setup(project, page_id)
+    claims = [
+        {
+            **_free_claim(vendor, [_card_line(4, "$0", vendor)]),
+            "speaker": None,
+        }
+    ]
+    result = _tariff_outline(
+        pipeline, snapshot, plan, [_tariff_selection(claims), _selection("s2", "e1")]
+    )
+    assert result["sections"][0]["evidenceIds"]
+    selection = pipeline.state["map"]["evidenceSelections"][0]
+    assert selection["claims"][0]["speaker"] is None
+
+
 def test_two_ranges_of_one_paragraph_get_separate_addresses(project) -> None:
     page_id = _page_with_candidates(project, "https://example.com/y-tariff-ranges")
     pipeline, _task, snapshot, plan, vendor, _review = _tariff_setup(project, page_id)

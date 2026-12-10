@@ -49,6 +49,51 @@ _HEADING_TEXT_RE = re.compile(r"^(#{1,6})[ \t]+(.*\S)[ \t]*$")
 # всё ещё сходится с окном запроса 120 000.
 READING_OUTPUT_TOKENS = 8192
 
+# Правила отказов: модельные ошибки гейтов классифицируются в стабильные коды.
+# Директива каждого кода живёт здесь, в коде (версионируется вместе с ним),
+# в kap хранятся только счётчики {count, afterRecall} — сжатие вместо прозы.
+REFUSAL_RULE_CODES = (
+    (
+        "conditions-not-in-card",
+        "do not resolve",
+        "copy conditions verbatim from the tariff block that owns the quote; "
+        "a block that states no condition takes an empty conditions value",
+    ),
+    (
+        "product-not-in-context",
+        "product does not match",
+        "name product only when the quote line, its card heading or the page "
+        "itself names it; otherwise pass null",
+    ),
+    (
+        "speaker-not-owner",
+        "is not this source's",
+        "set speaker to the page's own publisher or byline; a review speaks "
+        "with its own byline, never for the product it reviews",
+    ),
+    (
+        "unknown-source",
+        "cites an unknown source version",
+        "sourceVersionId must be one of the source ids shown in this request",
+    ),
+    (
+        "unknown-paragraph",
+        "cites an unknown paragraph",
+        "paragraphId must be one of the addresses actually shown in this request",
+    ),
+    (
+        "paragraph-not-shown",
+        "was not shown",
+        "paragraphId must be one of the addresses actually shown in this request",
+    ),
+    (
+        "quote-not-verbatim",
+        "does not resolve",
+        "the quote must be a verbatim substring of that paragraph's text; "
+        "copy it exactly or omit newEvidence",
+    ),
+)
+
 
 class AuthoringError(ContentError):
     """Pipeline input, LLM response or checkpoint is invalid."""

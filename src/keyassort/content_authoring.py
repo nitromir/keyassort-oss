@@ -42,6 +42,7 @@ from .content_authoring_common import (  # noqa: F401
     AuthoringError,
     AuthoringResponseError,
     AuthoringVersionMismatch,
+    REFUSAL_RULE_CODES,
     CHUNK_CHARS,
     CORPUS_PRODUCTS,
     READING_FREE_FIELDS,
@@ -101,6 +102,8 @@ SELF_CHECK_INPUT_BYTES = 12000
 STAGE_TRACE_LIMIT = 200
 # Числовая тень: фактические out этапов переживают задачу (формула версии).
 OUTPUT_STATS_VERSION = 1
+# Правила отказов: счётчики верифицированных отказов переживают задачу.
+FAILURE_RULES_VERSION = 1
 # One answer cannot hold an outline plus a disposition for every result row of a
 # real set; above this many rows the rows are disposed in separate batches.
 OUTLINE_ROW_BUDGET = 60
@@ -334,6 +337,8 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         self.state = self._load_state()
         # Снапшот на старте: капы этапов не плывут внутри одного прогона.
         self._output_stats = self._load_output_stats()
+        # Снапшот правил отказов: recall не меняется внутри прогона.
+        self._failure_rules = self._load_failure_rules()
 
     def _source_ids(self) -> list[str]:
         result = []
@@ -499,6 +504,76 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         if isinstance(ceiling, int) and ceiling > 0:
             return min(floor, ceiling)
         return floor
+
+    def _load_failure_rules(self) -> dict[str, Any]:
+        """Счётчики верифицированных отказов по кодам; живут дольше задачи."""
+        try:
+            data = json.loads(
+                (self.root / "failure-rules.json").read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict) and data.get("version") == FAILURE_RULES_VERSION:
+            rules = data.get("rules")
+            if isinstance(rules, dict):
+                # Базлайн счётчиков на старте: отказы этого прогона не считают
+                # провалами после recall внутри той же задачи.
+                self._failure_rules_baseline = {
+                    stage: {
+                        code: int((record or {}).get("count") or 0)
+                        for code, record in (codes or {}).items()
+                        if isinstance(record, dict)
+                    }
+                    for stage, codes in rules.items()
+                    if isinstance(codes, dict)
+                }
+                return {"version": FAILURE_RULES_VERSION, "rules": rules}
+        self._failure_rules_baseline = {}
+        return {"version": FAILURE_RULES_VERSION, "rules": {}}
+
+    def _record_failure_rule(self, stage: str, reason: str) -> None:
+        """Верифицированный отказ гейта -> счётчик стабильного кода.
+
+        Неклассифицируемый отказ не хранится: без известной директивы recall
+        бесполезен. Сбой записи не роняет прогон.
+        """
+        text = str(reason or "")
+        for code, pattern, _directive in REFUSAL_RULE_CODES:
+            if pattern not in text:
+                continue
+            rules = (self._failure_rules.setdefault("rules", {}).setdefault(stage, {}))
+            record = rules.setdefault(code, {"count": 0, "afterRecall": 0})
+            # Отказ кода, который уже был в снапшоте на старте задачи, — это
+            # провал после recall: считаем отдельно (Soft-HURT из Barney).
+            known = (self._failure_rules_baseline or {}).get(stage, {}).get(code)
+            record["count"] = int(record.get("count") or 0) + 1
+            if isinstance(known, dict) and int(known.get("count") or 0) > 0:
+                record["afterRecall"] = int(record.get("afterRecall") or 0) + 1
+            try:
+                _atomic_json(self.root / "failure-rules.json", self._failure_rules)
+            except Exception:
+                pass
+            return
+
+    def _failure_recall(self, stage: str) -> str:
+        """Принудительный recall: директивы кодов, уже отказанных на этапе."""
+        rules = (self._failure_rules.get("rules") or {}).get(stage) or {}
+        lines = []
+        for code, _pattern, directive in REFUSAL_RULE_CODES:
+            record = rules.get(code)
+            if isinstance(record, dict) and int(record.get("count") or 0) > 0:
+                note = (
+                    " (this exact refusal happened before; comply exactly)"
+                    if int(record.get("afterRecall") or 0) > 0
+                    else ""
+                )
+                lines.append(f"- {code}{note}: {directive}.")
+        if not lines:
+            return ""
+        return (
+            "KNOWN REFUSALS OF THIS STAGE (the verifier refuses items like "
+            "these; do not produce them):\n" + "\n".join(lines)
+        )
 
     def _output_ceiling(self) -> int:
         """The most the profile lets one answer spend, or the stage floor."""

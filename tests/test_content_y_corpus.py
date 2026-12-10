@@ -432,6 +432,11 @@ def test_bad_candidate_is_dropped_without_killing_the_run(project) -> None:
     assert selection["claims"][0]["droppedEvidence"]
     assert (sections := {item["sectionId"]: item["evidenceIds"] for item in result["sections"]})
     assert sections["s1"] and sections["s2"]
+    # Верифицированный отказ уехал в правила и вернётся recall'ом на следующей задаче.
+    assert (
+        pipeline._failure_rules["rules"]["select_evidence"]["quote-not-verbatim"]["count"]
+        == 1
+    )
 
 
 def test_tariff_from_a_neighbouring_card_is_refused(project) -> None:
@@ -480,6 +485,29 @@ def test_substituted_speaker_is_refused(project) -> None:
     with pytest.raises(AuthoringResponseError, match="invalid evidence IDs"):
         pipeline.outline()
     assert pipeline.state["evidence"] == before
+
+
+def test_known_refusals_are_recalled_into_the_selection_prompt(project) -> None:
+    """Принудительный recall: отказы прошлого попадают в инструкцию этапа."""
+    page_id = _page_with_candidates(project, "https://example.com/y-rules-recall")
+    pipeline, _task, snapshot, plan, vendor, _review = _tariff_setup(project, page_id)
+    pipeline._record_failure_rule(
+        "select_evidence",
+        "select_evidence: newEvidence conditions 'free plan' do not resolve "
+        "in the source card 'Get Pro'",
+    )
+    claims = [_free_claim(vendor, [_card_line(4, "$0", vendor)])]
+    _tariff_outline(
+        pipeline, snapshot, plan, [_tariff_selection(claims), _selection("s2", "e1")]
+    )
+    prompts = [
+        call[-1]["content"]
+        for call in pipeline.transport.calls
+        if call[-1]["content"].startswith("Stage: select_evidence\n")
+    ]
+    assert prompts
+    assert all("KNOWN REFUSALS OF THIS STAGE" in prompt for prompt in prompts)
+    assert all("conditions-not-in-card" in prompt for prompt in prompts)
 
 
 def test_a_claim_with_a_null_speaker_keeps_the_evidence_voice(project) -> None:

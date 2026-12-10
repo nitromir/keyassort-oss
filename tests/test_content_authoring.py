@@ -1366,6 +1366,49 @@ def test_output_stats_survive_the_task_and_are_best_effort(project, monkeypatch)
     pipeline._record_output_stat("reader_intent", 100, "stop")
 
 
+def test_failure_rules_classify_refusals_and_are_recalled(project) -> None:
+    """Правила отказов: классификация, дедуп, recall, неклассифицируемое не хранится."""
+    page_id = _page_with_candidates(project, "https://example.com/failure-rules")
+    task = _capture(project, page_id, "brief")
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    pipeline._record_failure_rule(
+        "select_evidence",
+        "select_evidence: newEvidence conditions 'free plan' do not resolve "
+        "in the source card 'Get Pro'",
+    )
+    pipeline._record_failure_rule(
+        "select_evidence",
+        "select_evidence: newEvidence conditions 'Pro' do not resolve "
+        "in the source card 'Start Free'",
+    )
+    pipeline._record_failure_rule(
+        "select_evidence",
+        "select_evidence: newEvidence speaker 'Setmore' is not this source's "
+        "publisher, byline or card 'x'",
+    )
+    rules = pipeline._failure_rules["rules"]["select_evidence"]
+    assert rules["conditions-not-in-card"]["count"] == 2
+    assert rules["speaker-not-owner"]["count"] == 1
+    # Неклассифицируемый отказ не хранится: без директивы recall бесполезен.
+    pipeline._record_failure_rule("select_evidence", "select_evidence: 42 weird")
+    assert set(rules) == {"conditions-not-in-card", "speaker-not-owner"}
+    # Recall отдаёт директивы только для известных кодов и только на своём этапе.
+    recall = pipeline._failure_recall("select_evidence")
+    assert "KNOWN REFUSALS" in recall and "conditions-not-in-card" in recall
+    assert "copy conditions verbatim" in recall
+    assert pipeline._failure_recall("reading") == ""
+    # Правила переживают задачу; повторный отказ после recall считается отдельно.
+    reopened = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    reopened._record_failure_rule(
+        "select_evidence",
+        "select_evidence: newEvidence conditions 'free' do not resolve "
+        "in the source card 'Get Pro'",
+    )
+    record = reopened._failure_rules["rules"]["select_evidence"]["conditions-not-in-card"]
+    assert record["count"] == 3 and record["afterRecall"] == 1
+    assert "comply exactly" in reopened._failure_recall("select_evidence")
+
+
 def test_reading_assessment_requires_values() -> None:
     good = {
         "language": "en",

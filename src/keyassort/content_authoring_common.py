@@ -12,6 +12,7 @@ import json
 import re
 import unicodedata
 from .content_artifacts import validate_row_dispositions
+from .content_llm import LLMProfile, encode_chat_request
 
 
 CHUNK_CHARS = 3200
@@ -716,3 +717,50 @@ def sections_for_writing(
         raise AuthoringError("write order must contain every section exactly once")
     by_id = {section["sectionId"]: section for section in sections}
     return [by_id[sid] for sid in order]
+
+
+BRIEF_GLOBAL_BLOCKS = (
+    "Page identity",
+    "Answer-first and style rules",
+    "Product boundaries",
+)
+BRIEF_OPTIONAL_BLOCKS = ("Open questions", "Limitations")
+BRIEF_DROPPED_BLOCKS = ("Selected sources", "Length rationale")
+BRIEF_SECTION_BLOCK = "Sections"
+SECTION_ATTEMPTS = 2
+FRAGMENT_CHARS = 640  # reopened evidence fragment, bounded
+ANSWER_FIRST_MIN_CHARS = 120
+_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(\s*([^)\s]+)")
+_HEADING_LINE_RE = re.compile(r"^#{1,6}\s+(.*\S)\s*$", re.MULTILINE)
+_LEADING_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)[ \t]*$", re.MULTILINE)
+def _evidence_owner(item: Mapping[str, Any]) -> str:
+    """Назвать владельца цитаты: продукт, тариф и издатель.
+
+    Вычитка видит цитату, а не страницу: местоимение в цитате без владельца
+    не отнести к продукту, и верное утверждение получает замечание.
+    """
+    fields = ("product", "tariff", "publisher", "sourceRole", "capturedAt")
+    parts = [str(item.get(name) or "").strip() for name in fields]
+    return "; ".join(part for part in parts if part)
+def _input_bytes(
+    messages: list[dict[str, str]], profile: LLMProfile | None = None, output: int = 900
+) -> int:
+    # Envelope size is used by the existing budget reserve, not as a token count.
+    return len(encode_chat_request(profile, messages, output)) + 32 * len(messages)
+def _slug(text: str) -> str:
+    value = re.sub(r"[^\w\s-]", "", text.strip().lower())
+    return re.sub(r"[\s_]+", "-", value).strip("-")
+def render_parts(sections: list[dict[str, Any]], records: Mapping[str, Any]) -> str:
+    parts = []
+    for section in sections:
+        sid = section["sectionId"]
+        record = records.get(sid)
+        if not isinstance(record, dict) or not str(record.get("text") or "").strip():
+            raise AuthoringError(f"section {sid} is missing")
+        heading = "#" * int(section.get("level") or 2) + " " + section["heading"]
+        parts.append(heading + "\n\n" + record["text"])
+    return "\n\n".join(parts)
+def _now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()

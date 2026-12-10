@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from .content_artifacts import validate_row_dispositions
 
 
 CHUNK_CHARS = 3200
@@ -461,3 +462,220 @@ def _reading_assessment(value: Any) -> dict[str, Any]:
             raise AuthoringError(f"assessment {field} is empty")
         result[field] = text
     return result
+
+
+BULK_SECTION_ROWS = 100
+DISPOSE_CALL_BUDGET = 12
+DISPOSE_STALL_ROUNDS = 3
+INTENT_GROUPS_VERSION = "intent-groups-v1"
+_STOPWORDS = {
+    "that",
+    "this",
+    "with",
+    "from",
+    "your",
+    "their",
+    "which",
+    "what",
+    "when",
+    "will",
+    "have",
+    "does",
+    "into",
+    "over",
+    "than",
+    "then",
+    "them",
+    "they",
+    "section",
+    "query",
+    "queries",
+    "rows",
+    "row",
+    "article",
+    "heading",
+    "toolkit",
+    "using",
+    "used",
+    "more",
+    "most",
+    "some",
+    "such",
+    "also",
+}
+def _meaningful_words(text: str) -> set[str]:
+    """Words long enough to carry meaning, folded for comparison."""
+    words = {
+        word
+        for word in re.findall(r"[^\W_]+", str(text).casefold(), flags=re.UNICODE)
+        if len(word) >= 4 and not word.isdigit()
+    }
+    return words - _STOPWORDS
+def _row_phrase(row: Mapping[str, Any]) -> str:
+    return str(row.get("text") or row.get("masterText") or "")
+def _neighbour_pages(
+    pages: list[dict[str, Any]], page: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """Contrast neighbours: confirmed same site and language, never archived.
+
+    Only registered pages are neighbours.  A result-group groupId or a
+    cluster id is another namespace and never stands in for a pageId.
+    """
+    site_id, language = page.get("siteId"), page.get("language")
+    if not site_id or not language:
+        return []
+    return [
+        {
+            key: item.get(key)
+            for key in (
+                "pageId",
+                "workingTitle",
+                "targetUrl",
+                "language",
+                "mainReaderJob",
+                "intentBoundary",
+            )
+        }
+        for item in pages
+        if item.get("pageId") != page.get("pageId")
+        and item.get("planningState") != "archived"
+        and item.get("siteId") == site_id
+        and item.get("language") == language
+    ]
+_INTENT_GROUP_KEYS = (
+    "question",
+    "action",
+    "entity",
+    "conditions",
+    "representative",
+    "members",
+)
+def _intent_groups(value: Any, numbers: Mapping[int, int]) -> list[dict[str, Any]]:
+    """Validate A's question map; a broken map is rejected before it is saved."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not value:
+        raise AuthoringResponseError("reader_intent: groups must be a non-empty list")
+    groups: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for group in value:
+        if not isinstance(group, dict) or set(group) != set(_INTENT_GROUP_KEYS):
+            raise AuthoringResponseError("reader_intent: invalid group record")
+        for key in ("question", "action", "entity"):
+            if not isinstance(group[key], str) or not group[key].strip():
+                raise AuthoringResponseError(f"reader_intent: group has no {key}")
+        conditions = group["conditions"]
+        if not isinstance(conditions, list) or any(
+            not isinstance(item, str) or not item.strip() for item in conditions
+        ):
+            raise AuthoringResponseError("reader_intent: invalid group conditions")
+        members, representative = group["members"], group["representative"]
+        if (
+            type(representative) is not int
+            or not isinstance(members, list)
+            or not members
+            or any(type(number) is not int for number in members)
+        ):
+            raise AuthoringResponseError("reader_intent: invalid group members")
+        for number in members:
+            if number not in numbers:
+                raise AuthoringResponseError(
+                    "reader_intent: group member is not a snapshot row"
+                )
+            if number in seen:
+                raise AuthoringResponseError("reader_intent: repeated group member")
+            seen.add(number)
+        if representative not in members:
+            raise AuthoringResponseError(
+                "reader_intent: representative is not one of its members"
+            )
+        groups.append(
+            {
+                "question": group["question"].strip(),
+                "action": group["action"].strip(),
+                "entity": group["entity"].strip(),
+                "conditions": [item.strip() for item in conditions],
+                "representative": representative,
+                "members": list(members),
+            }
+        )
+    return groups
+def _keep_batch_units(
+    payload: Any, numbers: set[int], sections: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Drop numbers this packet never offered; the rest stays pending.
+
+    A wrong number is a model slip about identity, not a reason to cut the
+    packet: the units it did name are decided, the others are resent.
+    """
+    if not isinstance(payload, dict) or not isinstance(payload.get("groups"), list):
+        return {"groups": []}
+    allowed = {"excluded"} | {f"section:{section['sectionId']}" for section in sections}
+    seen: set[int] = set()
+    groups: list[dict[str, Any]] = []
+    for group in payload["groups"]:
+        if not isinstance(group, dict) or not isinstance(group.get("ids"), list):
+            continue
+        if str(group.get("to")) not in allowed:
+            # An unknown section keeps its units pending for the next packet.
+            continue
+        ids = []
+        for number in group["ids"]:
+            if type(number) is not int or number not in numbers or number in seen:
+                continue
+            seen.add(number)
+            ids.append(number)
+        if ids:
+            groups.append({**group, "ids": ids})
+    return {"groups": groups}
+def _pending_units(
+    rows: list[dict[str, Any]],
+    unit_of_row: Mapping[int, int],
+    accepted: list[dict[str, Any]],
+) -> list[int]:
+    """Unit numbers still undisposed, in snapshot order."""
+    accepted_ids = {int(item["rowId"]) for item in accepted}
+    pending: list[int] = []
+    for row in rows:
+        row_id = int(row["rowId"])
+        if row_id in accepted_ids:
+            continue
+        number = unit_of_row[row_id]
+        if number not in pending:
+            pending.append(number)
+    return pending
+def accept_rows(
+    batch: list[dict[str, Any]], items: Any, sections: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if not isinstance(items, list) or not items:
+        raise ValueError("empty row batch response")
+    by_id = {int(row["rowId"]): row for row in batch}
+    if len(by_id) != len(batch):
+        raise ValueError("duplicate row in input batch")
+    returned = []
+    queries = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("invalid row response")
+        rid = item.get("rowId")
+        if type(rid) is not int or rid not in by_id:
+            raise ValueError("unknown row in this batch")
+        if not isinstance(item.get("reason", ""), str):
+            raise ValueError("invalid disposition reason")
+        row = by_id[rid]
+        if set(item) <= {"rowId", "disposition", "reason"}:
+            identity = {
+                key: row[key]
+                for key in ("rowId", "phraseId", "tabId", "tab")
+                if key in row
+            }
+            query = {**identity, **item}
+        else:
+            if "phraseId" not in item:
+                raise ValueError("qualified row response has no phraseId")
+            query = dict(item)
+        returned.append(row)
+        queries.append(query)
+    checked = validate_row_dispositions({"rows": returned}, queries, sections)
+    seen = {query["rowId"] for query in checked}
+    return checked, [row for row in batch if int(row["rowId"]) not in seen]

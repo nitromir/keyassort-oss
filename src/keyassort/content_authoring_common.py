@@ -679,3 +679,19 @@ def accept_rows(
     checked = validate_row_dispositions({"rows": returned}, queries, sections)
     seen = {query["rowId"] for query in checked}
     return checked, [row for row in batch if int(row["rowId"]) not in seen]
+
+
+CORPUS_CANDIDATES = 8
+CORPUS_FUSED = 60
+CORPUS_CARD_LINES = 10
+CORPUS_CARDS_PER_PRODUCT = 2
+CORPUS_PRODUCTS = 6
+CORPUS_RESERVE_TOKENS = 512
+CORPUS_INPUT_TOKENS = 6000
+def _shown_address_line(shown: set[tuple[str, int]]) -> str:
+    """The address list that travels in the same evidence request."""
+    if not shown:
+        return ""
+    return "\n\nSHOWN ADDRESSES: " + ", ".join(
+        f"{address[0]} p{address[1]}" for address in sorted(shown)
+    )

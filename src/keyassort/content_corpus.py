@@ -4,13 +4,14 @@
 from __future__ import annotations
 
 from .content_cards import TariffCardIndex
-from .content_llm import input_budget
+from .content_llm import LLMError, input_budget
 from .content_paragraphs import ParagraphIndex, rank_paragraphs_with_ranks
 from typing import Any, Mapping
 import re
 
 from .content_authoring_common import (
     AuthoringBlocked,
+    AuthoringError,
     AuthoringResponseError,
     SECTION_ATTEMPTS,
     CORPUS_CANDIDATES,
@@ -222,8 +223,8 @@ class CorpusStage:
                     or not claim["claim"].strip()
                 ):
                     raise AuthoringResponseError("select_evidence: empty claim")
-                new_ids = self._register_corpus_evidence(
-                    claim.get("newEvidence"), shown=shown, pending=pending
+                new_ids = self._salvage_new_evidence(
+                    claim, shown=shown, pending=pending
                 )
                 staked = {**by_id, **{entry["evidenceId"]: entry for entry in pending}}
                 cited = claim.get("evidenceIds") or []
@@ -750,6 +751,121 @@ class CorpusStage:
             known[(source_id, start, end)] = record
             assigned.append(record["evidenceId"])
         return assigned
+
+    def _salvage_new_evidence(
+        self,
+        claim: dict[str, Any],
+        *,
+        shown: set[tuple[str, int]],
+        pending: list[dict[str, Any]],
+    ) -> list[str]:
+        """Verify claim.newEvidence; the strict gate stays the validator.
+
+        A refused item must not kill the run in the middle of paid work: valid
+        items register as usual, and every refusal gets one targeted clarifying
+        call with the exact paragraph text. Whatever the model cannot repair is
+        dropped and traced on the claim, so review sees a claim resting on
+        fewer supports. Nothing unverified ever enters the registry.
+        """
+        try:
+            return self._register_corpus_evidence(
+                claim.get("newEvidence"), shown=shown, pending=pending
+            )
+        except AuthoringResponseError:
+            pass
+        new_ids: list[str] = []
+        notes: list[str] = []
+        refused: list[dict[str, Any]] = []
+        entries = claim.get("newEvidence")
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                notes.append("select_evidence: newEvidence item must be an object")
+                continue
+            try:
+                new_ids.extend(
+                    self._register_corpus_evidence(
+                        [entry], shown=shown, pending=pending
+                    )
+                )
+            except AuthoringResponseError as exc:
+                notes.append(str(exc))
+                refused.append(entry)
+        if refused:
+            new_ids.extend(
+                self._clarify_refused_evidence(refused, shown=shown, pending=pending)
+            )
+        if notes:
+            # Отказанное не попадает в реестр; след остаётся на claim для вычитки.
+            claim["droppedEvidence"] = notes
+        return new_ids
+
+    def _clarify_refused_evidence(
+        self,
+        refused: list[dict[str, Any]],
+        *,
+        shown: set[tuple[str, int]],
+        pending: list[dict[str, Any]],
+    ) -> list[str]:
+        """One targeted clarifying call for a refused batch; refusal is not fatal.
+
+        The model sees the exact paragraph text and the verifier's reason and
+        answers in the same frame or drops the item. A failed or unusable
+        clarify only loses the refused items, never the run.
+        """
+        index = self._paragraph_index()
+        blocks = []
+        for entry in refused:
+            paragraph = ""
+            source_id = entry.get("sourceVersionId")
+            paragraph_id = entry.get("paragraphId")
+            if isinstance(source_id, str) and type(paragraph_id) is int:
+                try:
+                    paragraph = index.context(
+                        (source_id, paragraph_id), before=0, after=0
+                    )[0]["quote"]
+                except (KeyError, TypeError, IndexError):
+                    pass
+            blocks.append(
+                "REFUSED ITEM:\n"
+                + _canonical(entry)
+                + "\nPARAGRAPH TEXT:\n"
+                + paragraph
+            )
+        instruction = (
+            "Your previous newEvidence items were refused by the local verifier. "
+            'Return {"newEvidence":[...]} with corrected items, or [] to drop them. '
+            "Each item keeps the same schema. The quote must be a verbatim substring "
+            "of the given paragraph text; copy product, conditions and speaker "
+            "verbatim from the tariff block that owns the quote; a block that "
+            "states no condition takes an empty conditions value; a paragraph that "
+            "was not shown cannot be cited."
+        )
+        try:
+            payload = self._call(
+                "select_evidence",
+                instruction,
+                "\n\n".join(blocks),
+                max_output_tokens=self._output_limit(4000),
+            )
+        except (AuthoringError, LLMError):
+            # Уточнение необязательно: отказанные остаются дропнутыми.
+            return []
+        items = payload.get("newEvidence") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            return []
+        ids: list[str] = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                ids.extend(
+                    self._register_corpus_evidence(
+                        [entry], shown=shown, pending=pending
+                    )
+                )
+            except AuthoringResponseError:
+                continue
+        return ids
 
     @staticmethod
     def _same_attribution(

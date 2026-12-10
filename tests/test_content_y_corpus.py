@@ -123,7 +123,9 @@ def test_foreign_corpus_quote_is_rejected_without_registration(project) -> None:
         _first_source(project, task),
     )
     pipeline.read_all()
-    with pytest.raises(AuthoringResponseError, match="does not resolve"):
+    # Отказ гейта больше не роняет прогон: отказанный кандидат дропается,
+    # у claim без собственной опоры отказ честно доходит до нулевых ids.
+    with pytest.raises(AuthoringResponseError, match="invalid evidence IDs"):
         pipeline.outline()
     assert not any(item.get("paragraphId") for item in pipeline.state["evidence"])
     assert not pipeline.state.get("map")
@@ -390,7 +392,11 @@ def test_free_plan_card_lines_are_registered_with_one_owner(project) -> None:
     assert "Unlimited appointments" in prompts[0]
 
 
-def test_second_bad_candidate_leaves_the_registry_unchanged(project) -> None:
+def test_bad_candidate_is_dropped_without_killing_the_run(project) -> None:
+    """Атомарность сохранена по-другому: валидный кандидат выживает,
+
+    отказанный дропается со следом на claim; реестр получает только правду.
+    """
     page_id = _page_with_candidates(project, "https://example.com/y-tariff-atomic")
     pipeline, _task, snapshot, plan, vendor, _review = _tariff_setup(project, page_id)
     claims = [
@@ -404,19 +410,28 @@ def test_second_bad_candidate_leaves_the_registry_unchanged(project) -> None:
     ]
     _tariff_read(pipeline)
 
-    before = list(pipeline.state["evidence"])
     pipeline.transport = FakeChatTransport(
         [
             json.dumps(plan),
             _grouped(snapshot, plan["queries"]),
             _tariff_selection(claims),
+            json.dumps({"newEvidence": []}),
+            _selection("s2", "e1"),
         ]
     )
-    with pytest.raises(AuthoringResponseError, match="does not resolve"):
-        pipeline.outline()
-    assert pipeline.state["evidence"] == before
-    assert not pipeline.state.get("evidenceSelections")
-    assert not pipeline.state.get("map")
+    result = pipeline.outline()
+    candidates = [
+        item for item in pipeline.state["evidence"] if item.get("paragraphId")
+    ]
+    assert [item["quote"] for item in candidates] == ["Start Free"]
+    selection = next(
+        item
+        for item in pipeline.state["map"]["evidenceSelections"]
+        if item["sectionId"] == "s1"
+    )
+    assert selection["claims"][0]["droppedEvidence"]
+    assert (sections := {item["sectionId"]: item["evidenceIds"] for item in result["sections"]})
+    assert sections["s1"] and sections["s2"]
 
 
 def test_tariff_from_a_neighbouring_card_is_refused(project) -> None:
@@ -438,7 +453,7 @@ def test_tariff_from_a_neighbouring_card_is_refused(project) -> None:
             _tariff_selection(claims),
         ]
     )
-    with pytest.raises(AuthoringResponseError, match="source card"):
+    with pytest.raises(AuthoringResponseError, match="invalid evidence IDs"):
         pipeline.outline()
     assert pipeline.state["evidence"] == before
 
@@ -462,7 +477,7 @@ def test_substituted_speaker_is_refused(project) -> None:
             _tariff_selection(claims),
         ]
     )
-    with pytest.raises(AuthoringResponseError, match="speaker"):
+    with pytest.raises(AuthoringResponseError, match="invalid evidence IDs"):
         pipeline.outline()
     assert pipeline.state["evidence"] == before
 
@@ -816,6 +831,59 @@ def test_pro_card_line_cannot_be_registered_as_free(project) -> None:
     assert pending[0]["conditions"] == "Pro"
     assert pending[0]["product"] == "Setmore"
     assert pending[0]["capturedAt"]
+
+
+def test_refused_new_evidence_is_clarified_then_dropped(project) -> None:
+    """A refused item costs a clarify call, not the run."""
+    page_id = _page_with_candidates(project, "https://example.com/y-salvage-drop")
+    pipeline, _task, _snapshot, _plan, vendor, _review = _tariff_setup(project, page_id)
+    _write_body(pipeline, vendor, _PRO_BODY, "Setmore Pricing", _VENDOR_URL)
+    claim = {
+        "claim": "Setmore Pro allows unlimited appointments.",
+        "evidenceIds": ["e1"],
+        "newEvidence": [
+            _card_line(8, "Unlimited appointments", vendor, conditions="Free")
+        ],
+    }
+    pipeline.transport = FakeChatTransport([json.dumps({"newEvidence": []})])
+    staged: list[dict] = []
+    ids = pipeline._salvage_new_evidence(claim, shown={(vendor, 8)}, pending=staged)
+    assert ids == []
+    assert claim["droppedEvidence"] and "conditions" in claim["droppedEvidence"][0]
+    assert staged == []
+
+
+def test_refused_new_evidence_is_repaired_by_the_clarify(project) -> None:
+    """The clarify sees the exact paragraph text and can save the support."""
+    page_id = _page_with_candidates(project, "https://example.com/y-salvage-repair")
+    pipeline, _task, _snapshot, _plan, vendor, _review = _tariff_setup(project, page_id)
+    _write_body(pipeline, vendor, _PRO_BODY, "Setmore Pricing", _VENDOR_URL)
+    claim = {
+        "claim": "Setmore Pro allows unlimited appointments.",
+        "evidenceIds": ["e1"],
+        "newEvidence": [
+            _card_line(8, "Unlimited appointments", vendor, conditions="Free")
+        ],
+    }
+    pipeline.transport = FakeChatTransport(
+        [
+            json.dumps(
+                {
+                    "newEvidence": [
+                        _card_line(
+                            8, "Unlimited appointments", vendor, conditions="Pro"
+                        )
+                    ]
+                }
+            )
+        ]
+    )
+    staged: list[dict] = []
+    ids = pipeline._salvage_new_evidence(claim, shown={(vendor, 8)}, pending=staged)
+    assert len(ids) == 1
+    assert staged[0]["tariff"] == "Get Pro" and staged[0]["conditions"] == "Pro"
+    # Исходный отказ задокументирован на claim, даже если уточнение спасло.
+    assert claim["droppedEvidence"]
 
 
 def test_registered_pro_line_cannot_be_rewritten_as_free(project) -> None:

@@ -442,7 +442,7 @@ class ReadingStage:
         )
         data = "READER INTENT:\n" + _canonical(self.state.get("readerIntent") or {})
         data += "\nSOURCES:\n" + _canonical(sources)
-        output = self._output_limit(1200 * len(sources) + 2400)
+        output = self._output_limit(1200 * len(sources) + 2400, "reading_overview")
         count = counter(
             _messages("reading_overview", instruction, data), max_output_tokens=output
         )

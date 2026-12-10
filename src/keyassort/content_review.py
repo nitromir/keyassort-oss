@@ -335,7 +335,7 @@ class ReviewStage:
                         stage,
                         prompt,
                         data,
-                        max_output_tokens=self._output_limit(VERDICT_OUTPUT_TOKENS),
+                        max_output_tokens=self._output_limit(VERDICT_OUTPUT_TOKENS, stage),
                     )
                 except AuthoringResponseError as exc:
                     # Обрезанный вердикт нечего разбирать: тот же вход просят ещё раз.
@@ -345,7 +345,7 @@ class ReviewStage:
                         stage,
                         prompt,
                         data,
-                        max_output_tokens=self._output_limit(VERDICT_OUTPUT_TOKENS),
+                        max_output_tokens=self._output_limit(VERDICT_OUTPUT_TOKENS, stage),
                     )
             if (
                 not isinstance(result, dict)
@@ -618,7 +618,7 @@ class ReviewStage:
             "A general issue without a reliable section address must remain unaddressed. "
             "Do not restate the article or repeat an issue."
         )
-        output = self._output_limit(VERDICT_OUTPUT_TOKENS)
+        output = self._output_limit(VERDICT_OUTPUT_TOKENS, "self_check")
         profile = getattr(self.transport, "profile", None)
         # The bound the call itself is checked against, never the declared
         # window: a context packed against 130 000 blocks at the call.

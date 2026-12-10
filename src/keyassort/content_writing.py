@@ -522,7 +522,7 @@ class WritingStage:
                     text = text.replace(assigned_block, assigned_short)
                 return text
 
-            limited = self._output_limit(budget)
+            limited = self._output_limit(budget, "section")
             for attempt in range(SECTION_ATTEMPTS):
                 attempt_instruction = (
                     instruction

@@ -1313,6 +1313,59 @@ def test_empty_source_body_is_blocked(project: KapProject) -> None:
         pipeline.read_all()
 
 
+def test_output_stats_raise_the_cap_only_after_a_truncation(project) -> None:
+    """Числовая тень: кап этапа поднимается только после finish=length."""
+    page_id = _page_with_candidates(project, "https://example.com/output-stats")
+    task = _capture(project, page_id, "brief")
+    from keyassort.content_llm import LLMProfile
+
+    transport = FakeChatTransport([])
+    transport.profile = LLMProfile(
+        base_url="https://llm.example/v1", model="fake", secret_ref="env:TEST_LLM_KEY",
+        max_output_tokens=32768, context_window_tokens=120000,
+    )
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    # Без обрезок капы не двигаются, даже если успешные ответы большие.
+    pipeline._record_output_stat("select_evidence", 1400, "stop")
+    assert pipeline._output_limit(1600, "select_evidence") == 1600
+    # Обрезка поднимает: 4× максимума наблюдённого out, не выше потолка.
+    pipeline._record_output_stat("select_evidence", 1600, "length")
+    assert pipeline._output_limit(1600, "select_evidence") == 6400
+    pipeline._record_output_stat("select_evidence", 5000, "stop")
+    assert pipeline._output_limit(1600, "select_evidence") == 20000
+    # Потолок профиля ограничивает подъём.
+    pipeline._record_output_stat("reading", 20000, "length")
+    assert pipeline._output_limit(8192, "reading") == 32768
+    # Этап без обрезок не тронут.
+    assert pipeline._output_limit(1600, "reader_intent") == 1600
+
+
+def test_output_stats_survive_the_task_and_are_best_effort(project, monkeypatch) -> None:
+    """Статистика переживает задачу; сбой записи не роняет прогон."""
+    page_id = _page_with_candidates(project, "https://example.com/output-stats-file")
+    task = _capture(project, page_id, "brief")
+    from keyassort.content_llm import LLMProfile
+
+    transport = FakeChatTransport([])
+    transport.profile = LLMProfile(
+        base_url="https://llm.example/v1", model="fake", secret_ref="env:TEST_LLM_KEY",
+        max_output_tokens=32768, context_window_tokens=120000,
+    )
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    pipeline._record_output_stat("reader_intent", 4000, "length")
+    assert (pipeline.root / "output-stats.json").exists()
+    # Новый инстанс той же kap поднимает кап по файлу.
+    reopened = AuthoringPipeline(project, task, transport=transport)
+    assert reopened._output_limit(4000, "reader_intent") == 16000
+    # Сбой записи статистики не роняет прогон.
+    from keyassort import content_authoring
+
+    def disk_full(path, payload):
+        raise OSError("disk full")
+    monkeypatch.setattr(content_authoring, "_atomic_json", disk_full)
+    pipeline._record_output_stat("reader_intent", 100, "stop")
+
+
 def test_reading_assessment_requires_values() -> None:
     good = {
         "language": "en",

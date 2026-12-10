@@ -28,6 +28,7 @@ from .content_llm import (
     LLMError,
     encode_chat_request,
     fits_call,
+    profile_digest,
 )
 from .content_paragraphs import ParagraphIndex
 from .content_dispose import DisposeStage
@@ -98,6 +99,8 @@ SELF_CHECK_INPUT_BYTES = 12000
 # the whole source is failed; the alternative is discarding every accepted chunk.
 # One durable row per model call: bytes, counts, reservation and real usage.
 STAGE_TRACE_LIMIT = 200
+# Числовая тень: фактические out этапов переживают задачу (формула версии).
+OUTPUT_STATS_VERSION = 1
 # One answer cannot hold an outline plus a disposition for every result row of a
 # real set; above this many rows the rows are disposed in separate batches.
 OUTLINE_ROW_BUDGET = 60
@@ -329,6 +332,8 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         self.root = Path(str(project.path) + ".content") / "authoring"
         self.path = self.root / f"{self.task_id}.json"
         self.state = self._load_state()
+        # Снапшот на старте: капы этапов не плывут внутри одного прогона.
+        self._output_stats = self._load_output_stats()
 
     def _source_ids(self) -> list[str]:
         result = []
@@ -407,19 +412,93 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         except OSError as exc:
             raise AuthoringError(f"retained body is unreadable: {source_id}") from exc
 
-    def _output_limit(self, desired: int) -> int:
+    def _output_limit(self, desired: int, stage: str | None = None) -> int:
         """The stage's own ask, capped by the profile ceiling.
 
         The ask is what the stage needs; the ceiling is what the profile allows.
         Reserving the whole ceiling for a short verdict starves the input budget
         of the whole-article review, so the smaller of the two is the request.
+        Этап, уже обрезанный на этом профиле (числовая тень), получает запас
+        выше дефолта — тоже не выше потолка; капы двигаются только вверх.
         """
         profile = getattr(self.transport, "profile", None)
         ceiling = getattr(profile, "max_output_tokens", None)
         value = max(1, int(desired))
         if isinstance(ceiling, int) and ceiling > 0:
-            return min(value, ceiling)
+            value = min(value, ceiling)
+            if stage is not None:
+                value = max(value, self._output_floor(stage, ceiling))
+            return value
         return value
+
+    def _load_output_stats(self) -> dict[str, Any]:
+        """Пер-профильная статистика вывода этапов; живёт в kap дольше задачи."""
+        try:
+            data = json.loads(
+                (self.root / "output-stats.json").read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict) and data.get("version") == OUTPUT_STATS_VERSION:
+            profiles = data.get("profiles")
+            if isinstance(profiles, dict):
+                return {"version": OUTPUT_STATS_VERSION, "profiles": profiles}
+        return {"version": OUTPUT_STATS_VERSION, "profiles": {}}
+
+    def _record_output_stat(self, stage: str, out: Any, finish: Any) -> None:
+        """Факт этапа в числовую тень; сбой записи не роняет прогон."""
+        profile = getattr(self.transport, "profile", None)
+        if profile is None or type(out) is not int or out <= 0:
+            return
+        try:
+            digest = profile_digest(profile)
+        except Exception:
+            return
+        samples = (
+            self._output_stats.setdefault("profiles", {})
+            .setdefault(digest, {})
+            .setdefault(stage, [])
+        )
+        samples.append({"out": out, "finish": str(finish or "")})
+        del samples[:-50]
+        try:
+            _atomic_json(self.root / "output-stats.json", self._output_stats)
+        except Exception:
+            pass
+
+    def _output_floor(self, stage: str, ceiling: int | None) -> int:
+        """Кап этапа поднимается только после реальной обрезки (finish=length).
+
+        4× максимума наблюдённых out: у eco рассуждение съедало до 3/4 запаса
+        (измерено на чтении/outline/dispose); верхняя граница — потолок профиля.
+        Этап без обрезок держит дефолтный кап.
+        """
+        profile = getattr(self.transport, "profile", None)
+        if profile is None:
+            return 0
+        try:
+            samples = (
+                self._output_stats.get("profiles", {})
+                .get(profile_digest(profile), {})
+                .get(stage)
+            )
+        except Exception:
+            return 0
+        if not isinstance(samples, list) or not any(
+            isinstance(s, dict) and s.get("finish") == "length" for s in samples
+        ):
+            return 0
+        outs = [
+            s["out"]
+            for s in samples
+            if isinstance(s, dict) and type(s.get("out")) is int
+        ]
+        if not outs:
+            return 0
+        floor = 4 * max(outs)
+        if isinstance(ceiling, int) and ceiling > 0:
+            return min(floor, ceiling)
+        return floor
 
     def _output_ceiling(self) -> int:
         """The most the profile lets one answer spend, or the stage floor."""
@@ -548,6 +627,7 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         # от исчерпанного запаса самого провайдера.
         entry["out"] = result.output_tokens
         entry["finish"] = result.finish_reason
+        self._record_output_stat(stage, result.output_tokens, result.finish_reason)
         if operation is not None:
             # KA-AUTO-06: keep the received answer itself before the risky
             # ledger write.  A failed settle used to leave only the cost, so
@@ -628,7 +708,7 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
                 "reader_intent",
                 instruction,
                 rows_text,
-                max_output_tokens=self._output_limit(4000),
+                max_output_tokens=self._output_limit(4000, "reader_intent"),
             )
         except AuthoringResponseError as exc:
             if "truncated" not in str(exc):
@@ -641,7 +721,7 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
                 "and at most three examples with local numbers and reasons. "
                 "No groups this time.",
                 rows_text,
-                max_output_tokens=self._output_limit(3000),
+                max_output_tokens=self._output_limit(3000, "reader_intent"),
             )
         for key in ("question", "action", "boundary"):
             if not isinstance(payload.get(key), str) or not payload[key].strip():

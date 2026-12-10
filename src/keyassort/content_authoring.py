@@ -91,6 +91,7 @@ VERSION_DERIVED_DEFAULTS = {
     "terminalReview": None,
     "disposeUnassigned": [],
     "disposeRounds": [],
+    "readingIncomplete": None,
 }
 # Рубрики брифа, которые нужны каждому разделу; незнакомая рубрика — ручное
 # требование, поэтому тогда отдаётся полный бриф.
@@ -105,9 +106,6 @@ BRIEF_OPTIONAL_BLOCKS = ("Open questions", "Limitations")
 # первым). Незнакомая рубрика остаётся ручным требованием и возвращает бриф.
 BRIEF_DROPPED_BLOCKS = ("Selected sources", "Length rationale")
 BRIEF_SECTION_BLOCK = "Sections"
-# A review of a long article can raise several independent findings at once, so
-# two rewrite rounds are allowed; a third failure is a real block for the user.
-REVISION_ROUNDS = 4
 SECTION_ATTEMPTS = 2
 CHUNK_CHARS = 3200
 SELF_CHECK_INPUT_BYTES = 12000
@@ -1995,7 +1993,7 @@ class AuthoringPipeline:
         return entry
 
     def _read_chunk_adaptive(
-        self, chunk: Mapping[str, Any], source_id: str, depth: int = 0
+        self, chunk: Mapping[str, Any], source_id: str
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Read one chunk; a cut answer becomes a partial assessment.
 
@@ -6059,6 +6057,88 @@ class AuthoringPipeline:
             "independent": False,
         }
 
+    def _repair_loop(
+        self,
+        binding: Mapping[str, Any],
+        artifact_ids: list[str],
+        checks: dict[str, Any],
+        draft_result: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any], list[str]]:
+        """Two paid repair rounds at most; the last draft keeps its manifest."""
+        rounds = 0
+        while (
+            self.task.get("goal") == "draft"
+            and checks.get("repairable")
+            and rounds < MAX_REPAIR_ROUNDS
+        ):
+            section_ids = {
+                item["sectionId"] for item in self.state["outline"]["sections"]
+            }
+            try:
+                groups = repair_groups(
+                    {"result": checks["result"], "issues": checks.get("findings")},
+                    section_ids,
+                )
+            except AuthoringError as exc:
+                # Nothing repairable was described: stop here instead of
+                # spending another round on the same unchanged findings.
+                checks["issues"].append(str(exc))
+                checks["repairable"] = False
+                self.state["selfCheck"] = checks
+                self._save()
+                break
+            # Count a round only when a repair is actually attempted.
+            rounds += 1
+            try:
+                draft = self._repair_draft(groups, artifact_ids)
+            except AuthoringBlocked as exc:
+                checks["issues"].append(str(exc))
+                checks["repairable"] = False
+                self.state["selfCheck"] = checks
+                self._save()
+            except (AuthoringPaused, AuthoringSaveFailed, AuthoringResponseError):
+                raise
+            except AuthoringError as exc:
+                checks["issues"].append(str(exc))
+                checks["repairable"] = False
+                self.state["selfCheck"] = checks
+                self._save()
+            else:
+                draft_result = self.artifacts.register(
+                    self.page_id,
+                    "draft",
+                    "draft.md",
+                    draft,
+                    input_snapshot_id=self.snapshot_id,
+                    task_id=self.task_id,
+                    commission=str(
+                        (self.task.get("plan") or {}).get("commissionReason")
+                        or "draft commissioned in confirmed plan"
+                    ),
+                )
+                artifact_ids = [
+                    str(binding["mapVersionId"]),
+                    str(binding["briefVersionId"]),
+                    draft_result["artifact"]["artifactVersionId"],
+                ]
+                self.state.pop("pendingRepairs", None)
+                self.state["selfCheck"] = None
+                checks = self.self_check(artifact_ids)
+                if not checks.get("repairable"):
+                    # Another look cannot help unless the review says the
+                    # remaining defects are addressable.
+                    self.state["selfCheck"] = checks
+                    self._save()
+        if rounds >= MAX_REPAIR_ROUNDS and checks.get("repairable"):
+            # The defect survived the allowed rounds: keep the text and say so.
+            checks["repairable"] = False
+            checks["issues"].append(
+                "repair rounds exhausted; the registered draft keeps its defect manifest"
+            )
+            self.state["selfCheck"] = checks
+            self._save()
+        return draft_result, checks, artifact_ids
+
     def run(self) -> dict[str, Any]:
         """Produce and register map/brief/(draft)/self-check."""
         self._ensure_version_compatibility()
@@ -6103,9 +6183,6 @@ class AuthoringPipeline:
             reading_block = str(exc)
             if not (self.state.get("checkpoints") or {}):
                 raise
-            self.state["limitations"] = self._limitations() + [
-                {"kind": "transport", "reason": reading_block}
-            ]
             self.state["readingIncomplete"] = reading_block
             self._save()
             checks = self._blocked_checks(
@@ -6230,78 +6307,9 @@ class AuthoringPipeline:
             self._save()
         # П4: the repair loop has a hard ceiling; after it the best version is
         # registered with a defect manifest instead of another paid round.
-        rounds = 0
-        while (
-            self.task.get("goal") == "draft"
-            and checks.get("repairable")
-            and rounds < MAX_REPAIR_ROUNDS
-        ):
-            section_ids = {
-                item["sectionId"] for item in self.state["outline"]["sections"]
-            }
-            try:
-                groups = repair_groups(
-                    {"result": checks["result"], "issues": checks.get("findings")},
-                    section_ids,
-                )
-            except AuthoringError as exc:
-                # Nothing repairable was described: stop here instead of
-                # spending another round on the same unchanged findings.
-                checks["issues"].append(str(exc))
-                checks["repairable"] = False
-                self.state["selfCheck"] = checks
-                self._save()
-                break
-            # Count a round only when a repair is actually attempted.
-            rounds += 1
-            try:
-                draft = self._repair_draft(groups, artifact_ids)
-            except AuthoringBlocked as exc:
-                checks["issues"].append(str(exc))
-                checks["repairable"] = False
-                self.state["selfCheck"] = checks
-                self._save()
-            except (AuthoringPaused, AuthoringSaveFailed, AuthoringResponseError):
-                raise
-            except AuthoringError as exc:
-                checks["issues"].append(str(exc))
-                checks["repairable"] = False
-                self.state["selfCheck"] = checks
-                self._save()
-            else:
-                draft_result = self.artifacts.register(
-                    self.page_id,
-                    "draft",
-                    "draft.md",
-                    draft,
-                    input_snapshot_id=self.snapshot_id,
-                    task_id=self.task_id,
-                    commission=str(
-                        (self.task.get("plan") or {}).get("commissionReason")
-                        or "draft commissioned in confirmed plan"
-                    ),
-                )
-                artifact_ids = [
-                    str(binding["mapVersionId"]),
-                    str(binding["briefVersionId"]),
-                    draft_result["artifact"]["artifactVersionId"],
-                ]
-                self.state.pop("pendingRepairs", None)
-                self.state["selfCheck"] = None
-                checks = self.self_check(artifact_ids)
-                if not checks.get("repairable"):
-                    # Another look cannot help unless the review says the
-                    # remaining defects are addressable.
-                    self.state["selfCheck"] = checks
-                    self._save()
-        if rounds >= MAX_REPAIR_ROUNDS and checks.get("repairable"):
-            # The defect survived the allowed rounds: keep the text and say so.
-            checks["repairable"] = False
-            checks["issues"].append(
-                "repair rounds exhausted; the registered draft keeps its defect manifest"
-            )
-            self.state["selfCheck"] = checks
-            self._save()
+        draft_result, checks, artifact_ids = self._repair_loop(
+            binding, artifact_ids, checks, draft_result
+        )
         self._check_control()
         check_result = self.artifacts.register(
             self.page_id,

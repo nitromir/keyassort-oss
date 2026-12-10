@@ -1066,10 +1066,7 @@ def test_a_truncated_reading_run_registers_a_blocked_check(project: KapProject) 
     # limitation exist in the checkpoint, so the reopen knows why to come back.
     assert "cut chunks" in str(pipeline.state.get("readingIncomplete"))
     assert pipeline.state["selfCheck"]["result"] == "blocked"
-    assert any(
-        "has cut chunks" in str(issue.get("reason"))
-        for issue in pipeline.state["limitations"]
-    )
+    assert "cut chunks" in str(pipeline.state["selfCheck"]["note"])
 
 
 def test_complete_corpus_is_read_once_when_measured_to_fit(project: KapProject) -> None:

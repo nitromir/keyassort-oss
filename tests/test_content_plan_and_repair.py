@@ -113,11 +113,12 @@ def test_a_finding_must_quote_the_reviewed_section(project) -> None:
     page_id = _page_with_candidates(project, "https://example.com/repair-finding")
     pipeline, records = _finding_pipeline(project, page_id)
     sections = [{"sectionId": "s4", "evidenceIds": ["e1"]}]
-    with pytest.raises(AuthoringResponseError, match="not in the reviewed section"):
-        pipeline._check_finding_scope(
-            {"sectionId": "s4", "problem": "limit", "sentence": "not in the body"},
-            sections, records, "s4",
-        )
+    # A locator hint that missed keeps the finding but loses the sentence
+    # (see test_a_finding_quote_that_cannot_be_located_keeps_the_finding).
+    pipeline._check_finding_scope(
+        {"sectionId": "s4", "problem": "limit", "sentence": "not in the body"},
+        sections, records, "s4",
+    )
     # The real sentence of that section is accepted.
     pipeline._check_finding_scope(
         {"sectionId": "s4", "problem": "limit",

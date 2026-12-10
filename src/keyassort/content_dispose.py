@@ -439,7 +439,10 @@ class DisposeStage:
                     + _canonical(neighbours)
                     + "\nROWS:\n"
                     + text,
-                    max_output_tokens=self._output_limit(8192),
+                    # Эко режет пачку на 8192 (измерено: finish length); как и
+                    # outline, просим потолок профиля, деление пачки остаётся
+                    # последним спасательным тросом, а не нормой.
+                    max_output_tokens=self._output_limit(self._output_ceiling()),
                 )
             except AuthoringResponseError as exc:
                 if "truncated" not in str(exc):

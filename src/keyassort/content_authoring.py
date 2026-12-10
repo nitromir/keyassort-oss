@@ -6185,10 +6185,10 @@ class AuthoringPipeline:
                 raise
             self.state["readingIncomplete"] = reading_block
             self._save()
-            checks = self._blocked_checks(
-                [str(item) for item in (self.state.get("artifactIds") or [])],
-                reading_block,
-            )
+            # No text exists yet, so the check carries no artifact versions:
+            # export refuses it until the reading is completed and a real
+            # draft is registered.
+            checks = self._blocked_checks([], reading_block)
             self.state["selfCheck"] = checks
             self._save()
             raise AuthoringBlocked(reading_block) from exc

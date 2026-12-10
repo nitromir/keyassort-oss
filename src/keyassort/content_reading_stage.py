@@ -232,7 +232,9 @@ class ReadingStage:
             "reading",
             instruction,
             text,
-            max_output_tokens=self._output_limit(READING_OUTPUT_TOKENS),
+            max_output_tokens=self._output_limit(
+                max(READING_OUTPUT_TOKENS, self._output_ceiling())
+            ),
         )
         return self._parse_reading(payload, chunk, source_id)
 
@@ -533,7 +535,12 @@ class ReadingStage:
             raise AuthoringBlocked(
                 "input token count is unavailable for this model profile"
             )
-        output = self._output_limit(READING_OUTPUT_TOKENS)
+        # 8192 резал плотный чанк на eco (измерено: out 8192 finish length при
+        # входе 83146): просим потолок, упаковка чанков сама оставит под него
+        # место в окне 120k (111670-входной источник дробится сильнее).
+        output = self._output_limit(
+            max(READING_OUTPUT_TOKENS, self._output_ceiling())
+        )
 
         def fits(text: str, start: int) -> bool:
             instruction, data = self._reading_request(

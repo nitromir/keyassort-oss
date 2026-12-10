@@ -169,7 +169,10 @@ class CorpusStage:
                     "select_evidence",
                     instruction,
                     text,
-                    max_output_tokens=self._output_limit(1600),
+                    # Eco резал выбор доказательств на 1600 (измерено: прогон
+                    # обрывается select_evidence: truncated); запрос упакован
+                    # под тот же потолок, так что окно входа не переполняется.
+                    max_output_tokens=self._output_limit(self._output_ceiling()),
                 )
             if not isinstance(selection, dict) or selection.get("sectionId") != sid:
                 raise AuthoringResponseError("select_evidence: invalid section")
@@ -445,7 +448,7 @@ class CorpusStage:
             # The same bound the call is checked against: packing against a
             # wider window is how a packed request overshoots and blocks.
             return max(
-                input_budget(profile, self._output_limit(1600)) - CORPUS_RESERVE_TOKENS,
+                input_budget(profile, self._output_limit(self._output_ceiling())) - CORPUS_RESERVE_TOKENS,
                 0,
             )
         return CORPUS_INPUT_TOKENS

@@ -12,6 +12,7 @@ import re
 from .content_authoring_common import (
     AuthoringBlocked,
     AuthoringResponseError,
+    SECTION_ATTEMPTS,
     CORPUS_CANDIDATES,
     CORPUS_CARDS_PER_PRODUCT,
     CORPUS_CARD_LINES,
@@ -167,15 +168,23 @@ class CorpusStage:
                 registry = self._packed_registry(evidence, queries, text, instruction)
                 if registry:
                     text += "\n\nEVIDENCE REGISTRY:\n" + "\n".join(registry)
-                selection = self._call(
-                    "select_evidence",
-                    instruction,
-                    text,
-                    # Eco резал выбор доказательств на 1600 (измерено: прогон
-                    # обрывается select_evidence: truncated); запрос упакован
-                    # под тот же потолок, так что окно входа не переполняется.
-                    max_output_tokens=self._output_limit(self._output_ceiling()),
-                )
+                # Даже на потолке рассуждение иногда съедает весь запас
+                # (измерено: out 32768 finish length): тот же вход просят
+                # ещё раз; вторая обрезка честно падает, это плохой ответ.
+                for attempt in range(SECTION_ATTEMPTS):
+                    try:
+                        selection = self._call(
+                            "select_evidence",
+                            instruction,
+                            text,
+                            max_output_tokens=self._output_limit(self._output_ceiling()),
+                        )
+                        break
+                    except AuthoringResponseError as exc:
+                        if "truncated" not in str(exc):
+                            raise
+                        if attempt + 1 >= SECTION_ATTEMPTS:
+                            raise
             if not isinstance(selection, dict) or selection.get("sectionId") != sid:
                 raise AuthoringResponseError("select_evidence: invalid section")
             claims = selection.get("claims")

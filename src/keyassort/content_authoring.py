@@ -2566,7 +2566,10 @@ class AuthoringPipeline:
             item.get("complete") is not True
             for item in self.state.get("checkpoints", {}).values()
         ) or len(self.state.get("checkpoints", {})) < len(self.source_ids):
-            raise AuthoringBlocked("full reading pass is not complete")
+            raise AuthoringBlocked(
+                self.state.get("readingIncomplete")
+                or "full reading pass is not complete"
+            )
         rows = self.snapshot.get("rows") or []
         # The plan needs the shape of the demand, not all 532 lines: the rows are
         # disposed separately, and a huge list only invites a huge echo.
@@ -6094,9 +6097,9 @@ class AuthoringPipeline:
         try:
             self.read_all()
         except AuthoringBlocked as exc:
-            # Reading cannot complete: the run still registers the map and the
-            # brief with the limitation recorded beside them (П3), instead of
-            # ending with nothing after the paid reading attempts.
+            # Reading cannot complete: the run records the limitation and a
+            # blocked self-check beside the saved map (П3) instead of ending
+            # with nothing after the paid reading attempts.
             reading_block = str(exc)
             if not (self.state.get("checkpoints") or {}):
                 raise
@@ -6105,6 +6108,13 @@ class AuthoringPipeline:
             ]
             self.state["readingIncomplete"] = reading_block
             self._save()
+            checks = self._blocked_checks(
+                [str(item) for item in (self.state.get("artifactIds") or [])],
+                reading_block,
+            )
+            self.state["selfCheck"] = checks
+            self._save()
+            raise AuthoringBlocked(reading_block) from exc
         # QA17: bind every downstream step to one consistent set of current
         # input versions.  A supported edit to the registered brief or map is
         # the authoritative input; the internal map/brief are generated and

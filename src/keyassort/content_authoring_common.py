@@ -44,7 +44,10 @@ _CONTAINER_PREFIX_RE = re.compile(
 _HEADING_TEXT_RE = re.compile(r"^(#{1,6})[ \t]+(.*\S)[ \t]*$")
 
 
-READING_OUTPUT_TOKENS = 2000
+# Эко режет ответ чтения на 2000 (измерено: out 2000 finish length);
+# 8192 — четыре запаса на рассуждение, и самый большой чанк (111 623 входа)
+# всё ещё сходится с окном запроса 120 000.
+READING_OUTPUT_TOKENS = 8192
 
 
 class AuthoringError(ContentError):

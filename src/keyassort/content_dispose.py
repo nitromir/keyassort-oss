@@ -170,7 +170,9 @@ class DisposeStage:
                 f"READER INTENT\n{_canonical(self.state.get('readerIntent') or {})}"
                 f"\n\nROWS\n{row_text}\n\nEVIDENCE\n{evidence_index}"
                 + f"\n\nSOURCE MAPS\n{self._source_maps_text()}",
-                max_output_tokens=self._output_limit(8192),
+                # Эко режет план на 8192 (измерено: finish length, JSON не собран):
+                # рассуждение вслух съедает запас, а вход у этого вызова мал.
+                max_output_tokens=self._output_limit(self._output_ceiling()),
             )
         self._normalize_plan_sections(payload)
         self._validate_outline_structure(payload)

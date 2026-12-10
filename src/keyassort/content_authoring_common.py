@@ -695,3 +695,24 @@ def _shown_address_line(shown: set[tuple[str, int]]) -> str:
     return "\n\nSHOWN ADDRESSES: " + ", ".join(
         f"{address[0]} p{address[1]}" for address in sorted(shown)
     )
+
+
+BLOCK_EXCERPT = 160
+def _integer(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("boolean is not an integer")
+    return int(value)
+def sections_for_writing(
+    sections: list[dict[str, Any]], order: Any
+) -> list[dict[str, Any]]:
+    ids = [section.get("sectionId") for section in sections]
+    if not ids or any(not isinstance(sid, str) or not sid.strip() for sid in ids):
+        raise AuthoringError("missing section ID")
+    if not isinstance(order, (list, tuple)) or any(
+        not isinstance(sid, str) for sid in order
+    ):
+        raise AuthoringError("invalid write order")
+    if len(set(ids)) != len(ids) or len(order) != len(ids) or set(order) != set(ids):
+        raise AuthoringError("write order must contain every section exactly once")
+    by_id = {section["sectionId"]: section for section in sections}
+    return [by_id[sid] for sid in order]

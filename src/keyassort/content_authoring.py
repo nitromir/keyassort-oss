@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .content import ContentError, ContentService, replace_retrying
-from .content_artifacts import ArtifactService, validate_row_dispositions
+from .content_artifacts import ArtifactService
 from .content_cards import TariffCardIndex
 from .content_llm import (
     ChatResult,
@@ -40,6 +40,7 @@ from .content_authoring_common import (  # noqa: F401
     AuthoringBlocked,
     AuthoringError,
     AuthoringResponseError,
+    BLOCK_EXCERPT,
     CHUNK_CHARS,
     CORPUS_PRODUCTS,
     READING_FREE_FIELDS,
@@ -57,6 +58,7 @@ from .content_authoring_common import (  # noqa: F401
     _row_phrase,
     _source_identity,
     accept_rows,
+    sections_for_writing,
 )
 
 
@@ -129,7 +131,6 @@ BRIEF_DROPPED_BLOCKS = ("Selected sources", "Length rationale")
 BRIEF_SECTION_BLOCK = "Sections"
 SECTION_ATTEMPTS = 2
 SELF_CHECK_INPUT_BYTES = 12000
-BLOCK_EXCERPT = 160
 FRAGMENT_CHARS = 640  # reopened evidence fragment, bounded
 ANSWER_FIRST_MIN_CHARS = 120
 # A billed answer with unusable evidence is re-asked for the same chunk before
@@ -392,12 +393,6 @@ def _json_object(text: str, stage: str) -> dict[str, Any]:
     return payload
 
 
-def _integer(value: Any) -> int:
-    if isinstance(value, bool):
-        raise ValueError("boolean is not an integer")
-    return int(value)
-
-
 def _evidence_owner(item: Mapping[str, Any]) -> str:
     """Назвать владельца цитаты: продукт, тариф и издатель.
 
@@ -460,22 +455,6 @@ def _aggregate_assessment(
 def _slug(text: str) -> str:
     value = re.sub(r"[^\w\s-]", "", text.strip().lower())
     return re.sub(r"[\s_]+", "-", value).strip("-")
-
-
-def sections_for_writing(
-    sections: list[dict[str, Any]], order: Any
-) -> list[dict[str, Any]]:
-    ids = [section.get("sectionId") for section in sections]
-    if not ids or any(not isinstance(sid, str) or not sid.strip() for sid in ids):
-        raise AuthoringError("missing section ID")
-    if not isinstance(order, (list, tuple)) or any(
-        not isinstance(sid, str) for sid in order
-    ):
-        raise AuthoringError("invalid write order")
-    if len(set(ids)) != len(ids) or len(order) != len(ids) or set(order) != set(ids):
-        raise AuthoringError("write order must contain every section exactly once")
-    by_id = {section["sectionId"]: section for section in sections}
-    return [by_id[sid] for sid in order]
 
 
 def render_parts(sections: list[dict[str, Any]], records: Mapping[str, Any]) -> str:
@@ -1180,215 +1159,6 @@ class AuthoringPipeline(CorpusStage, DisposeStage, ReadingStage):
             for item in paragraphs
         )
 
-
-    def _validate_outline_structure(self, payload: dict[str, Any]) -> None:
-        if not str(payload.get("h1") or "").strip():
-            raise AuthoringError("outline has no H1")
-        sections = payload.get("sections")
-        if not isinstance(sections, list) or not sections:
-            raise AuthoringError("outline has no sections")
-        seen: set[str] = set()
-        evidence_ids = {item["evidenceId"] for item in self.state.get("evidence") or []}
-        row_texts = [
-            str(row.get("text") or row.get("masterText") or "").casefold()
-            for row in self.snapshot.get("rows") or []
-        ]
-        for item in sections:
-            if not isinstance(item, dict):
-                raise AuthoringError("outline section must be an object")
-            sid = item.get("sectionId")
-            if not isinstance(sid, str) or not sid.strip():
-                raise AuthoringError("outline section is missing identity/heading")
-            if sid in seen:
-                raise AuthoringError("outline section ids must be unique")
-            seen.add(sid)
-            try:
-                valid_level = _integer(item.get("level") or 2) in (2, 3)
-                valid_length = _integer(item.get("targetWords") or 0) > 0
-            except (TypeError, ValueError):
-                raise AuthoringError(
-                    "outline section level or length is invalid"
-                ) from None
-            if not str(item.get("heading") or "").strip() or not valid_level:
-                raise AuthoringError("outline section is missing identity/heading")
-            if not str(item.get("intent") or "").strip():
-                raise AuthoringError("outline section has no reader job")
-            if not valid_length:
-                raise AuthoringError("outline section has no target length")
-            keys = item.get("keys")
-            if not isinstance(keys, list) or not all(
-                isinstance(key, str) and key.strip() for key in keys
-            ):
-                raise AuthoringError("outline section keys are invalid")
-            for key in keys:
-                if not any(key.casefold() in row_text for row_text in row_texts):
-                    raise AuthoringError(
-                        f"outline key is not present in one real query row: {key}"
-                    )
-            evidence = item.get("evidenceIds") or []
-            if not isinstance(evidence, list) or any(
-                eid not in evidence_ids for eid in evidence
-            ):
-                raise AuthoringError("outline references unknown evidence")
-            self._require_tariff_naming(item)
-        order = payload.get("writeOrder")
-        if (
-            order is None
-            and (self.task.get("plan") or {}).get("executionMode") != "auto"
-        ):
-            order = [item["sectionId"] for item in sections]
-        sections_for_writing(sections, order)
-
-    @staticmethod
-    def _is_tariff_section(item: Mapping[str, Any]) -> bool:
-        """A section whose answer turns on a plan, a price or a free option."""
-        text = " ".join(
-            str(item.get(key) or "") for key in ("heading", "intent", "question")
-        ).casefold()
-        # Word boundaries matter: "Planning your first appointment" is not a
-        # section about plans.
-        words = set(re.findall(r"[^\W_]+", text, flags=re.UNICODE))
-        return any(
-            word in words
-            for word in (
-                "tariff",
-                "pricing",
-                "price",
-                "plan",
-                "free",
-                "cost",
-                "cheap",
-                "paid",
-                "subscription",
-                "trial",
-                "тариф",
-                "цен",
-                "стоим",
-                "бесплат",
-                "подписк",
-            )
-        )
-
-    @staticmethod
-    def _require_tariff_naming(item: Mapping[str, Any]) -> None:
-        """A tariff section must name its product, or state why it cannot.
-
-        Search without a product name cannot find the tariff card at all, so the
-        plan is refused here, before X and Y spend anything.
-        """
-        if not AuthoringPipeline._is_tariff_section(item):
-            return
-        product = str(item.get("product") or "").strip()
-        if not product and not str(item.get("productGap") or "").strip():
-            raise AuthoringError(
-                f"outline tariff section {item.get('sectionId')} has no product"
-            )
-        # The plan scope must be stated somehow: a plan name, a condition, or
-        # an explicit gap.  Comparing several plans is legitimate, so any one
-        # of them satisfies the rule.
-        conditions = item.get("conditions")
-        if conditions is not None and not isinstance(conditions, list):
-            raise AuthoringError("outline section conditions are invalid")
-        stated = (
-            str(item.get("tariff") or "").strip()
-            or [str(value).strip() for value in conditions or [] if str(value).strip()]
-            or str(item.get("tariffGap") or "").strip()
-            or str(item.get("conditionsGap") or "").strip()
-        )
-        if not stated:
-            raise AuthoringError(
-                f"outline tariff section {item.get('sectionId')} names no plan, "
-                "no condition and no reason"
-            )
-
-    def _validate_outline(self, payload: dict[str, Any]) -> None:
-        self._validate_outline_structure(payload)
-        # Row identity always comes from the frozen snapshot, never from an
-        # answer that echoed or invented one.
-        identities = {int(row["rowId"]): row for row in self.snapshot.get("rows") or []}
-        queries = []
-        for item in payload.get("queries") or []:
-            if not isinstance(item, dict):
-                queries.append(item)
-                continue
-            try:
-                row = identities.get(int(item.get("rowId")))
-            except (TypeError, ValueError):
-                row = None
-            if row is None:
-                queries.append(item)
-                continue
-            queries.append(
-                {
-                    **{
-                        key: row[key]
-                        for key in ("rowId", "phraseId", "tabId", "tab")
-                        if key in row
-                    },
-                    "disposition": item.get("disposition"),
-                    "reason": item.get("reason") or "",
-                }
-            )
-        try:
-            payload["queries"] = validate_row_dispositions(
-                self.snapshot, queries, payload["sections"]
-            )
-        except ValueError as exc:
-            raise AuthoringError(str(exc)) from exc
-
-    def _map_payload(self, outline: dict[str, Any]) -> dict[str, Any]:
-        reads = []
-        for source_id in self.source_ids:
-            checkpoint = self.state["checkpoints"][source_id]
-            body = self._body(source_id)
-            blocks = []
-            for item in checkpoint["chunks"]:
-                excerpt = body[int(item["start"]) : int(item["end"])][:BLOCK_EXCERPT]
-                if excerpt:
-                    blocks.append(excerpt)
-            reads.append(
-                {
-                    "sourceVersionId": source_id,
-                    "complete": True,
-                    "bodySha256": checkpoint["bodySha256"],
-                    "promptVersion": self.prompt_version,
-                    "blocks": blocks,
-                    "ranges": [
-                        {"start": item["start"], "end": item["end"]}
-                        for item in checkpoint["chunks"]
-                    ],
-                }
-            )
-        return {
-            "schemaVersion": 1,
-            "pageId": self.page_id,
-            "inputSnapshotId": self.snapshot_id,
-            "taskId": self.task_id,
-            "promptVersion": self.prompt_version,
-            "intent": outline.get("intent"),
-            "readerIntent": self.state.get("readerIntent") or {},
-            "format": outline.get("format"),
-            "h1": outline["h1"],
-            "sections": outline["sections"],
-            "writeOrder": outline.get(
-                "writeOrder", [section["sectionId"] for section in outline["sections"]]
-            ),
-            "exclusions": outline.get("exclusions") or [],
-            "evidence": self.state.get("evidence") or [],
-            "evidenceSelections": outline.get("evidenceSelections") or [],
-            "reads": reads,
-            "assessments": [
-                {
-                    "sourceVersionId": source_id,
-                    **dict(item.get("aggregate") or {}),
-                    "chunks": item.get("chunks") or [],
-                }
-                for source_id, item in self.state["assessments"].items()
-            ],
-            "queries": outline.get("queries") or [],
-            "sourceMaps": self.state.get("sourceMaps") or {},
-            "limitations": self._limitations(outline.get("limitations")),
-        }
 
     def brief(self) -> tuple[dict[str, Any], str]:
         outline = self.outline()

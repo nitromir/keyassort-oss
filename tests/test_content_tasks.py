@@ -97,8 +97,11 @@ def _wait(
         task = service.get_task(task_id)
         if task["state"] in states:
             # waiting_agent is also the transient state of a claim: a task
-            # that a worker owns is not waiting for anyone.
-            if task["state"] != "waiting_agent" or not task.get("authoringWorkerId"):
+            # that a worker owns is not waiting for anyone, and a task that
+            # no worker claimed yet has no events either.
+            if task["state"] != "waiting_agent":
+                return task
+            if task.get("authoringWorkerId") or service.read_events(task_id)["events"]:
                 return task
         time.sleep(0.05)
     task = service.get_task(task_id)

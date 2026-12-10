@@ -69,6 +69,9 @@ def test_auto_draft_stops_before_review_on_known_failure(project, monkeypatch):
     worker.start()
     try:
         final = _wait(service, task["taskId"], ("waiting_agent", "succeeded"))
+        # Состояние оседает только пока воркер жив: остановка посреди
+        # авторинга честно не оставляет self-check-записи.
+        state = _settled_state(project, page_id, task["taskId"], service, transport)
     finally:
         worker.stop()
     # П3: quality never parks the task in waiting_user; it stops with artifacts.
@@ -78,7 +81,6 @@ def test_auto_draft_stops_before_review_on_known_failure(project, monkeypatch):
     stages = [call[-1]["content"].split("\n", 1)[0] for call in transport.calls]
     assert "Stage: fact_check" not in stages
     assert "Stage: editor_review" not in stages
-    state = _settled_state(project, page_id, task["taskId"], service, transport)
     assert state["selfCheck"]["state"] == "blocked", [
         (item.get("kind"), item.get("data")) for item in final.get("events") or []
     ][-6:] + [(final.get("phase"), final.get("result"))]

@@ -10,7 +10,6 @@ from keyassort.content_llm import (
     INPUT_BOUND_VERSION,
     LLMProfile,
     OpenAIChatTransport,
-    encode_chat_request,
     fits_call,
     input_token_upper_bound,
 )

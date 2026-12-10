@@ -54,7 +54,7 @@ PROMPT_VERSION = "content-authoring-7"
 REVIEW_RULE_VERSION = "auto-review-early-block-3"
 # Контракты этапов версионируются отдельно от текста промптов: смена правил
 # вычитки не должна оплачивать повторное чтение источников.
-READING_VERSION = "reading-3"
+READING_VERSION = "reading-4"
 RANKING_VERSION = "ranking-2"
 STAGE_VERSIONS = {
     "reading": READING_VERSION,
@@ -89,6 +89,8 @@ VERSION_DERIVED_DEFAULTS = {
     "pendingRepairs": None,
     "repairAttempt": None,
     "terminalReview": None,
+    "disposeUnassigned": [],
+    "disposeRounds": [],
 }
 # Рубрики брифа, которые нужны каждому разделу; незнакомая рубрика — ручное
 # требование, поэтому тогда отдаётся полный бриф.
@@ -1247,15 +1249,23 @@ class AuthoringPipeline:
             raise AuthoringError("authoring checkpoint belongs to another task")
         if state.get("inputSnapshotId") != self.snapshot_id:
             raise AuthoringError("authoring checkpoint belongs to another snapshot")
-        if str(state.get("promptVersion") or "") != self.prompt_version:
-            # A prompt change must not silently reuse earlier acceptances.  It is
-            # also not proof that the reading must be paid again: the decision is
-            # made locally before the first paid call (see
-            # _ensure_version_compatibility) and nothing is erased here.
+        previous_stages = {
+            key: str(value)
+            for key, value in (state.get("stageVersions") or {}).items()
+            if isinstance(value, str)
+        }
+        if str(state.get("promptVersion") or "") != self.prompt_version or any(
+            previous_stages.get(key) != value
+            for key, value in STAGE_VERSIONS.items()
+        ):
+            # A prompt or stage-contract change must not silently reuse earlier
+            # acceptances.  It is also not proof that the reading must be paid
+            # again: the decision is made locally before the first paid call
+            # (see _ensure_version_compatibility) and nothing is erased here.
             state["versionChange"] = {
                 "previousPromptVersion": str(state.get("promptVersion") or ""),
                 "promptVersion": self.prompt_version,
-                "previousStageVersions": dict(state.get("stageVersions") or {}),
+                "previousStageVersions": dict(previous_stages),
             }
             state["promptVersion"] = self.prompt_version
         else:
@@ -1591,7 +1601,11 @@ class AuthoringPipeline:
                 _canonical(self.state.get("readerIntent") or {})
             ),
             "chunks": ordered,
-            "complete": len(ordered) == total and total > 0,
+            "complete": (
+                len(ordered) == total
+                and total > 0
+                and all(item.get("accepted") is True for item in ordered)
+            ),
         }
         self.state["assessments"][source_id] = {
             "sourceVersionId": source_id,
@@ -2032,10 +2046,13 @@ class AuthoringPipeline:
                 raise AuthoringBlocked(
                     f"reading of {source_id} chunk {chunk['index']} was not accepted"
                 )
-            # A navigation or shell chunk is a real answer: keep the assessment
-            # and let the caller continue with the rest of the source.
-            assessment["accepted"] = False
+            # A navigation or shell chunk is a delivered answer: the chunk was
+            # read as far as it goes.  The truncated path keeps accepted=False.
+            assessment["accepted"] = True
             return assessment, []
+        # The answer was accepted: the checkpoint stores this flag, so an
+        # unread chunk can never look complete on resume.
+        assessment["accepted"] = True
         if payload.get("map") is not None:
             # Kept on the chunk assessment so one comparative plan can be
             # built from the maps of every source.
@@ -2297,7 +2314,7 @@ class AuthoringPipeline:
             accepted = {
                 0: {key: chunk[key] for key in ("index", "start", "end", "sha256")}
             }
-            accepted[0]["accepted"] = True
+            accepted[0]["accepted"] = bool(assessment.get("accepted"))
             self._store_checkpoint(
                 sid, _digest(body), accepted, {0: assessment}, 1, "overview"
             )
@@ -2466,7 +2483,7 @@ class AuthoringPipeline:
                     "start": chunk["start"],
                     "end": chunk["end"],
                     "sha256": chunk["sha256"],
-                    "accepted": True,
+                    "accepted": bool(assessment.get("accepted")),
                 }
                 self._store_checkpoint(
                     source_id,
@@ -2487,7 +2504,15 @@ class AuthoringPipeline:
             )
             self._save()
             if len(accepted) != len(chunks):
-                raise AuthoringBlocked(f"reading checkpoint is incomplete: {source_id}")
+                raise AuthoringBlocked(
+                    f"reading checkpoint is incomplete: {source_id}"
+                    f" ({len(chunks) - len(accepted)} of {len(chunks)} chunks unread)"
+                )
+            if any(not item.get("accepted") for item in accepted.values()):
+                raise AuthoringBlocked(
+                    f"reading is incomplete: {source_id} has cut chunks;"
+                    " reopen the task after the output allowance is fixed"
+                )
         return self.state
 
     def _limitations(
@@ -6066,7 +6091,20 @@ class AuthoringPipeline:
                 }
         if (self.task.get("plan") or {}).get("executionMode") == "auto":
             self.reader_intent()
-        self.read_all()
+        try:
+            self.read_all()
+        except AuthoringBlocked as exc:
+            # Reading cannot complete: the run still registers the map and the
+            # brief with the limitation recorded beside them (П3), instead of
+            # ending with nothing after the paid reading attempts.
+            reading_block = str(exc)
+            if not (self.state.get("checkpoints") or {}):
+                raise
+            self.state["limitations"] = self._limitations() + [
+                {"kind": "transport", "reason": reading_block}
+            ]
+            self.state["readingIncomplete"] = reading_block
+            self._save()
         # QA17: bind every downstream step to one consistent set of current
         # input versions.  A supported edit to the registered brief or map is
         # the authoritative input; the internal map/brief are generated and

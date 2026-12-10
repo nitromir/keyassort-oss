@@ -1023,6 +1023,29 @@ def test_author_sees_restored_later_sections_when_an_earlier_one_is_missing(proj
     assert later_body in resumed.transport.calls[0][-1]["content"]
 
 
+def test_a_stage_version_change_invalidates_the_old_checkpoint(project: KapProject) -> None:
+    from keyassort.content_authoring import READING_VERSION, STAGE_VERSIONS
+
+    page_id = _page_with_candidates(project, "https://example.com/stage-version-bump")
+    task = _capture(project, page_id, "brief")
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([_reading()] * 5))
+    pipeline.read_all()
+    # The prompt did not change, but the reading contract moved: the recorded
+    # checkpoint with the old accepted shape must not survive the bump.
+    stale = pipeline.state["stageVersions"]
+    stale["reading"] = "reading-3"
+    stale["review"] = "auto-review-early-block-1"
+    pipeline._save()
+    assert READING_VERSION != "reading-3"
+    resumed = AuthoringPipeline(project, task, transport=FakeChatTransport([_reading()] * 5))
+    assert resumed._compatibility_report()["changed"] is True
+    with pytest.raises(Exception):
+        resumed.read_all()  # approval is required before any paid call
+    resumed.state["stageVersions"] = dict(STAGE_VERSIONS)
+    resumed.state["versionChange"] = {}
+    resumed._save()
+
+
 def test_complete_corpus_is_read_once_when_measured_to_fit(project: KapProject) -> None:
     from keyassort.content_llm import LLMProfile
 
@@ -1052,6 +1075,66 @@ def test_complete_corpus_is_read_once_when_measured_to_fit(project: KapProject) 
     reopened.read_all()
     assert reopened.transport.calls == []
 
+
+def test_a_truncated_reading_answer_leaves_the_source_incomplete(
+    project: KapProject,
+) -> None:
+    """A cut answer is stored honestly: the source is not complete until re-read."""
+    from keyassort.content_llm import ChatResult
+
+    page_id = _page_with_candidates(project, "https://example.com/truncated-reading")
+    task = _capture(project, page_id, "brief")
+    values = [
+        ChatResult(
+            text='{"queries": []}',
+            input_tokens=3, output_tokens=4, total_tokens=7, model="model-1",
+            finish_reason="length",
+        )
+    ]
+    values += [json.dumps({})] * 5  # the re-ask answers stay unusable
+    transport = FakeChatTransport(values)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    with pytest.raises(AuthoringBlocked):
+        pipeline.read_all()
+    source_id = pipeline.source_ids[0]
+    checkpoint = pipeline.state["checkpoints"][source_id]
+    # The cut chunk is not accepted and the source is not complete: a resume
+    # must re-read it instead of building an article on unread text.
+    assert any(not item.get("accepted") for item in checkpoint["chunks"]) or not checkpoint["chunks"]
+    assert checkpoint.get("complete") is not True
+    reopened = AuthoringPipeline(
+        project, task, transport=FakeChatTransport([_reading() for _ in range(30)])
+    )
+    reopened.read_all()
+    assert reopened.state["checkpoints"][source_id]["complete"] is True
+
+
+def test_a_partial_overview_answer_cannot_mark_sources_complete(
+    project: KapProject,
+) -> None:
+    """One unread source in the overview keeps every checkpoint incomplete."""
+    from keyassort.content_llm import LLMProfile
+
+    page_id = _page_with_candidates(project, "https://example.com/overview-partial")
+    task = _capture(project, page_id, "brief")
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    good = json.loads(_reading())
+    bad = {**good, "accepted": False, "assessment": {**good["assessment"], "bodyStatus": "shell"}}
+    response = {"sources": [
+        {"sourceVersionId": sid, **(bad if index == 0 else good)}
+        for index, sid in enumerate(pipeline.source_ids)
+    ]}
+    transport = FakeChatTransport([json.dumps(response)])
+    transport.profile = LLMProfile(
+        base_url="https://llm.example/v1", model="fake", secret_ref="env:TEST_LLM_KEY",
+        max_output_tokens=8192, context_window_tokens=120000,
+    )
+    pipeline.transport = transport
+    pipeline.read_all()
+    # A shell answer is delivered and honest: the source completes, its
+    # assessment keeps bodyStatus=shell, only a cut answer stays incomplete.
+    assert all(pipeline.state["checkpoints"][sid]["complete"] for sid in pipeline.source_ids)
+    assert pipeline.state["assessments"][pipeline.source_ids[0]]["chunks"][0]["bodyStatus"] == "shell"
 
 def test_long_sources_split_by_headings_to_fit_measured_calls(project: KapProject) -> None:
     from keyassort.content_authoring import AuthoringPaused

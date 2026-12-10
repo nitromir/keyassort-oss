@@ -6,12 +6,11 @@ import pytest
 
 from keyassort.content import ContentService
 from keyassort.content_authoring import (
-    AuthoringBlocked,
     AuthoringPipeline,
     AuthoringResponseError,
 )
 from keyassort.content_llm import FakeChatTransport
-from test_content_authoring import _capture, _outline, _reading
+from test_content_authoring import _capture, _outline
 from test_content_plan_overview import _overview, _profile, _stages
 from test_content_tasks import _page_with_candidates
 
@@ -45,7 +44,7 @@ def test_a_second_unusable_plan_stops_before_any_assignment(project) -> None:
     page_id = _page_with_candidates(project, "https://example.com/plan-shape-twice")
     task = _capture(project, page_id, "brief")
     task["plan"] = {**task["plan"], "executionMode": "auto"}
-    snapshot = ContentService(project).latest_snapshot(page_id)
+    ContentService(project).latest_snapshot(page_id)
     pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
     response = _overview(pipeline.source_ids)
     response["plan"] = []

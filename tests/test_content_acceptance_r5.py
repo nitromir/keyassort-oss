@@ -1,6 +1,5 @@
 """Acceptance A1-A3 from the rewrite spec, on the saved r5 corpus."""
 
-import json
 from pathlib import Path
 
 import pytest

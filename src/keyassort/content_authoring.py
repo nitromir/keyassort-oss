@@ -967,6 +967,17 @@ def _messages(stage: str, instruction: str, text: str) -> list[dict[str, str]]:
     ]
 
 
+def _evidence_owner(item: Mapping[str, Any]) -> str:
+    """Назвать владельца цитаты: продукт, тариф и издатель.
+
+    Вычитка видит цитату, а не страницу: местоимение в цитате без владельца
+    не отнести к продукту, и верное утверждение получает замечание.
+    """
+    fields = ("product", "tariff", "publisher", "sourceRole", "capturedAt")
+    parts = [str(item.get(name) or "").strip() for name in fields]
+    return "; ".join(part for part in parts if part)
+
+
 def _review_brief(brief: str) -> str:
     """Выборка доказательств развёрнута цитатами ниже: её JSON только дублирует их."""
     return "\n".join(
@@ -4168,15 +4179,7 @@ class AuthoringPipeline:
                         if item.get("paragraphId") is not None
                         else f"block {item['blockIndex']}"
                     )
-                    owner = ", ".join(
-                        str(value)
-                        for value in (
-                            item.get("publisher"),
-                            item.get("sourceRole"),
-                            item.get("capturedAt"),
-                        )
-                        if value
-                    )
+                    owner = _evidence_owner(item)
                     add(
                         f"- Evidence {evidence_id} ({item['sourceVersionId']} {address}): "
                         f"{item['quote']}" + (f" [{owner}]" if owner else "")
@@ -5486,6 +5489,7 @@ class AuthoringPipeline:
             # unsupported, and the finding cannot be answered by a rewrite.
             evidence_anchor = "\n".join(
                 f"- {item.get('evidenceId')}: {item.get('quote')}"
+                + (f" [{owner}]" if (owner := _evidence_owner(item)) else "")
                 for item in self.state.get("evidence") or []
             )
             offset = 0
@@ -5781,6 +5785,12 @@ class AuthoringPipeline:
             if sid in working and isinstance(working[sid], dict):
                 working[sid] = {**working[sid], "text": accepted_text}
         by_id = {section["sectionId"]: section for section in publication}
+        # Правка не знает своего места в статье и потому пишет «ниже» о разделе
+        # выше: порядок печатается вместе с номером этого раздела.
+        order = {
+            item["sectionId"]: f"{position}. {item['heading']}"
+            for position, item in enumerate(publication, 1)
+        }
         evidence = {
             item["evidenceId"]: item for item in self.state.get("evidence") or []
         }
@@ -5794,38 +5804,64 @@ class AuthoringPipeline:
             other_sections = [item for item in publication if item["sectionId"] != sid]
             evidence_lines = [
                 f"{eid} [{evidence[eid]['sourceVersionId']}]: {evidence[eid]['quote']}"
+                + (f" [{owner}]" if (owner := _evidence_owner(evidence[eid])) else "")
                 for eid in by_id[sid].get("evidenceIds") or []
                 if eid in evidence
             ]
-            payload = self._call(
-                "section_repair",
-                "Fix only this section using the supplied findings and evidence. "
-                "Preserve the rest of the article; do not invent facts, prices or "
-                # Спор источников решается их же расхождением: выбрать одну сторону
-                # значит вернуть то же замечание следующим раундом.
-                "experience. Resolve a contradiction by stating the difference in "
-                "the source and the plan detail it depends on, never by dropping "
-                "the topic or by picking one side silently. "
-                'Return {"text":"revised markdown body"}.',
-                "SECTION: "
-                + section["heading"]
-                + "\nFINDINGS:\n"
-                + "\n".join(groups[sid])
-                + "\nORIGINAL BODY:\n"
-                + original
-                + "\nEVIDENCE ADDRESSES:\n"
-                + ("\n".join(evidence_lines) or "none")
-                + "\nBRIEF REQUIREMENTS:\n"
-                + self._brief_slice(
-                    section["heading"], str(self.state.get("briefText") or "")
-                )
-                + "\nREST OF ARTICLE:\n"
-                + render_parts(other_sections, working),
-                # Правка переписывает раздел целиком, и вход у неё мал (раздел,
-                # находки, остальная статья): запас выхода — весь потолок профиля,
-                # иначе рассуждение съедает его и обрезанное тело теряет вызов.
-                max_output_tokens=self._output_limit(self._output_ceiling()),
-            )
+            payload: dict[str, Any] = {}
+            # Обрезанный ответ не разбирается: тот же вход просят ещё раз, иначе
+            # платный прогон теряет уже написанный раздел.
+            for attempt in range(SECTION_ATTEMPTS):
+                try:
+                    payload = self._call(
+                        "section_repair",
+                        "Fix only this section using the supplied findings and "
+                        "evidence. Preserve the rest of the article; do not invent "
+                        "facts, prices or "
+                        # Спор источников решается их же расхождением: выбрать одну
+                        # сторону значит вернуть то же замечание следующим раундом.
+                        "experience. Resolve a contradiction by stating the "
+                        "difference in the source and the plan detail it depends "
+                        "on, never by dropping the topic or by picking one side "
+                        "silently. "
+                        # Цитата может говорить «its» или «this tool»: продукт
+                        # называет предложение вокруг неё, иначе вычитка не отнесёт.
+                        "Name the product of every evidence line you use in the "
+                        "sentence that carries it. A cross-reference must agree "
+                        "with ARTICLE ORDER, which numbers this section among the "
+                        "others. "
+                        'Return {"text":"revised markdown body"}.',
+                        "SECTION: "
+                        + section["heading"]
+                        + "\nFINDINGS:\n"
+                        + "\n".join(groups[sid])
+                        + "\nORIGINAL BODY:\n"
+                        + original
+                        + "\nEVIDENCE ADDRESSES:\n"
+                        + ("\n".join(evidence_lines) or "none")
+                        + "\nARTICLE ORDER (this section is "
+                        + order[sid]
+                        + "):\n"
+                        + "\n".join(order.values())
+                        + "\nBRIEF REQUIREMENTS:\n"
+                        + self._brief_slice(
+                            section["heading"], str(self.state.get("briefText") or "")
+                        )
+                        + "\nREST OF ARTICLE:\n"
+                        + render_parts(other_sections, working),
+                        # Правка переписывает раздел целиком, и вход у неё мал
+                        # (раздел, находки, остальная статья): запас выхода — весь
+                        # потолок профиля, иначе рассуждение съедает его.
+                        max_output_tokens=self._output_limit(self._output_ceiling()),
+                    )
+                    break
+                except AuthoringResponseError as exc:
+                    if "truncated" not in str(exc):
+                        raise
+                    if attempt + 1 >= SECTION_ATTEMPTS:
+                        raise AuthoringBlocked(
+                            f"section {sid} repair was truncated"
+                        ) from exc
             text = self._body_without_heading(
                 section, str(payload.get("text") or "").strip()
             )

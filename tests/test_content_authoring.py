@@ -1547,6 +1547,145 @@ def test_a_section_repair_asks_for_the_profile_ceiling(project: KapProject) -> N
     assert asks == [20000]
 
 
+def test_a_quote_travels_to_the_review_with_the_product_it_belongs_to(
+    project: KapProject,
+) -> None:
+    """«Its forever free plan» не называет продукт: владелец едет с цитатой."""
+    from keyassort.content_llm import LLMProfile
+
+    page_id = _page_with_candidates(project, "https://example.com/repair-owner")
+    task = _capture(project, page_id, "draft")
+    snapshot = ContentService(project).latest_snapshot(page_id)
+    reading = json.loads(_reading())
+    reading["evidence"][0]["product"] = "Fake"
+    blocked = json.dumps({"result": "blocked", "note": "checked", "issues": [
+        {"sectionId": "s1", "problem": "The quote does not name its product."}
+    ]})
+    passed = json.dumps({"result": "passed", "note": "checked", "issues": []})
+    seen = []
+
+    class RecordingTransport(FakeChatTransport):
+        def complete(self, messages, *, max_output_tokens=None):
+            seen.append(messages[-1]["content"])
+            return super().complete(messages, max_output_tokens=max_output_tokens)
+
+    seed = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    overview = {
+        "sources": [
+            {"sourceVersionId": sid, **reading} for sid in seed.source_ids
+        ]
+    }
+    values = [
+        json.dumps(overview),
+        _outline(snapshot),
+        json.dumps({"text": _section_body(snapshot)}),
+        blocked,
+        json.dumps({"text": _section_body(snapshot) + " The plan belongs to a vendor."}),
+        passed,
+    ]
+    transport = RecordingTransport(values)
+    transport.profile = LLMProfile(
+        base_url="https://llm.example/v1", model="model-1", secret_ref="env:TEST_LLM_KEY",
+        max_output_tokens=20000, context_window_tokens=130000,
+    )
+    result = AuthoringPipeline(project, task, transport=transport).run()
+    assert result["checks"]["result"] == "passed", result["checks"].get("issues")
+    reviews = [text for text in seen if text.startswith("Stage: self_check\n")]
+    repairs = [text for text in seen if text.startswith("Stage: section_repair\n")]
+    assert any("[Fake" in text for text in reviews)
+    assert repairs
+    # Правка не знает своего места в статье: порядок печатается с её номером.
+    assert "ARTICLE ORDER (this section is 1. " in repairs[0]
+    assert "Name the product of every evidence line" in repairs[0]
+
+
+def test_a_truncated_repair_is_asked_again_before_the_section_is_kept(
+    project: KapProject,
+) -> None:
+    """Обрезанный ответ не разбирается: тот же вход просят ещё раз."""
+    from keyassort.content_llm import ChatResult, LLMProfile
+
+    page_id = _page_with_candidates(project, "https://example.com/repair-retry")
+    task = _capture(project, page_id, "draft")
+    snapshot = ContentService(project).latest_snapshot(page_id)
+    blocked = json.dumps({"result": "blocked", "note": "checked", "issues": [
+        {"sectionId": "s1", "problem": "The cross-reference points the wrong way."}
+    ]})
+    passed = json.dumps({"result": "passed", "note": "checked", "issues": []})
+    cut = ChatResult(
+        text='{"text":"The plan', input_tokens=10, output_tokens=5,
+        total_tokens=15, model="fake", finish_reason="length",
+    )
+    seed = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    overview = {
+        "sources": [
+            {"sourceVersionId": sid, **json.loads(_reading())} for sid in seed.source_ids
+        ]
+    }
+    values = [
+        json.dumps(overview),
+        _outline(snapshot),
+        json.dumps({"text": _section_body(snapshot)}),
+        blocked,
+        cut,
+        json.dumps({"text": _section_body(snapshot) + " The plan is above this part."}),
+        passed,
+    ]
+    transport = FakeChatTransport(values)
+    transport.profile = LLMProfile(
+        base_url="https://llm.example/v1", model="model-1", secret_ref="env:TEST_LLM_KEY",
+        max_output_tokens=20000, context_window_tokens=130000,
+    )
+    result = AuthoringPipeline(project, task, transport=transport).run()
+    assert result["checks"]["result"] == "passed", result["checks"].get("issues")
+    repairs = [
+        call for call in transport.calls
+        if call[-1]["content"].startswith("Stage: section_repair\n")
+    ]
+    assert len(repairs) == 2
+
+
+def test_a_twice_truncated_repair_keeps_the_section_and_ships(
+    project: KapProject,
+) -> None:
+    """Вторая обрезка не отменяет статью: раздел остаётся, дефект в манифесте."""
+    from keyassort.content_llm import ChatResult, LLMProfile
+
+    page_id = _page_with_candidates(project, "https://example.com/repair-cut-twice")
+    task = _capture(project, page_id, "draft")
+    snapshot = ContentService(project).latest_snapshot(page_id)
+    blocked = json.dumps({"result": "blocked", "note": "checked", "issues": [
+        {"sectionId": "s1", "problem": "The cross-reference points the wrong way."}
+    ]})
+    cut = ChatResult(
+        text='{"text":"The plan', input_tokens=10, output_tokens=5,
+        total_tokens=15, model="fake", finish_reason="length",
+    )
+    seed = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    overview = {
+        "sources": [
+            {"sourceVersionId": sid, **json.loads(_reading())} for sid in seed.source_ids
+        ]
+    }
+    values = [
+        json.dumps(overview),
+        _outline(snapshot),
+        json.dumps({"text": _section_body(snapshot)}),
+        blocked,
+        cut,
+        cut,
+    ]
+    transport = FakeChatTransport(values)
+    transport.profile = LLMProfile(
+        base_url="https://llm.example/v1", model="model-1", secret_ref="env:TEST_LLM_KEY",
+        max_output_tokens=20000, context_window_tokens=130000,
+    )
+    result = AuthoringPipeline(project, task, transport=transport).run()
+    assert result["checks"]["result"] == "blocked"
+    assert result["draft"]
+    assert any("truncated" in str(issue) for issue in result["checks"]["issues"])
+
+
 def test_blocked_review_after_repair_is_not_repaired_again_on_resume(project: KapProject) -> None:
     page_id = _page_with_candidates(project, "https://example.com/no-repeat-repair")
     task = _capture(project, page_id, "draft")

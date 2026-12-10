@@ -1046,6 +1046,32 @@ def test_a_stage_version_change_invalidates_the_old_checkpoint(project: KapProje
     resumed._save()
 
 
+def test_a_truncated_reading_run_registers_a_blocked_check(project: KapProject) -> None:
+    """run() with a cut reading still records the reason beside the map."""
+    from keyassort.content_llm import ChatResult
+
+    page_id = _page_with_candidates(project, "https://example.com/run-cut-read")
+    task = _capture(project, page_id, "brief")
+    values = [
+        ChatResult(
+            text='{"queries": []}',
+            input_tokens=3, output_tokens=4, total_tokens=7, model="model-1",
+            finish_reason="length",
+        )
+    ] + [json.dumps({})] * 8
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport(values))
+    with pytest.raises(AuthoringBlocked):
+        pipeline.run()
+    # The refusal is recorded: a blocked check with the reason and the saved
+    # limitation exist in the checkpoint, so the reopen knows why to come back.
+    assert "cut chunks" in str(pipeline.state.get("readingIncomplete"))
+    assert pipeline.state["selfCheck"]["result"] == "blocked"
+    assert any(
+        "has cut chunks" in str(issue.get("reason"))
+        for issue in pipeline.state["limitations"]
+    )
+
+
 def test_complete_corpus_is_read_once_when_measured_to_fit(project: KapProject) -> None:
     from keyassort.content_llm import LLMProfile
 

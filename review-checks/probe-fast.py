@@ -1,6 +1,6 @@
 import json, urllib.request, os
 key = os.environ["REAL_LLM_KEY"]
-body = json.dumps({"model": "deepseek/deepseek-v4.1-flash-ultrafast",
+body = json.dumps({"model": "deepseek/deepseek-v4.1-flash-eco",
                    "messages": [{"role": "user", "content": "Reply with JSON {\"ok\":true}"}],
                    "max_tokens": 64}).encode()
 req = urllib.request.Request("https://apis.opengateway.ai/v1/chat/completions", data=body,

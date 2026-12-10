@@ -21,7 +21,7 @@ def emit(v):
 
 profile = LLMProfile(
     base_url="https://apis.opengateway.ai/v1",
-    model="deepseek/deepseek-v4.1-flash-ultrafast",
+    model="deepseek/deepseek-v4.1-flash-eco",
     secret_ref="env:REAL_LLM_KEY",
     timeout_seconds=600,
     max_output_tokens=32768,

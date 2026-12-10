@@ -325,6 +325,32 @@ def test_large_article_self_check_runs_in_bounded_phases(project: KapProject) ->
     assert reopened.transport.calls == []
 
 
+def test_truncated_single_self_check_falls_back_to_phases(project: KapProject) -> None:
+    """An answer cut by the output ceiling must not fail an article that fit."""
+    from keyassort.content_llm import ChatResult
+
+    page_id = _page_with_candidates(project, "https://example.com/selfcheck-cut")
+    snapshot_id = ContentService(project).latest_snapshot(page_id)["inputSnapshotId"]
+    task = _pipeline_task(page_id, snapshot_id)
+    passed = json.dumps(
+        {"result": "passed", "note": "checked", "issues": [], "summary": "e1: agree"}
+    )
+    cut = ChatResult(
+        text='{"result": "passed", "note": "chec',
+        input_tokens=3, output_tokens=4, total_tokens=7, model="model-1",
+        finish_reason="length",
+    )
+    transport = FakeChatTransport([cut] + [passed] * 100)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    pipeline.state["draft"] = "Article body with checkable claims. " * 40
+    pipeline.state["briefText"] = "Required editorial rules. " * 40
+    checks = pipeline.self_check([])
+    # The cut answer is not the outcome; the sliced review decides.
+    assert checks["phases"] >= 1
+    sliced = [c for c in transport.calls if "RECORD SLICE:\n" in c[1]["content"]]
+    assert sliced, "the cut answer must be replaced by addressed slices"
+
+
 def test_self_check_obeys_the_profile_context_before_dispatch(project: KapProject) -> None:
     from keyassort.content_authoring import AuthoringBlocked, _input_bytes
     from keyassort.content_llm import LLMProfile
@@ -377,8 +403,100 @@ def test_pause_after_self_check_resumes_without_repeating_the_answer(project: Ka
     assert resumed_transport.calls == []
 
 
-def test_all_authoring_stages_use_the_configured_output_limit(project: KapProject) -> None:
-    from test_content_authoring import _capture
+def test_unexpected_dispatched_error_keeps_budget_unknown(project: KapProject) -> None:
+    from keyassort.content_llm import LLMError
+
+    page_id = _page_with_candidates(project, "https://example.com/unknown-delivery")
+    snapshot_id = ContentService(project).latest_snapshot(page_id)["inputSnapshotId"]
+
+    class Transport(FakeChatTransport):
+        def complete(self, messages, *, max_output_tokens=None):
+            self.calls.append(messages)
+            raise RuntimeError("unexpected error after dispatch")
+
+    class Budget:
+        def __init__(self):
+            self.settled = []
+        def reserve(self, stage, amount):
+            return "op"
+        def settle(self, operation, amount):
+            self.settled.append((operation, amount))
+
+    transport, budget = Transport(), Budget()
+    pipeline = AuthoringPipeline(project, _pipeline_task(page_id, snapshot_id),
+                                 transport=transport, budget=budget)
+    with pytest.raises(LLMError) as caught:
+        pipeline._call("section", "write", "data", max_output_tokens=900)
+    assert caught.value.kind == "unknown_delivery"
+    assert budget.settled == [("op", None)]
+    assert len(transport.calls) == 1
+
+
+def test_call_checks_measured_context_before_reserve_and_dispatch(project: KapProject) -> None:
+    from keyassort.content_authoring import AuthoringBlocked
+    from keyassort.content_llm import LLMProfile
+
+    page_id = _page_with_candidates(project, "https://example.com/token-boundary")
+    snapshot_id = ContentService(project).latest_snapshot(page_id)["inputSnapshotId"]
+    task = _pipeline_task(page_id, snapshot_id)
+
+    class MeasuredTransport(FakeChatTransport):
+        def __init__(self):
+            super().__init__([json.dumps({"ok": True})])
+            self.profile = LLMProfile(
+                base_url="https://llm.example/v1", model="model-1",
+                secret_ref="env:TEST_LLM_KEY", max_output_tokens=4096,
+                context_window_tokens=130000,
+            )
+            self.input_count = 119100
+            self.measured_messages = None
+
+        def count_input_tokens(self, messages, *, max_output_tokens):
+            self.measured_messages = messages
+            return self.input_count
+
+    class Budget:
+        def __init__(self):
+            self.reservations = []
+        def reserve(self, stage, amount):
+            self.reservations.append((stage, amount))
+            return "operation"
+        def settle(self, operation, amount):
+            pass
+
+    transport, budget = MeasuredTransport(), Budget()
+    pipeline = AuthoringPipeline(project, task, transport=transport, budget=budget)
+    assert pipeline._call("reading", "instruction", "payload", max_output_tokens=900)["ok"]
+    assert transport.measured_messages[-1]["content"].endswith("payload")
+    assert len(transport.calls) == len(budget.reservations) == 1
+    assert budget.reservations[0][1] >= 120000
+    transport.input_count = 119101
+    with pytest.raises(AuthoringBlocked, match="119101"):
+        pipeline._call("reading", "instruction", "payload", max_output_tokens=900)
+    assert len(transport.calls) == len(budget.reservations) == 1
+
+    class UnknownTransport:
+        profile = transport.profile
+        def complete(self, *_args, **_kwargs):
+            raise AssertionError("must not dispatch without a reliable counter")
+
+    unknown = AuthoringPipeline(project, task, transport=UnknownTransport(), budget=budget)
+    with pytest.raises(AuthoringBlocked, match="token count"):
+        unknown._call("reading", "instruction", "payload", max_output_tokens=900)
+    assert len(budget.reservations) == 1
+
+    class ProfilelessTransport:
+        def complete(self, *_args, **_kwargs):
+            raise AssertionError("a profileless transport must not dispatch")
+
+    profileless = AuthoringPipeline(project, task, transport=ProfilelessTransport(), budget=budget)
+    with pytest.raises(AuthoringBlocked, match="profile"):
+        profileless._call("reading", "instruction", "payload", max_output_tokens=900)
+    assert len(budget.reservations) == 1
+
+
+def test_authoring_stages_use_requested_output_within_profile_limit(project: KapProject) -> None:
+    from test_content_authoring import _capture, _reading
     from keyassort.content_llm import LLMProfile
 
     page_id = _page_with_candidates(project, "https://example.com/profile-output")
@@ -390,11 +508,16 @@ def test_all_authoring_stages_use_the_configured_output_limit(project: KapProjec
             limits.append(max_output_tokens)
             return super().complete(messages, max_output_tokens=max_output_tokens)
 
-    transport = RecordingTransport(_responses(project, page_id))
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    overview = {"sources": [
+        {"sourceVersionId": sid, **json.loads(_reading())} for sid in pipeline.source_ids
+    ]}
+    transport = RecordingTransport([json.dumps(overview)] + _responses(project, page_id)[5:])
     transport.profile = LLMProfile(base_url="https://llm.example/v1", model="test", secret_ref="env:TEST_LLM_KEY", max_output_tokens=4096, context_window_tokens=64000)
     assert AuthoringPipeline(project, task, transport=transport).run()["checks"]["result"] == "passed"
-    assert len(limits) == 7
-    assert set(limits) == {4096}
+    # Each stage asks what it needs and the profile caps it; here the ceiling
+    # is the smaller number for every stage.
+    assert limits == [4096, 4096, 4096]
 
 
 def test_self_check_uses_the_declared_context_not_the_fallback(project: KapProject) -> None:
@@ -412,7 +535,7 @@ def test_self_check_uses_the_declared_context_not_the_fallback(project: KapProje
     assert checks["result"] == "passed"
     assert checks["inputByteLimit"] == 64000 - 4096
     assert len(transport.calls) == 1
-    assert _input_bytes(transport.calls[0], transport.profile, 4096) > SELF_CHECK_INPUT_BYTES
+    assert _input_bytes(transport.calls[0], transport.profile, 900) > SELF_CHECK_INPUT_BYTES
 
 
 def test_continuity_summary_is_bounded_by_the_next_request_not_600_bytes(project: KapProject) -> None:
@@ -695,7 +818,7 @@ def test_batch_pause_resume_continues_the_same_child_to_result(
 
     BatchService(project).pause(batch["batchId"])  # requestedState = pause
     transport = FakeChatTransport(
-        [response for page in pages for response in _responses(project, page)]
+        [response for page in pages for response in _responses(project, page, auto=True)]
     )
     worker = TaskWorker(
         project.path,
@@ -728,7 +851,9 @@ def test_batch_pause_resume_continues_the_same_child_to_result(
     assert after["progress"]["succeeded"] == count, after
     # Resume continued the original child instead of recreating the page.
     assert after["plan"]["pages"][0]["taskId"] == child_id, after
-    assert len(transport.calls) == 7 * count, transport.calls
+    stages = [call[-1]["content"].split("\n", 1)[0] for call in transport.calls]
+    assert stages == (["Stage: reader_intent"] + ["Stage: reading"] * 5
+                      + ["Stage: outline", "Stage: dispose", "Stage: select_evidence", "Stage: self_check"]) * count
 
 
 def test_page_local_save_failure_does_not_stop_the_batch(
@@ -804,7 +929,7 @@ def test_resume_after_worker_change_continues_from_checkpoint(
     # Ownership is released so a new worker may claim atomically.
     assert not _read_task_record(project, task_id).get("authoringWorkerId")
 
-    transport = FakeChatTransport(_responses(project, page_id))
+    transport = FakeChatTransport(_responses(project, page_id, auto=True))
     worker = TaskWorker(
         project.path,
         provider=FakeReaderProvider(delay=0),
@@ -819,7 +944,9 @@ def test_resume_after_worker_change_continues_from_checkpoint(
 
     assert final["state"] == "succeeded", final
     assert final.get("failureKind") != "unknown_delivery"
-    assert len(transport.calls) == 7, transport.calls
+    stages = [call[-1]["content"].split("\n", 1)[0] for call in transport.calls]
+    assert stages == (["Stage: reader_intent"] + ["Stage: reading"] * 5
+                      + ["Stage: outline", "Stage: dispose", "Stage: select_evidence", "Stage: self_check"])
 
 
 def test_live_authoring_owner_with_fresh_heartbeat_is_not_declared_dead(
@@ -944,7 +1071,7 @@ def test_full_run_after_registered_brief_edit_uses_one_binding(
     # Read: the first full run completes the reading checkpoints and registers a
     # consistent map/brief/self-check set for the page.
     AuthoringPipeline(
-        project, waiting, transport=FakeChatTransport(_responses(project, page_id))
+        project, waiting, transport=FakeChatTransport(_responses(project, page_id, auto=True))
     ).run()
 
     # Edit: a supported service path replaces the registered brief and map.
@@ -990,7 +1117,7 @@ def test_edited_registered_map_drives_the_draft_structure(
     read_run = AuthoringPipeline(
         project,
         waiting,
-        transport=FakeChatTransport(_responses(project, page_id, draft=True)),
+        transport=FakeChatTransport(_responses(project, page_id, draft=True, auto=True)),
     )
     assert read_run.run()["draft"] is not None
 
@@ -1015,6 +1142,7 @@ def test_edited_registered_map_drives_the_draft_structure(
         [
             json.dumps({"text": _section_body(snapshot)}),
             json.dumps({"result": "passed", "note": "checked", "issues": []}),
+            json.dumps({"result": "passed", "note": "checked", "issues": []}),
         ]
     )
     run = AuthoringPipeline(project, reopened, transport=transport)
@@ -1032,8 +1160,8 @@ def test_edited_registered_map_drives_the_draft_structure(
     )
     assert "Edited heading for s1" in prompt_parts
     assert "Edited H1 drives the draft" in prompt_parts
-    # One rewritten section + one self-check: the run reuses the checkpoint.
-    assert len(transport.calls) == 2, transport.calls
+    # One rewritten section, its fact-check and the full-article editor.
+    assert len(transport.calls) == 3, transport.calls
     draft_text = run._read_version_text(result["draft"]["artifactVersionId"])
     assert "# Edited H1 drives the draft" in draft_text
     assert "## Edited heading for s1" in draft_text
@@ -1097,10 +1225,11 @@ def test_export_does_not_ship_a_stale_passed_self_check(
     assert not any(name.startswith("artifacts/self_check/") for name in names)
 
 
+@pytest.mark.parametrize("failure", ["timeout", "bad_response", "legacy_bad_response"])
 def test_paid_authoring_retry_reuses_checkpoints_and_keeps_unknown_budget(
-    project: KapProject, monkeypatch
+    project: KapProject, monkeypatch, failure: str
 ) -> None:
-    from keyassort.content_llm import LLMError
+    from keyassort.content_llm import ChatResult, LLMError
     from keyassort.content_tasks import TaskError
 
     monkeypatch.setenv("TEST_LLM_KEY", "test-secret")
@@ -1108,10 +1237,16 @@ def test_paid_authoring_retry_reuses_checkpoints_and_keeps_unknown_budget(
         project, "https://example.com/retry-self-check", goal="draft"
     )
     service = TaskService(project)
-    responses = _responses(project, page_id, draft=True)
-    responses[-1] = LLMError(
-        "timed out; delivery unknown", kind="timeout", dispatched=True,
-        delivery_uncertain=True,
+    responses = _responses(project, page_id, draft=True, auto=True)
+    responses[-1] = (
+        LLMError(
+            "timed out; delivery unknown", kind="timeout", dispatched=True,
+            delivery_uncertain=True,
+        ) if failure == "timeout" else ChatResult(
+            text="not JSON", input_tokens=3, output_tokens=4, total_tokens=7,
+            model="model-1",
+            finish_reason="stop" if failure == "bad_response" else "length",
+        )
     )
     first = FakeChatTransport(responses)
     worker = TaskWorker(project.path, interval=.02, llm_transport_factory=lambda _p: first)
@@ -1120,7 +1255,14 @@ def test_paid_authoring_retry_reuses_checkpoints_and_keeps_unknown_budget(
         failed = _wait(service, task["taskId"], ("waiting_user",))
     finally:
         worker.stop()
-    assert failed["failureKind"] == "timeout"
+    if failure == "legacy_bad_response":
+        _rewrite_task(
+            project, task["taskId"], failureKind=None,
+            failureReason="self_check: LLM response is not JSON: Expecting value",
+        )
+        failed = service.get_task(task["taskId"])
+    else:
+        assert failed["failureKind"] == failure
     assert failed["authoringRecovery"]["action"] == "retry_unknown"
     with pytest.raises(TaskError, match="changed"):
         service.recover(
@@ -1128,8 +1270,17 @@ def test_paid_authoring_retry_reuses_checkpoints_and_keeps_unknown_budget(
             expected_job_revision=failed["jobRevision"] - 1,
         )
     before = BatchService(project).list()["batches"][0]["ledger"]
-    assert before["held"] > 0
-    assert before["unknown"] == 1
+    assert (before["held"] > 0) is (failure == "timeout")
+    assert before["unknown"] == int(failure == "timeout")
+    if failure != "timeout":
+        checks = [entry for entry in before["entries"] if entry["stage"] == "editor_review"]
+        # Usage is recorded before the answer is judged: the billed answer shows
+        # its 7 real tokens even though its content was unusable. A truncated
+        # answer is then re-reviewed in slices, which is a further billed call.
+        # Usage is recorded before the answer is judged, so the billed answer
+        # shows its 7 real tokens even though its content was unusable. A cut
+        # answer is then reviewed in slices, which is a further billed call.
+        assert checks and any(entry["actual"] == 7 for entry in checks)
     with pytest.raises(TaskError, match="confirm"):
         service.recover(task["taskId"], "retry_unknown")
     resumed = service.recover(
@@ -1149,10 +1300,10 @@ def test_paid_authoring_retry_reuses_checkpoints_and_keeps_unknown_budget(
         worker.stop()
     assert final["state"] == "succeeded", final
     assert len(retry.calls) == 1
-    assert retry.calls[0][-1]["content"].startswith("Stage: self_check")
+    assert retry.calls[0][-1]["content"].startswith("Stage: editor_review")
     after = BatchService(project).list()["batches"][0]["ledger"]
     assert after["held"] == before["held"]
-    assert after["unknown"] == 1
+    assert after["unknown"] == int(failure == "timeout")
     assert len(after["entries"]) == len(before["entries"]) + 1
     artifacts = ArtifactService(project).read_page(page_id, task_id=task["taskId"])
     assert artifacts["readiness"]["goalCompleted"] is True

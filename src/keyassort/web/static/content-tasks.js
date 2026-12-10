@@ -408,6 +408,30 @@
         }
         recovery.appendChild(authoring);
       }
+      if (task.authoringVersionApproval && task.authoringVersionApproval.available) {
+        var versionRow = elem("div", "ka-task-recovery-row");
+        versionRow.appendChild(elem(
+          "span",
+          "",
+          "Версия: пересчитать "
+            + ((task.authoringVersionApproval.requiresRecompute || []).join(", ") || "все этапы")
+            + ((task.authoringVersionApproval.reusable || []).length
+              ? " · переиспользовать: " + task.authoringVersionApproval.reusable.join(", ")
+              : "")
+        ));
+        var approveVersion = elem("button", "ka-task-capture-link", "согласовать пересчёт");
+        approveVersion.type = "button";
+        approveVersion.addEventListener("click", function () {
+          var approval = task.authoringVersionApproval;
+          if (!window.confirm(
+            "Пересчитать этапы: " + (approval.requiresRecompute || []).join(", ")
+              + "? До согласия платных вызовов не было."
+          )) return;
+          recoverTask(task.taskId, "approve_version", "", "", false, "", approval.digest);
+        });
+        versionRow.appendChild(approveVersion);
+        recovery.appendChild(versionRow);
+      }
       var limited = elem("button", "ka-task-capture-link", "принять ограниченный набор");
       limited.type = "button";
       limited.addEventListener("click", function () {
@@ -536,7 +560,7 @@
     }
   }
 
-  async function recoverTask(taskId, action, attemptId, reason, allowPaid, candidateUrl) {
+  async function recoverTask(taskId, action, attemptId, reason, allowPaid, candidateUrl, versionDigest) {
     var task = selectedTask();
     var buttons = qsa("[data-task-recover], [data-task-control]");
     buttons.forEach(function (button) { button.disabled = true; });
@@ -551,6 +575,7 @@
             reason: reason || "",
             allow_paid: allowPaid ? "1" : "",
             candidate_url: candidateUrl || "",
+            version_digest: versionDigest || "",
             expected_job_revision: task ? task.jobRevision : ""
           })
         }

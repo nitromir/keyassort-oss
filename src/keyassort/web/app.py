@@ -3670,6 +3670,7 @@ def create_app(
         reason: str = Form(""),
         allow_paid: str = Form(""),
         expected_job_revision: int | None = Form(None),
+        version_digest: str = Form(""),
     ):
         with _open(request.app.state.kap_path, readonly=False) as project:
             return _call(
@@ -3682,6 +3683,7 @@ def create_app(
                 allow_paid=allow_paid.strip().lower()
                 in ("1", "true", "on", "yes"),
                 expected_job_revision=expected_job_revision,
+                version_digest=version_digest,
             )
 
     def _batch_request(

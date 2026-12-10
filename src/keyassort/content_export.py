@@ -93,6 +93,32 @@ def _safe_file(root: Path, *parts: str) -> bytes:
         raise ExportError(f"cannot read export source: {exc}") from exc
 
 
+# П3: a draft with a defect manifest is still a deliverable artifact; only a
+# missing or foreign review keeps it out of the pack.  A refusal (blocked) also
+# ships the text, with its reason recorded.
+REVIEWED_RESULTS = ("passed", "passed_with_defects")
+DRAFT_RESULTS = REVIEWED_RESULTS + ("blocked",)
+
+
+def _reviewed_draft(
+    latest: dict[str, Any],
+    check: dict[str, Any] | None,
+    results: tuple[str, ...] = REVIEWED_RESULTS,
+) -> bool:
+    if not check or check.get("result") not in results or not check.get("taskId"):
+        return False
+    versions = [latest.get(kind) for kind in ("brief", "map", "draft")]
+    if any(not version or version.get("taskId") != check["taskId"] for version in versions):
+        return False
+    ids = check.get("artifactVersionIds")
+    return (
+        isinstance(ids, list)
+        and len(ids) == 3
+        and all(isinstance(value, str) for value in ids)
+        and set(ids) == {version["artifactVersionId"] for version in versions}
+    )
+
+
 class ExportService:
     """Build a page pack from registered data only."""
 
@@ -121,6 +147,13 @@ class ExportService:
             task_id=task_id,
         )
         snapshot_id = str(state["inputSnapshotId"])
+        latest = state.get("latest") or {}
+        check = latest.get("self_check")
+        if not task_id and _reviewed_draft(latest, check):
+            task_id = check["taskId"]
+            state = self.artifacts.read_page(
+                page_id, input_snapshot_id=snapshot_id, task_id=task_id
+            )
         snapshot = self.content.read_snapshot(snapshot_id)
         registry = self.content.read_registry()
         target = self._destination(destination)
@@ -156,12 +189,27 @@ class ExportService:
         artifact_records = []
         self_check_state = state.get("selfCheck") or {}
         current_check = self_check_state.get("current")
+        latest = state.get("latest") or {}
+        if latest.get("draft") and current_check is not None:
+            verdict = str(current_check.get("result") or "")
+            # Version identity is required for every verdict: another task's
+            # check must never describe this draft, whatever it says.
+            if not _reviewed_draft(latest, current_check, DRAFT_RESULTS):
+                current_check = None
+                self_check_state = {**self_check_state, "state": "stale"}
+            elif verdict == "passed_with_defects":
+                # The pack ships the defects next to the text, never instead.
+                self_check_state = {**self_check_state, "state": "defects"}
+            elif verdict == "blocked":
+                self_check_state = {**self_check_state, "state": "blocked"}
         for kind in ("brief", "map", "draft", "self_check"):
             if kind == "self_check":
                 # KA-AUTO-28: only the *current* (matching) check may be exported
                 # as the article's self-check.  A stale or blocked check must
                 # never be shipped as a passed check for a newer draft.
                 version = current_check
+            elif kind == "draft" and current_check is None:
+                continue
             else:
                 version = (state.get("latest") or {}).get(kind)
             if not version:
@@ -175,14 +223,15 @@ class ExportService:
                 "registeredAt": version["registeredAt"],
             }
             artifact_records.append(record)
-            if mode != "full":
+            if mode != "full" and not (kind == "self_check" and latest.get("draft")):
                 continue
             data = self._artifact_bytes(page_id, snapshot_id, version)
             if _sha256(data) != version["contentDigest"]:
                 raise ExportError("artifact body does not match its receipt")
-            entries[
-                f"artifacts/{kind}/{version['artifactVersionId']}/{version['file']}"
-            ] = data
+            if mode == "full":
+                entries[
+                    f"artifacts/{kind}/{version['artifactVersionId']}/{version['file']}"
+                ] = data
         manifest = {
             "schemaVersion": EXPORT_SCHEMA_VERSION,
             "projectId": registry.get("projectId"),
@@ -204,6 +253,10 @@ class ExportService:
                 "state": self_check_state.get("state"),
                 "current": current_check is not None,
                 "artifactVersionId": (current_check or {}).get("artifactVersionId"),
+                # П3: the verdict and its defects travel with the text.
+                "result": (current_check or {}).get("result"),
+                "defects": list((current_check or {}).get("defects") or [])
+                or list((current_check or {}).get("findings") or []),
             },
             "mode": mode,
             "notes": [

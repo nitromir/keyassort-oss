@@ -27,11 +27,14 @@ from .content_secret import SecretStore, SecretStoreError
 __all__ = [
     "ChatResult",
     "FakeChatTransport",
+    "INPUT_BOUND_VERSION",
+    "input_token_upper_bound",
     "LLMError",
     "LLMProfile",
     "LLMProfileError",
     "OpenAIChatTransport",
     "encode_chat_request",
+    "fits_call",
     "profile_digest",
     "profile_from_mapping",
     "resolve_secret",
@@ -207,11 +210,84 @@ class LLMProfile:
         return asdict(self)
 
 
+# shortcut: a documented byte bound, not a model tokenizer.  Every token of a
+# byte-level BPE covers at least one UTF-8 byte, so the encoded size of the
+# role and content bounds the content tokens; the constants cover the short
+# literal markers a chat template adds per message and the assistant primer.
+# Options the model reads as input (tools, response_format) are counted by
+# their encoded size; sampling parameters are not, because they never become
+# tokens.  Upgrade to a real tokenizer adapter when a profile must pack
+# tighter.
+CHAT_MESSAGE_TOKENS = 8
+CHAT_FRAME_TOKENS = 16
+# Version of the bounding rule itself; recorded with every call so a change of
+# the estimate is visible instead of silently reinterpreting old numbers.
+INPUT_BOUND_VERSION = "byte-upper-1"
+
+
+def input_token_upper_bound(
+    messages: list[dict[str, str]], profile: "LLMProfile | None" = None
+) -> int:
+    """Upper bound for one chat request under a byte-level chat template.
+
+    The bound is deliberately conservative: it is larger than real token
+    counts, so a request that fits here also fits the model window.  It
+    covers the messages and every option the profile sends along with them.
+    A profile may narrow it by supplying a real counter to the transport.
+    """
+    total = CHAT_FRAME_TOKENS
+    for message in messages:
+        total += len(str(message.get("role") or "").encode("utf-8"))
+        total += len(str(message.get("content") or "").encode("utf-8"))
+        total += CHAT_MESSAGE_TOKENS
+    extra = getattr(profile, "extra", None)
+    if extra:
+        # Only the options the model actually reads count: tool schemas and a
+        # response format.  Sampling parameters such as top_p or temperature
+        # never become tokens, so counting them would inflate the bound.
+        for key in ("tools", "response_format"):
+            value = extra.get(key)
+            if value is None:
+                continue
+            try:
+                encoded = json.dumps(value, ensure_ascii=False, sort_keys=True)
+            except (TypeError, ValueError):
+                encoded = str(value)
+            total += len(encoded.encode("utf-8"))
+    return total
+
+
+# A declared window above this is not trusted: one request never reserves more
+# than this, so packing and the call check agree on one number.
+MAX_REQUEST_WINDOW = 120_000
+
+
+def input_budget(profile: "LLMProfile | None", output_tokens: int) -> int:
+    """Input tokens one call may use while it reserves output_tokens."""
+    declared = getattr(profile, "context_window_tokens", None) or MAX_REQUEST_WINDOW
+    return max(min(MAX_REQUEST_WINDOW, declared) - int(output_tokens), 0)
+
+
+def fits_call(profile: LLMProfile, input_tokens: int, output_tokens: int) -> bool:
+    """Check counts; input includes framing and must be exact or a proven upper bound."""
+    return (
+        input_tokens >= 0
+        and 0 < output_tokens <= profile.max_output_tokens
+        and (
+            profile.input_token_bound is None
+            or input_tokens <= profile.input_token_bound
+        )
+        and input_tokens <= input_budget(profile, output_tokens)
+    )
+
+
 def encode_chat_request(
     profile: LLMProfile | None, messages: list[dict[str, str]], limit: int
 ) -> bytes:
     body: dict[str, Any] = dict(profile.extra) if profile else {}
-    body.update(model=profile.model if profile else "fake", messages=messages, max_tokens=limit)
+    body.update(
+        model=profile.model if profile else "fake", messages=messages, max_tokens=limit
+    )
     if profile is not None and profile.temperature is not None:
         body["temperature"] = profile.temperature
     return json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -221,14 +297,23 @@ def _looks_secret(name: str) -> bool:
     normalized = "".join(character for character in name.lower() if character.isalnum())
     return any(
         marker in normalized
-        for marker in ("apikey", "secret", "token", "password", "authorization",
-                       "credential", "bearer")
+        for marker in (
+            "apikey",
+            "secret",
+            "token",
+            "password",
+            "authorization",
+            "credential",
+            "bearer",
+        )
     )
 
 
 def profile_digest(profile: LLMProfile) -> str:
     payload = profile.validate().to_dict()
-    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    canonical = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
@@ -265,9 +350,7 @@ def profile_from_mapping(value: Mapping[str, Any]) -> LLMProfile:
             kwargs[target] = item
         else:
             if _looks_secret(str(key)):
-                raise LLMProfileError(
-                    "profile must not contain raw secret fields"
-                )
+                raise LLMProfileError("profile must not contain raw secret fields")
             extra[str(key)] = item
     if "extra" not in kwargs:
         kwargs["extra"] = extra
@@ -403,6 +486,7 @@ class OpenAIChatTransport:
         opener: Callable[[urllib.request.Request, float], Any] | None = None,
         resolver: Callable[[str, int], list[str]] | None = None,
         connector: Callable[..., Any] | None = None,
+        token_counter: Callable[..., int] | None = None,
     ) -> None:
         self.profile = profile.validate()
         # KA-AUTO-09: a saved/stored profile may carry allow_loopback=True from an
@@ -415,6 +499,28 @@ class OpenAIChatTransport:
         self._opener = opener or self._open
         self._resolver = resolver
         self._connector = connector or socket.create_connection
+        # A real tokenizer adapter may replace the conservative byte bound.
+        # token_count_kind is recorded per call so an estimate is never
+        # reported as a measured count.
+        self._token_counter = token_counter
+        self.token_count_kind = "declared" if token_counter else "upper_bound"
+        self.token_count_version = "declared" if token_counter else INPUT_BOUND_VERSION
+
+    def count_input_tokens(
+        self, messages: list[dict[str, str]], *, max_output_tokens: int
+    ) -> int:
+        """Return measured tokens or a proven upper bound, never a guess."""
+        if self._token_counter is not None:
+            value = int(
+                self._token_counter(messages, max_output_tokens=max_output_tokens)
+            )
+            if value < 0:
+                raise LLMError(
+                    "declared token counter returned a negative count",
+                    kind="invalid_request",
+                )
+            return value
+        return input_token_upper_bound(messages, self.profile)
 
     def _addresses(self, host: str, port: int) -> list[str]:
         if self._resolver is not None:
@@ -430,11 +536,7 @@ class OpenAIChatTransport:
             return False
         if parsed.is_global and not parsed.is_multicast:
             return True
-        if (
-            parsed.is_loopback
-            and self.profile.allow_loopback
-            and host in _LOOPBACK
-        ):
+        if parsed.is_loopback and self.profile.allow_loopback and host in _LOOPBACK:
             return True
         return False
 
@@ -483,7 +585,6 @@ class OpenAIChatTransport:
         )
         return opener.open(request, timeout=timeout)
 
-
     def complete(
         self,
         messages: list[dict[str, str]],
@@ -502,9 +603,7 @@ class OpenAIChatTransport:
             )
         for message in messages:
             if str(message.get("role") or "") not in ("system", "user", "assistant"):
-                raise LLMError(
-                    "unsupported message role", kind="incompatible"
-                )
+                raise LLMError("unsupported message role", kind="incompatible")
         request = urllib.request.Request(
             self.profile.endpoint(),
             data=encode_chat_request(self.profile, messages, limit),
@@ -541,6 +640,14 @@ class OpenAIChatTransport:
                 402: "quota",
                 403: "auth",
                 429: "rate_limit",
+                # A transient server-side failure (a crashed or restarted model
+                # backend) is retryable, so it must not be recorded as an
+                # unclassified provider error: that kind is not retryable and
+                # would make every already-accepted chunk unusable.
+                500: "transport",
+                502: "transport",
+                503: "transport",
+                504: "transport",
             }.get(exc.code, "provider_http")
             raise LLMError(
                 detail,
@@ -632,7 +739,11 @@ class OpenAIChatTransport:
         input_tokens = _token(usage, "prompt_tokens", "input_tokens")
         output_tokens = _token(usage, "completion_tokens", "output_tokens")
         total_tokens = _token(usage, "total_tokens")
-        if total_tokens is None and input_tokens is not None and output_tokens is not None:
+        if (
+            total_tokens is None
+            and input_tokens is not None
+            and output_tokens is not None
+        ):
             total_tokens = input_tokens + output_tokens
 
         def unusable(reason: str) -> LLMError:
@@ -668,9 +779,18 @@ def _token(usage: Mapping[str, Any], *names: str) -> int | None:
 class FakeChatTransport:
     """Deterministic transport for tests; never reaches the network."""
 
-    def __init__(self, responses: list[str | ChatResult | LLMError] | None = None) -> None:
+    def __init__(
+        self, responses: list[str | ChatResult | LLMError] | None = None
+    ) -> None:
         self.responses = list(responses or [])
         self.calls: list[list[dict[str, str]]] = []
+
+    def count_input_tokens(
+        self, messages: list[dict[str, str]], *, max_output_tokens: int
+    ) -> int:
+        # The fake's usage calculation is its tokenizer; real transports need
+        # an adapter for the actual provider's framing and model.
+        return sum(len(item.get("content", "")) // 4 for item in messages)
 
     def complete(
         self,

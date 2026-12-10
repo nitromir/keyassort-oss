@@ -1,0 +1,9 @@
+........................................................................ [ 98%]
+.                                                                        [100%]
+============================== warnings summary ===============================
+..\keyassort-oss\tests\conftest.py:39
+  C:\Users\Admin\.zcode\workspace\cb7f0627-27b1-4fe1-aa5f-176bb65a9f82\keyassort-oss\tests\conftest.py:39: UserWarning: frozen reference bozzone-ref.kap not found, falling back to C:\Users\Admin\.zcode\workspace\cb7f0627-27b1-4fe1-aa5f-176bb65a9f82\vikna-apk\docs\keyword-research\bozzone.kap
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+73 passed, 1 warning in 72.57s (0:01:12)

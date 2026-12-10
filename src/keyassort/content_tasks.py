@@ -26,6 +26,8 @@ from urllib.parse import urlsplit
 from .content import ContentError, ContentService, replace_retrying
 from .content_batch import BatchError, BudgetError, _file_lock
 from .content_llm import (
+    ChatResult,
+    LLMError,
     LLMProfileError,
     profile_digest,
     profile_from_mapping,
@@ -61,10 +63,28 @@ _ACTIVE_STATES = ("queued", "collecting", "pausing", "cancelling")
 _ATTENTION_STATES = ("waiting_user", "failed", "stale")
 _TASK_LOCK = threading.RLock()
 _TASK_FILE_RE = re.compile(r"^[0-9a-f]{32}\.json$")
+# Paid-answer receipts kept per task; older ones fall off the tail.
+_PAYMENT_RECEIPT_LIMIT = 50
+# Applied receipts kept in the authoring checkpoint; older ones fall off.
+_RECEIVED_APPLICATION_LIMIT = 20
 
 
 class TaskError(ContentError):
     """Invalid task request or impossible lifecycle transition."""
+
+
+# A finding, a reused checkpoint and a stage cut by the output ceiling are all
+# answerable by one bounded retry; an unusable answer that no retry explains is not.
+_RETRYABLE_AUTHORING_REASONS = re.compile(
+    r"^(?:"
+    r"self_check: LLM response is not JSON:"
+    r"|self_check: LLM response must be an object"
+    r"|evidence quote does not resolve in the submitted chunk"
+    r"|reading evidence has an unknown claim type"
+    r"|self-check did not pass"
+    r"|[a-z_]+: LLM response was truncated"
+    r")"
+)
 
 
 def _authoring_retry_available(task: Mapping[str, Any]) -> bool:
@@ -72,7 +92,16 @@ def _authoring_retry_available(task: Mapping[str, Any]) -> bool:
         task.get("state") == "waiting_user"
         and task.get("phase") == "authoring"
         and (task.get("plan") or {}).get("executionMode") == "auto"
-        and task.get("failureKind") in ("unknown_delivery", "timeout", "transport")
+        and (
+            task.get("failureKind") in ("unknown_delivery", "timeout", "transport", "bad_response")
+            # Older versions did not classify malformed self-check output.
+            or (
+                task.get("failureKind") is None
+                and _RETRYABLE_AUTHORING_REASONS.search(
+                    str(task.get("failureReason") or "")
+                )
+            )
+        )
         and not task.get("authoringRecovery")
     )
 
@@ -116,6 +145,323 @@ def _read_json(path: Path) -> Any:
         except (OSError, json.JSONDecodeError) as exc:
             raise TaskError(f"cannot read task record {path.name}: {exc}") from exc
     raise TaskError(f"cannot read task record {path.name}: {last_error}")
+
+
+def _payment_receipt_path(kap_path: str | Path, task_id: str) -> Path:
+    """Durable receipts of paid answers, keyed by ledger operation."""
+    return (
+        Path(str(Path(kap_path)) + ".content")
+        / "authoring"
+        / f"{task_id}.payments.json"
+    )
+
+
+def _plan_digest(plan: Mapping[str, Any]) -> str:
+    """Digest of a plan's own inputs, matching what prepare computes."""
+    core = {
+        key: value
+        for key, value in plan.items()
+        if key not in ("planDigest", "preparedAt", "pageTitle", "targetUrl")
+    }
+    return hashlib.sha256(_canonical(core).encode("utf-8")).hexdigest()[:32]
+
+def _version_approval(task: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Publicly actionable consent for a pending version-change report."""
+    change = task.get("authoringVersionChange") or {}
+    digest = str(change.get("digest") or "")
+    if task.get("failureKind") != "version_mismatch" or not digest:
+        return None
+    return {
+        "available": True,
+        "action": "approve_version",
+        "digest": digest,
+        "requiresRecompute": list(change.get("requiresRecompute") or []),
+        "reusable": list(change.get("reusable") or []),
+        "reason": change.get("reason"),
+    }
+
+def _unclosed_paid_operation(task: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The paid call a pause was confirmed on, if it was never settled."""
+    operation = task.get("authoringOperation")
+    if not isinstance(operation, dict) or not str(operation.get("operationId") or ""):
+        return None
+    if operation.get("actual") is not None:
+        return None
+    return operation
+
+
+def _authoring_checkpoint_path(kap_path: str | Path, task_id: str) -> Path:
+    return Path(str(Path(kap_path)) + ".content") / "authoring" / f"{task_id}.json"
+
+
+def _authoring_applications(kap_path: str | Path, task_id: str) -> dict[str, Any]:
+    """Receipts whose result already reached the authoring checkpoint."""
+    path = _authoring_checkpoint_path(kap_path, task_id)
+    if not path.exists():
+        return {}
+    try:
+        state = _read_json(path)
+    except TaskError:
+        return {}
+    applied = state.get("receivedApplications") if isinstance(state, dict) else None
+    return applied if isinstance(applied, dict) else {}
+
+
+def _receipt_applied(
+    kap_path: str | Path,
+    task_id: str,
+    operation_id: str,
+    received: Mapping[str, Any] | None,
+) -> bool:
+    """True when the checkpoint already holds this receipt's applied result."""
+    mark = _authoring_applications(kap_path, task_id).get(str(operation_id))
+    if not isinstance(mark, dict):
+        return False
+    if received is None:
+        return True
+    return str(mark.get("inputDigest") or "") == str(received.get("inputDigest") or "")
+
+
+def _received_answer(
+    kap_path: str | Path, task_id: str, operation_id: str
+) -> dict[str, Any] | None:
+    """The answer kept beside its cost before the ledger write, if any."""
+    try:
+        payload = _read_json(_payment_receipt_path(kap_path, task_id))
+    except TaskError:
+        return None
+    receipts = payload.get("receipts") if isinstance(payload, dict) else None
+    receipt = (receipts or {}).get(str(operation_id))
+    if not isinstance(receipt, dict):
+        return None
+    received = receipt.get("received")
+    if not isinstance(received, dict) or not str(received.get("text") or ""):
+        return None
+    return dict(received)
+
+
+def _drop_received_answer(
+    kap_path: str | Path, task_id: str, operation_id: str
+) -> None:
+    """Forget the answer text once its stage owns it; the cost stays."""
+    path = _payment_receipt_path(kap_path, task_id)
+    try:
+        payload = _read_json(path)
+    except TaskError:
+        return
+    receipts = payload.get("receipts") if isinstance(payload, dict) else None
+    receipt = (receipts or {}).get(str(operation_id))
+    if not isinstance(receipt, dict) or "received" not in receipt:
+        return
+    receipt.pop("received", None)
+    try:
+        _atomic_write(path, payload)
+    except OSError:
+        # The applied result already lives in the checkpoint; a stale copy of
+        # the text must not fail the recovery.
+        pass
+
+
+class _AnswerKept(TaskError):
+    """The stored answer is still valid; only a local write failed."""
+
+class _ReceivedReplayStop(LLMError):
+    """Control signal: the stored answer is not this stage input.
+
+    It derives from ``LLMError`` so ``_call`` re-raises it unchanged instead
+    of wrapping it in an unknown-delivery failure nobody can distinguish.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "the stored answer does not answer this stage input",
+            kind="replay_stop",
+        )
+
+
+class _ReceivedReplayTransport:
+    """Hand one stored paid answer back to the stage that produced it.
+
+    Nothing leaves the process: the first input whose fingerprint matches the
+    receipt gets the stored text, and any other input stops the replay.
+    """
+
+    token_count_kind = "measured"
+
+    def __init__(self, received: Mapping[str, Any], digest: Any) -> None:
+        self.received = dict(received)
+        self._digest = digest
+        self.replayed = False
+        self.calls = 0
+
+    def count_input_tokens(
+        self, messages: list[dict[str, str]], *, max_output_tokens: int
+    ) -> int:
+        # Nothing is dispatched, so no reservation is measured or held.
+        return 0
+
+    def complete(
+        self, messages: list[dict[str, str]], *, max_output_tokens: int | None = None
+    ) -> ChatResult:
+        self.calls += 1
+        if self.replayed or self._digest(messages) != str(
+            self.received.get("inputDigest") or ""
+        ):
+            raise _ReceivedReplayStop()
+        self.replayed = True
+        return ChatResult(
+            text=str(self.received.get("text") or ""),
+            input_tokens=None,
+            output_tokens=None,
+            total_tokens=self.received.get("actual"),
+            model="received",
+            finish_reason=self.received.get("finishReason"),
+        )
+
+
+def _batch_budget(project: Any, kap_path: str | Path, task: Mapping[str, Any]) -> Any:
+    """The ledger that already accounts this task, or None when it is gone."""
+    from .content_batch import BatchBudget, BatchService, BatchStore
+
+    plan = task.get("plan") or {}
+    service = BatchService(project)
+    page_id = str(task.get("pageId") or "")
+    batch_id = str(plan.get("batchId") or "")
+    if batch_id:
+        return BatchBudget(service, batch_id, page_id)
+    for record in BatchStore(kap_path).list():
+        for page in (record.get("plan") or {}).get("pages") or []:
+            if page.get("taskId") == task.get("taskId"):
+                return BatchBudget(service, record["batchId"], page["pageId"])
+    return None
+
+
+def _public_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """A receipt without the answer text, which lives only in its own file."""
+    public = {key: value for key, value in receipt.items() if key != "received"}
+    if "received" in receipt:
+        public["receivedRecorded"] = True
+    return public
+
+
+class _PaidOperationJournal:
+    """Receipt every received paid answer before the shared ledger moves.
+
+    The pipeline reserves one operation per LLM call and settles it with the
+    provider's usage.  A settle whose write fails must keep both the answer's
+    cost and the fact that the call happened; a pause confirmed while a call is
+    open must leave that operation visible instead of resuming into a second
+    charge.  The receipt is therefore written first, the ledger second, and
+    neither failure is hidden.
+    """
+
+    def __init__(
+        self,
+        budget: Any,
+        path: Path,
+        *,
+        task_id: str,
+        retry_of: str = "",
+        retry_id: str = "",
+    ) -> None:
+        self.budget = budget
+        self.path = Path(path)
+        self.task_id = str(task_id)
+        self.retry_of = str(retry_of or "")
+        self.retry_id = str(retry_id or "")
+        self.batch_id = str(getattr(budget, "batch_id", "") or "")
+        self._open: dict[str, dict[str, Any]] = {}
+        self.failed_settlement: dict[str, Any] | None = None
+        self.failed_receipt: dict[str, Any] | None = None
+
+    # The pipeline only reserves and settles; both forward unchanged.
+    def reserve(self, stage: str, amount: int) -> str:
+        operation = str(self.budget.reserve(stage, int(amount)))
+        self._open[operation] = {
+            "operationId": operation,
+            "stage": str(stage),
+            "reserved": int(amount),
+            "actual": None,
+            "openedAt": _now(),
+        }
+        return operation
+
+    def settle(
+        self,
+        operation_id: str,
+        actual: int | None,
+        received: Mapping[str, Any] | None = None,
+    ) -> None:
+        receipt = None
+        if actual is not None:
+            entry = self._open.get(operation_id) or {}
+            receipt = {
+                "operationId": operation_id,
+                "stage": entry.get("stage"),
+                "reserved": entry.get("reserved"),
+                "actual": int(actual),
+                "batchId": self.batch_id or None,
+                "taskId": self.task_id,
+                "receivedAt": _now(),
+            }
+            if self.retry_of:
+                receipt["retryOf"] = self.retry_of
+                receipt["retryId"] = self.retry_id
+            if received is not None:
+                # One atomic write carries both the cost and the answer.
+                receipt["received"] = dict(received)
+            try:
+                self._write(receipt)
+            except OSError as exc:
+                # Without a receipt there is no proof of what to charge, so the
+                # previous reservation keeps holding the repeat.
+                self.failed_receipt = {**_public_receipt(receipt), "reason": str(exc)}
+                raise
+        try:
+            self.budget.settle(operation_id, actual)
+        except OSError as exc:
+            # The answer and its cost are on disk: the ledger write, not the
+            # delivery, is what failed.
+            if receipt is not None:
+                self.failed_settlement = {
+                    **_public_receipt(receipt),
+                    "reason": str(exc),
+                }
+            raise
+        if actual is not None:
+            self._open.pop(operation_id, None)
+
+    def settle_received(
+        self, operation_id: str, actual: int, received: Mapping[str, Any]
+    ) -> None:
+        """Settle one call and keep its answer in the same receipt write."""
+        self.settle(operation_id, actual, received=received)
+
+    def unclosed(self) -> dict[str, Any] | None:
+        for operation in reversed(list(self._open.values())):
+            if operation.get("actual") is None:
+                return dict(operation)
+        return None
+
+    def _write(self, receipt: dict[str, Any]) -> None:
+        receipts: dict[str, Any] = {}
+        try:
+            payload = _read_json(self.path)
+        except TaskError:
+            payload = None
+        if isinstance(payload, dict):
+            receipts = dict(payload.get("receipts") or {})
+        receipts[str(receipt["operationId"])] = receipt
+        if len(receipts) > _PAYMENT_RECEIPT_LIMIT:
+            ordered = sorted(
+                receipts, key=lambda key: str(receipts[key].get("receivedAt") or "")
+            )
+            for key in ordered[: len(receipts) - _PAYMENT_RECEIPT_LIMIT]:
+                receipts.pop(key, None)
+        _atomic_write(
+            self.path,
+            {"schemaVersion": 1, "taskId": self.task_id, "receipts": receipts},
+        )
 
 
 def _task_files(directory: Path) -> list[Path]:
@@ -377,9 +723,29 @@ class TaskService:
                 "stage": active_recovery.get("stage") or "authoring",
                 "available": isinstance(retained, dict) and bool(retained),
             }
+        elif isinstance(task.get("authoringPayment"), dict):
+            # The answer was received; only its ledger write failed.  It is
+            # replayable exactly when the receipt kept its text, so the same
+            # action the checks expect (`available`) is offered.
+            payment = task["authoringPayment"]
+            authoring_recovery = {
+                "kind": "payment_save_failed",
+                "stage": payment.get("stage") or "authoring",
+                "available": bool(payment.get("receivedRecorded")),
+                "action": "local_save",
+            }
+        elif task.get("failureKind") == "payment_save_failed":
+            # Even the receipt is unwritable: nothing can be applied, and the
+            # held reservation is the only proof that the call happened.
+            authoring_recovery = {
+                "kind": "payment_save_failed",
+                "stage": "authoring",
+                "available": False,
+                "action": None,
+            }
         elif _authoring_retry_available(task):
             authoring_recovery = {
-                "kind": task["failureKind"],
+                "kind": task.get("failureKind") or "bad_response",
                 "stage": "authoring",
                 "available": False,
                 "action": "retry_unknown",
@@ -407,6 +773,11 @@ class TaskService:
             "limitedReason": task.get("limitedReason"),
             "recovery": task.get("recovery"),
             "authoringRecovery": authoring_recovery,
+            # A version change blocks before any paid call; approving its
+            # exact digest resumes this same task.
+            "authoringVersionChange": task.get("authoringVersionChange"),
+            "authoringVersionApproval": _version_approval(task),
+            "authoringVersionApproved": task.get("authoringVersionApproved"),
             "result": task.get("result"),
             "attempts": [
                 {
@@ -539,6 +910,7 @@ class TaskService:
         max_total_tokens: int = 0,
         commission_reason: str = "",
         batch_id: str = "",
+        version_approval: str = "",
     ) -> dict[str, Any]:
         if goal not in SUPPORTED_GOALS:
             raise TaskError(f"unsupported task goal: {goal}")
@@ -625,6 +997,11 @@ class TaskService:
         }
         if batch_id:
             plan_core["batchId"] = _clean_text(batch_id)
+        approval = _clean_text(version_approval)
+        if approval:
+            # The approved digest names the exact recompute the user accepted;
+            # it is part of the plan, so its digest confirms the approval too.
+            plan_core["versionApproval"] = approval
         if profile is not None:
             plan_core.update(
                 {
@@ -715,6 +1092,7 @@ class TaskService:
         max_total_tokens: int = 0,
         commission_reason: str = "",
         batch_id: str = "",
+        version_approval: str = "",
     ) -> dict[str, Any]:
         with _task_write(self.tasks_dir):
             return self._start(
@@ -731,6 +1109,7 @@ class TaskService:
                 max_total_tokens=max_total_tokens,
                 commission_reason=commission_reason,
                 batch_id=batch_id,
+                version_approval=version_approval,
             )
 
     @staticmethod
@@ -768,6 +1147,7 @@ class TaskService:
         max_total_tokens: int = 0,
         commission_reason: str = "",
         batch_id: str = "",
+        version_approval: str = "",
     ) -> dict[str, Any]:
         expected = self._confirmed_digest(expected_plan_digest)
         expected_snapshot = _clean_text(expected_input_snapshot_id)
@@ -808,6 +1188,7 @@ class TaskService:
             max_total_tokens=max_total_tokens,
             commission_reason=commission_reason,
             batch_id=batch_id,
+            version_approval=version_approval,
         )
         plan = prepared.get("plan")
         if plan is None:
@@ -1042,6 +1423,45 @@ class TaskService:
             # already-received answer.  Persist it locally instead of resuming
             # into a repeat request.
             return self._recover_authoring_local_save(task, task_id)
+        if task.get("authoringPayment") is not None:
+            # A received answer whose ledger write failed is recorded
+            # from its receipt before anything else can charge again.
+            return self._recover_authoring_payment(task, task_id)
+        operation = _unclosed_paid_operation(task)
+        if operation is not None and task.get("phase") == "authoring":
+            # The pause was confirmed while a paid call was open: its
+            # delivery and cost are unknown, so a plain resume would
+            # pay for the same stage twice.  Hand the decision back.
+            kind = str(task.get("failureKind") or "")
+            if kind not in (
+                "unknown_delivery",
+                "timeout",
+                "transport",
+                "bad_response",
+            ):
+                kind = "unknown_delivery"
+            task["state"] = "waiting_user"
+            task["phase"] = "authoring"
+            task["authoringWorkerId"] = None
+            task["authoringStartedAt"] = None
+            task["authoringHeartbeatAt"] = None
+            task["lease"] = None
+            task["requestedState"] = None
+            task["failureKind"] = kind
+            task["failureReason"] = (
+                "a paid LLM call was still open when the pause was "
+                "confirmed; its delivery is unknown, so continuing needs "
+                "an explicit paid retry"
+            )
+            task["updatedAt"] = _now()
+            task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+            self._append_event(
+                task,
+                "authoring_paid_decision",
+                {"operationId": operation.get("operationId"), "kind": kind},
+            )
+            self._save(task)
+            return self._summary(task)
         if task.get("phase") == "authoring":
             # An authoring task resumes into authoring, not the capture loop.
             task["state"] = "waiting_agent"
@@ -1074,6 +1494,7 @@ class TaskService:
         reason: str = "",
         allow_paid: bool = False,
         expected_job_revision: int | None = None,
+        version_digest: str = "",
     ) -> dict[str, Any]:
         """Resolve one waiting_user failure without implicit retries.
 
@@ -1093,6 +1514,11 @@ class TaskService:
                     raise TaskError("task revision is invalid") from exc
                 if revision != int(task.get("jobRevision") or 0):
                     raise TaskError("task changed; refresh before recovery")
+            if action == "approve_version":
+                # A version change stops before any paid call.  Approving the
+                # exact reported digest resumes this very task instead of
+                # creating a second plan for the same page.
+                return self._approve_authoring_version(task, version_digest)
             attempts = task.get("attempts") or []
             target = None
             if attempt_id:
@@ -1120,6 +1546,17 @@ class TaskService:
             if action == "accept_limits":
                 if not reason_text:
                     raise TaskError("limited pack acceptance needs a reason")
+                if (
+                    task.get("authoringPayment") is not None
+                    or task.get("authoringRecovery") is not None
+                ):
+                    # Sending the pack back to authoring would dispatch the
+                    # stage whose answer is already here, unpaid for a second
+                    # time.  The stored answer is applied first.
+                    raise TaskError(
+                        "a received answer is waiting to be applied; save it "
+                        "locally before accepting limits"
+                    )
                 captured = sum(
                     1 for item in attempts if item.get("status") == "captured"
                 )
@@ -1174,9 +1611,24 @@ class TaskService:
                 return self._summary(task)
             if action == "local_save" and task.get("authoringRecovery") is not None:
                 return self._recover_authoring_local_save(task, task_id)
+            if action == "local_save" and task.get("authoringPayment") is not None:
+                # The answer arrived; only its ledger write failed.  Record
+                # the same cost once instead of calling the provider again.
+                return self._recover_authoring_payment(task, task_id)
             if action == "retry_unknown" and not attempt_id and _authoring_retry_available(task):
                 if allow_paid is not True:
-                    raise TaskError("unknown LLM retry may be charged again; confirm it")
+                    raise TaskError("LLM retry may be charged again; confirm it")
+                original = _unclosed_paid_operation(task)
+                # The explicit attempt gets its own id and keeps the link
+                # to the operation whose delivery stayed unknown.
+                task["authoringRetry"] = {
+                    "retryId": uuid.uuid4().hex,
+                    "retryOf": (original or {}).get("operationId"),
+                    "original": original,
+                    "allowPaid": True,
+                    "requestedAt": _now(),
+                }
+                task["authoringOperation"] = None
                 task["state"] = "waiting_agent"
                 task["requestedState"] = None
                 task["lease"] = None
@@ -1189,7 +1641,12 @@ class TaskService:
                 task["updatedAt"] = _now()
                 self._append_event(
                     task, "authoring_retry_requested",
-                    {"allowPaid": True, "reason": reason_text or None},
+                    {
+                        "allowPaid": True,
+                        "reason": reason_text or None,
+                        "retryId": task["authoringRetry"]["retryId"],
+                        "retryOf": task["authoringRetry"]["retryOf"],
+                    },
                 )
                 self._save(task)
                 return self._summary(task)
@@ -1344,6 +1801,55 @@ class TaskService:
             self._save(task)
             return self._summary(task)
 
+    def _approve_authoring_version(
+        self, task: dict[str, Any], digest: str
+    ) -> dict[str, Any]:
+        """Record the user decision for one exact version-change report."""
+        change = task.get("authoringVersionChange") or {}
+        expected = str(change.get("digest") or "")
+        if task.get("failureKind") != "version_mismatch" or not expected:
+            raise TaskError("this task has no pending version change")
+        answered = _clean_text(digest)
+        if not answered:
+            raise TaskError("version approval needs the reported digest")
+        if answered != expected:
+            # A stale or foreign digest must not authorise a recompute.
+            raise TaskError("version approval does not match the reported digest")
+        plan = dict(task.get("plan") or {})
+        plan["versionApproval"] = expected
+        # The approval is part of the plan inputs, so both digests must describe
+        # the approved plan instead of the pre-approval one.
+        plan["planDigest"] = _plan_digest(plan)
+        task["plan"] = plan
+        task["planDigest"] = plan["planDigest"]
+        task["authoringVersionApproved"] = {
+            "digest": expected,
+            "approvedAt": _now(),
+            "requiresRecompute": list(change.get("requiresRecompute") or []),
+            "reusable": list(change.get("reusable") or []),
+        }
+        task["authoringVersionChange"] = None
+        task["state"] = "waiting_agent"
+        task["phase"] = "authoring"
+        task["failureKind"] = None
+        task["failureReason"] = None
+        task["lease"] = None
+        task["requestedState"] = None
+        # Release the ownership the blocked run held, so any worker may claim
+        # this same task and recompute the approved stages.
+        task["authoringWorkerId"] = None
+        task["authoringStartedAt"] = None
+        task["authoringHeartbeatAt"] = None
+        task["updatedAt"] = _now()
+        task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+        self._append_event(
+            task,
+            "authoring_version_approved",
+            {"digest": expected, "reusable": list(change.get("reusable") or [])},
+        )
+        self._save(task)
+        return self._summary(task)
+
     def _recover_authoring_local_save(
         self, task: dict[str, Any], task_id: str
     ) -> dict[str, Any]:
@@ -1388,6 +1894,214 @@ class TaskService:
         self._append_event(task, "authoring_recovered", {"localSave": True})
         self._save(task)
         return self._summary(task)
+
+    def _recover_authoring_payment(
+        self, task: dict[str, Any], task_id: str
+    ) -> dict[str, Any]:
+        """Close the received answer's ledger entry, then apply the answer.
+
+        The provider already answered and the receipt kept the text, so
+        this settles exactly that operation once and replays the stored
+        text through its own stage parsing.  Only a checkpoint that holds
+        the applied result and its mark clears the receipt; anything else
+        stays blocked instead of claiming the answer was used.
+        Called inside ``_task_write``.
+        """
+        receipt = task.get("authoringPayment")
+        if not isinstance(receipt, dict) or not receipt:
+            raise TaskError("no received payment receipt to record")
+        operation = str(receipt.get("operationId") or "")
+        actual = receipt.get("actual")
+        if not operation or type(actual) is not int or actual < 0:
+            raise TaskError("payment receipt is incomplete")
+        if str(receipt.get("taskId") or "") != task_id:
+            raise TaskError("payment receipt belongs to another task")
+        try:
+            budget = _batch_budget(self.project, self.project.path, task)
+            if budget is None:
+                raise TaskError("payment receipt has no durable ledger")
+            # Idempotent: the same operation and spend are one charge.
+            budget.settle(operation, int(actual))
+        except (BatchError, OSError) as exc:
+            raise TaskError(f"payment recovery failed: {exc}") from exc
+        received = _received_answer(self.project.path, task_id, operation)
+        applied = _receipt_applied(self.project.path, task_id, operation, received)
+        unusable = ""
+        rejection = ""
+        if received is not None and not applied:
+            try:
+                self._apply_received_answer(task, received)
+            except _AnswerKept:
+                # Nothing was learned about the answer: keep the receipt and
+                # stay blocked until the local write works again.
+                raise
+            except TaskError as exc:
+                # The stage refused the stored text itself (bad JSON, a
+                # failed validation): the answer cannot ever be applied.
+                unusable = "rejected"
+                rejection = str(exc)
+            else:
+                applied = _receipt_applied(self.project.path, task_id, operation, received)
+                if not applied:
+                    # The replay stopped because the stage input changed, so
+                    # the stored text no longer answers this input.
+                    unusable = "stale"
+        task["authoringPayment"] = None
+        task["authoringOperation"] = None
+        task["lease"] = None
+        task["requestedState"] = None
+        task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+        task["updatedAt"] = _now()
+        if applied:
+            task["failureKind"] = None
+            task["failureReason"] = None
+            task["authoringWorkerId"] = None
+            task["authoringStartedAt"] = None
+            task["authoringHeartbeatAt"] = None
+            task["state"] = "waiting_agent"
+            task["phase"] = "authoring"
+            self._append_event(
+                task,
+                "authoring_received_applied",
+                {
+                    "operationId": operation,
+                    "actual": int(actual),
+                    "stage": (received or {}).get("stage"),
+                    "inputDigest": (received or {}).get("inputDigest"),
+                    "localSave": True,
+                },
+            )
+            self._save(task)
+            # Only now, after the checkpoint and the task own the result.
+            _drop_received_answer(self.project.path, task_id, operation)
+            return self._summary(task)
+        if unusable:
+            # A stored answer that can never be applied must not leave the
+            # task without an honest exit.  The spend is already closed above,
+            # so the receipt text is dropped and the reason is recorded.
+            try:
+                _drop_received_answer(self.project.path, task_id, operation)
+            except OSError:
+                pass
+            task["authoringPayment"] = None
+            task["authoringOperation"] = None
+            task["lease"] = None
+            task["requestedState"] = None
+            task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
+            task["updatedAt"] = _now()
+            if unusable == "stale":
+                # The input moved on (a new version or plan), and the
+                # approved recompute is the honest next step.
+                task["failureKind"] = None
+                task["failureReason"] = None
+                task["state"] = "waiting_agent"
+                task["phase"] = "authoring"
+                task["authoringWorkerId"] = None
+                task["authoringStartedAt"] = None
+                task["authoringHeartbeatAt"] = None
+                self._append_event(
+                    task,
+                    "authoring_received_discarded",
+                    {"operationId": operation, "actual": int(actual), "why": "stale_input"},
+                )
+            else:
+                task["failureKind"] = "answer_rejected"
+                task["failureReason"] = (
+                    "the received answer cost is recorded from its receipt, but "
+                    f"its stage rejected the stored text: {rejection}. The same "
+                    "input will not be sent again automatically; decide how to "
+                    "continue."
+                )
+                task["state"] = "waiting_user"
+                task["phase"] = "authoring"
+                self._append_event(
+                    task,
+                    "authoring_received_rejected",
+                    {"operationId": operation, "actual": int(actual), "why": rejection},
+                )
+            self._save(task)
+            return self._summary(task)
+        # Nothing usable to apply: stay blocked, keep the receipt so the same
+        # input is never sent again, and say honestly what was recorded.
+        task["failureKind"] = "answer_not_applied"
+        task["failureReason"] = (
+            "the received answer cost is recorded from its receipt, but the "
+            "answer text is unavailable or its stage rejected it; the stage "
+            "stays blocked instead of asking or paying again"
+        )
+        task["state"] = "waiting_user"
+        task["phase"] = "authoring"
+        self._append_event(
+            task,
+            "authoring_payment_recorded",
+            {"operationId": operation, "actual": int(actual), "localSave": True},
+        )
+        self._save(task)
+        return self._summary(task)
+
+    def _apply_received_answer(
+        self, task: dict[str, Any], received: Mapping[str, Any]
+    ) -> None:
+        """Replay a stored answer through its own stage without a new send.
+
+        The stage keeps its own parsing, validation and checkpoint write, and
+        the application mark rides in that same write: a crash can never
+        leave a mark without its result or a result without its mark.
+        Called inside ``_task_write``.
+        """
+        from .content_authoring import (
+            PROMPT_VERSION,
+            AuthoringError,
+            AuthoringPipeline,
+            AuthoringSaveFailed,
+            stage_input_digest,
+        )
+
+        operation = str(received.get("operationId") or "")
+        transport = _ReceivedReplayTransport(
+            received,
+            lambda messages: stage_input_digest(PROMPT_VERSION, messages),
+        )
+        try:
+            pipeline = AuthoringPipeline(
+                self.project,
+                task,
+                transport=transport,
+                prompt_version=PROMPT_VERSION,
+                control=None,
+                budget=None,
+            )
+        except AuthoringError as exc:
+            raise TaskError(f"the received answer cannot be applied: {exc}") from exc
+        applications = pipeline.state.setdefault("receivedApplications", {})
+        mark = {
+            "operationId": operation,
+            "stage": received.get("stage"),
+            "inputDigest": received.get("inputDigest"),
+            "actual": received.get("actual"),
+            "appliedAt": _now(),
+        }
+        save = pipeline._save
+
+        def save_with_mark() -> None:
+            # Armed only once the stored answer reached its own stage.
+            if transport.replayed:
+                applications[operation] = mark
+                for stale in list(applications)[:-_RECEIVED_APPLICATION_LIMIT]:
+                    applications.pop(stale, None)
+            save()
+
+        pipeline._save = save_with_mark
+        try:
+            pipeline.run()
+        except _ReceivedReplayStop:
+            return
+        except AuthoringSaveFailed as exc:
+            # A transient local write failure is not a verdict on the answer:
+            # keep the receipt so the same stored text can be applied later.
+            raise _AnswerKept(f"the received answer was not applied: {exc}") from exc
+        except AuthoringError as exc:
+            raise TaskError(f"the received answer was not applied: {exc}") from exc
 
     def _finish_limited(self, task: dict[str, Any], reason: str) -> None:
         task["limitedReason"] = reason
@@ -1584,9 +2298,13 @@ class TaskWorker:
                     self._mark_unknown(task, started_attempt)
                     return
                 if state == "pausing" or task.get("requestedState") == "pause":
+                    if self._authoring_owner_live(task):
+                        return
                     self._ack_pause(task)
                     return
                 if state == "cancelling" or task.get("requestedState") == "cancel":
+                    if self._authoring_owner_live(task):
+                        return
                     self._ack_cancel(task)
                     return
                 if state == "queued":
@@ -1971,6 +2689,7 @@ class TaskWorker:
             AuthoringPaused,
             AuthoringPipeline,
             AuthoringSaveFailed,
+            AuthoringVersionMismatch,
         )
         from .content_llm import LLMError, OpenAIChatTransport
 
@@ -1997,12 +2716,16 @@ class TaskWorker:
             # never judged dead by the age of the whole article before the
             # first stage refreshes it.
             task["authoringHeartbeatAt"] = task["authoringStartedAt"]
+            # The open-operation marker belongs to the run that writes it;
+            # this run re-derives it from its own journal.
+            task["authoringOperation"] = None
             task["updatedAt"] = _now()
             task["jobRevision"] = int(task.get("jobRevision") or 0) + 1
             TaskService._append_event(task, "authoring_started", {})
             self._save(task)
         task_id = str(task.get("taskId") or "")
         plan = task.get("plan") or {}
+        journal = None
         try:
             from .content_llm import LLMProfile
 
@@ -2070,12 +2793,23 @@ class TaskWorker:
                         + (budget_error or "ledger unavailable"),
                     )
                     return
+                journal = _PaidOperationJournal(
+                    budget,
+                    _payment_receipt_path(self.kap_path, task_id),
+                    task_id=task_id,
+                    retry_of=str(
+                        (task.get("authoringRetry") or {}).get("retryOf") or ""
+                    ),
+                    retry_id=str(
+                        (task.get("authoringRetry") or {}).get("retryId") or ""
+                    ),
+                )
                 pipeline = AuthoringPipeline(
                     project,
                     task,
                     transport=transport,
                     control=lambda: self._authoring_control(task_id),
-                    budget=budget,
+                    budget=journal,
                 )
                 result = pipeline.run()
         except AuthoringPaused as exc:
@@ -2083,7 +2817,15 @@ class TaskWorker:
                 current = _read_json(path)
                 if not isinstance(current, dict):
                     return
+                # Only the live owner confirms a control, and never
+                # over a record another worker already finished.
+                if not self._owns_authoring_control(current):
+                    return
                 current["failureReason"] = str(exc)
+                # Keep the open paid call: resuming must not pay twice.
+                current["authoringOperation"] = (
+                    journal.unclosed() if journal is not None else None
+                )
                 current["updatedAt"] = _now()
                 if (
                     current.get("requestedState") == "cancel"
@@ -2102,8 +2844,13 @@ class TaskWorker:
                 current = _read_json(path)
                 if not isinstance(current, dict):
                     return
+                if not self._owns_authoring_control(current):
+                    return
                 current["failureReason"] = str(exc)
                 current["failureKind"] = "save_failed"
+                current["authoringOperation"] = (
+                    journal.unclosed() if journal is not None else None
+                )
                 current["phase"] = "authoring"
                 current["lease"] = None
                 current["updatedAt"] = _now()
@@ -2129,6 +2876,37 @@ class TaskWorker:
                 current["state"] = "waiting_user"
                 self._save(current)
             return
+        except AuthoringVersionMismatch as exc:
+            with _task_write(self.tasks_dir):
+                current = _read_json(path)
+                if not isinstance(current, dict):
+                    return
+                if not self._owns_authoring_control(current):
+                    return
+                # Nothing was sent: the report names the stages to recompute
+                # and the digest the user must approve in a new preview.
+                current["failureReason"] = str(exc)
+                current["failureKind"] = exc.kind
+                current["authoringVersionChange"] = {
+                    "digest": str(exc.report.get("digest") or ""),
+                    "requiresRecompute": list(exc.report.get("requiresRecompute") or []),
+                    "reusable": list(exc.report.get("reusable") or []),
+                    "reason": exc.reason,
+                    "promptVersion": exc.report.get("promptVersion"),
+                    "previousPromptVersion": exc.report.get("previousPromptVersion"),
+                }
+                current["phase"] = "authoring"
+                current["lease"] = None
+                current["updatedAt"] = _now()
+                current["jobRevision"] = int(current.get("jobRevision") or 0) + 1
+                TaskService._append_event(
+                    current, "authoring_version_change", current["authoringVersionChange"]
+                )
+                if self._ack_pending_control(current):
+                    return
+                current["state"] = "waiting_user"
+                self._save(current)
+            return
         except (
             AuthoringBlocked,
             AuthoringError,
@@ -2146,9 +2924,27 @@ class TaskWorker:
                 current = _read_json(path)
                 if not isinstance(current, dict):
                     return
+                if not self._owns_authoring_control(current):
+                    return
                 current["failureReason"] = str(exc)
                 current["failureKind"] = getattr(exc, "kind", None) or (
                     "budget_exhausted" if isinstance(exc, BudgetError) else None
+                )
+                payment = journal.failed_settlement if journal is not None else None
+                if payment is not None:
+                    # The answer arrived and the provider answered; only
+                    # the ledger write failed.  Keep the receipt so
+                    # local_save can record the same spend once.
+                    current["failureKind"] = "payment_save_failed"
+                    current["authoringPayment"] = payment
+                elif journal is not None and journal.failed_receipt:
+                    # Even the receipt is unwritable: the previous
+                    # reservation stays held, so the same stage cannot
+                    # be dispatched again for free.
+                    current["failureKind"] = "payment_save_failed"
+                    current["authoringPayment"] = None
+                current["authoringOperation"] = (
+                    journal.unclosed() if journal is not None else None
                 )
                 current["phase"] = "authoring"
                 current["lease"] = None
@@ -2168,21 +2964,31 @@ class TaskWorker:
             current = _read_json(path)
             if not isinstance(current, dict):
                 return
-            if (result.get("checks") or {}).get("result") != "passed":
+            if not self._owns_authoring_control(current):
+                return
+            verdict = str((result.get("checks") or {}).get("result") or "")
+            if verdict != "passed":
+                # П3: quality never leaves the task without a readable artifact,
+                # and never parks it in waiting_user.  The draft and its defect
+                # manifest are registered; the task simply stops here.
+                defects = (result.get("checks") or {}).get("defects") or []
+                current["failureKind"] = "quality_defects"
                 current["failureReason"] = (
-                    "self-check did not pass; review the registered artifacts"
+                    "self-check did not pass; the registered draft carries "
+                    f"{len(defects)} recorded defect(s)"
                 )
+                current["authoringDefects"] = defects
                 current["phase"] = "authoring"
                 current["lease"] = None
                 current["updatedAt"] = _now()
                 current["jobRevision"] = int(current.get("jobRevision") or 0) + 1
                 TaskService._append_event(
                     current,
-                    "authoring_blocked",
-                    {"reason": current["failureReason"]},
+                    "authoring_quality_defects",
+                    {"result": verdict, "defects": defects[:50]},
                 )
                 if not self._ack_pending_control(current):
-                    current["state"] = "waiting_user"
+                    current["state"] = "waiting_agent"
                     self._save(current)
                 return
             if current.get("state") == "running":
@@ -2236,7 +3042,34 @@ class TaskWorker:
             return False
         return expires > datetime.now(timezone.utc)
 
+    def _owns_authoring_control(self, task: Mapping[str, Any]) -> bool:
+        """Only the live owner confirms a control; a finished record is final.
+
+        The blocked HTTP answer returns to the worker that sent it, so that
+        worker -- not a second one that merely saw ``cancelling`` -- writes
+        the terminal state, exactly once.
+        """
+        if str(task.get("state") or "") in TERMINAL_STATES:
+            return False
+        owner = str(task.get("authoringWorkerId") or "")
+        return not owner or owner == self.worker_id
+
+    def _authoring_owner_live(self, task: Mapping[str, Any]) -> bool:
+        """A live authoring owner confirms its own control after its call.
+
+        A second worker that merely sees ``pausing``/``cancelling`` must not
+        acknowledge it: the owner still has a provider answer in flight and
+        writes the outcome itself.
+        """
+        owner = str(task.get("authoringWorkerId") or "")
+        if not owner or owner == self.worker_id:
+            return False
+        return not self._authoring_owner_expired(task)
+
     def _ack_pause(self, task: dict[str, Any]) -> None:
+        if str(task.get("state") or "") in TERMINAL_STATES:
+            # A pause never overwrites a finished record.
+            return
         task["state"] = "paused"
         task["phase"] = (
             "authoring" if task.get("phase") == "authoring" else "capture"

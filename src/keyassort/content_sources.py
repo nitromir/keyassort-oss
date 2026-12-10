@@ -379,7 +379,7 @@ class SourceStore:
         if not path.exists():
             raise SourceError("source body not found")
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_bytes().decode("utf-8")
         except OSError as exc:
             raise SourceError(f"cannot read source body: {exc}") from exc
         offset_value = max(0, int(offset))

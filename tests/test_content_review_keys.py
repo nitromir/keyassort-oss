@@ -1,0 +1,648 @@
+"""Разделы 6 и 7 ревью: контекст автора, ключи проверок, смена версии.
+
+Синтетика: без сети, без реальной базы, без Jina/LLM. Транспорт — FakeChatTransport.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from keyassort.content import ContentService
+from keyassort.content_artifacts import ArtifactService
+from keyassort.content_authoring import (
+    STAGE_VERSIONS,
+    AuthoringBlocked,
+    AuthoringPipeline,
+    AuthoringVersionMismatch,
+)
+from keyassort.content_llm import FakeChatTransport, LLMProfile
+from test_content_authoring import (
+    _capture,
+    _grouped,
+    _intent_response,
+    _outline,
+    _reading,
+    _section_body,
+    _selection,
+)
+from test_content_tasks import _page_with_candidates
+
+PUBLICATION = [f"s{number}" for number in range(1, 9)]
+WRITE_ORDER = ["s2", "s4", "s5", "s6", "s7", "s3", "s8", "s1"]
+PASSED = json.dumps({"result": "passed", "note": "checked", "issues": []})
+BLOCKED = json.dumps(
+    {
+        "result": "blocked",
+        "note": "checked",
+        "issues": [{"sectionId": "s4", "problem": "fix"}],
+    }
+)
+
+
+def _eight_sections(snapshot: dict) -> tuple[dict, dict[str, str]]:
+    outline = json.loads(_outline(snapshot))
+    template = outline["sections"][0]
+    outline["sections"] = [
+        {**template, "sectionId": sid, "heading": f"Heading {sid}"}
+        for sid in PUBLICATION
+    ]
+    outline["writeOrder"] = list(WRITE_ORDER)
+    key = template["keys"][0]
+    bodies = {
+        sid: (
+            f"{key} answers the reader's distinct question in {sid}. "
+            f"The section {sid} explains its evidence without inventing product claims. "
+            f"Its closing sentence remains specific to {sid}."
+        )
+        for sid in PUBLICATION
+    }
+    return outline, bodies
+
+
+def _auto_fixture(project, url: str):
+    page_id = _page_with_candidates(project, url)
+    task = _capture(project, page_id, "draft")
+    task["plan"] = {**task["plan"], "executionMode": "auto"}
+    snapshot = ContentService(project).latest_snapshot(page_id)
+    outline, bodies = _eight_sections(snapshot)
+    prefix = (
+        [_intent_response(snapshot)]
+        + [_reading()] * 5
+        + [json.dumps(outline), _grouped(snapshot, outline["queries"])]
+        + [_selection(sid) for sid in PUBLICATION]
+        + [json.dumps({"text": bodies[sid]}) for sid in WRITE_ORDER]
+    )
+    return page_id, task, outline, bodies, prefix
+
+
+def _stage(transport: FakeChatTransport, stage: str) -> list[str]:
+    return [
+        call[-1]["content"]
+        for call in transport.calls
+        if call[-1]["content"].startswith(f"Stage: {stage}\n")
+    ]
+
+
+def _counts(prompts: list[str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for prompt in prompts:
+        marker = "SECTION ID: "
+        start = prompt.index(marker) + len(marker)
+        sid = prompt[start : prompt.index("\n", start)]
+        counts[sid] = counts.get(sid, 0) + 1
+    return counts
+
+
+# --- 6.1 согласованный срез брифа -------------------------------------------
+
+
+def _brief_text() -> str:
+    return "\n".join(
+        [
+            "# H1",
+            "",
+            "## Page identity",
+            "",
+            "- Target URL: https://example.com/a",
+            "",
+            "## Answer-first and style rules",
+            "",
+            "- Never invent prices, first-hand experience, authors, photos or product claims.",
+            "",
+            "## Selected sources",
+            "",
+            "### src-1",
+            "",
+            "- URL: https://one.example/x",
+            "",
+            "## Sections",
+            "",
+            "### Heading s1",
+            "",
+            "- Section id: s1",
+            "- Keys: alpha",
+            "",
+            "### Heading s2",
+            "",
+            "- Section id: s2",
+            "- Keys: beta",
+            "",
+            "## Product boundaries",
+            "",
+            "- Excluded: payroll",
+            "",
+            "## Open questions",
+            "",
+            "- None recorded.",
+        ]
+    )
+
+
+def test_brief_slice_keeps_globals_and_only_the_current_section(project) -> None:
+    page_id = _page_with_candidates(project, "https://example.com/brief-slice")
+    task = _capture(project, page_id, "brief")
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    brief = _brief_text()
+
+    sliced = pipeline._brief_slice("Heading s1", brief)
+    assert "Never invent prices, first-hand experience" in sliced
+    assert "## Product boundaries" in sliced
+    assert "https://example.com/a" in sliced
+    assert "### Heading s1" in sliced
+    assert "- Section id: s1" in sliced
+    assert "### Heading s2" not in sliced
+    assert "## Selected sources" not in sliced
+
+    # Неясная область — полный бриф, а не догадка.
+    assert pipeline._brief_slice("Heading s9", brief) == brief
+    manual = brief.replace(
+        "## Open questions", "## Client requirement\n\n- keep X\n\n## Open questions"
+    )
+    assert pipeline._brief_slice("Heading s1", manual) == manual
+    assert "Client requirement" in pipeline._brief_slice("Heading s1", manual)
+
+
+def test_section_prompt_carries_the_slice_not_the_whole_brief(project) -> None:
+    page_id = _page_with_candidates(project, "https://example.com/section-slice")
+    task = _capture(project, page_id, "draft")
+    snapshot = ContentService(project).latest_snapshot(page_id)
+    outline = json.loads(_outline(snapshot))
+    template = outline["sections"][0]
+    outline["sections"] = [
+        {**template, "sectionId": sid, "heading": f"Heading {sid}"}
+        for sid in ("s1", "s2")
+    ]
+    outline["writeOrder"] = ["s1", "s2"]
+    bodies = {
+        sid: (
+            f"{template['keys'][0]} answers the reader's distinct question in {sid}. "
+            f"The section {sid} explains its evidence without inventing product claims."
+        )
+        for sid in ("s1", "s2")
+    }
+    responses = (
+        [_reading()] * 5
+        + [json.dumps(outline)]
+        + [json.dumps({"text": bodies[sid]}) for sid in ("s1", "s2")]
+    )
+    transport = FakeChatTransport(responses)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    pipeline.read_all()
+    pipeline.sections()
+    prompts = _stage(transport, "section")
+    assert len(prompts) == 2
+    for sid, prompt in zip(("s1", "s2"), prompts):
+        assert f"- Section id: {sid}" in prompt
+        other = "s2" if sid == "s1" else "s1"
+        assert f"- Section id: {other}" not in prompt
+        assert "Never invent prices" in prompt
+
+
+def test_measured_block_when_required_bodies_do_not_fit(project) -> None:
+    """Сначала убираются дубли фактуры, затем возвращается измеренный размер."""
+
+    class Sizing(FakeChatTransport):
+        def count_input_tokens(self, messages, *, max_output_tokens):
+            text = messages[-1]["content"]
+            too_big = "Reopened source fragments" in text or "FORCE_OVERFLOW" in text
+            return 40000 if too_big else 100
+
+    page_id = _page_with_candidates(project, "https://example.com/section-overflow")
+    task = _capture(project, page_id, "draft")
+    transport = Sizing([])
+    transport.profile = LLMProfile(
+        base_url="https://llm.example/v1",
+        model="model-1",
+        secret_ref="env:TEST_LLM_KEY",
+        max_output_tokens=900,
+        context_window_tokens=8000,
+    )
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    prompt = "Requirements. FORCE_OVERFLOW"
+    instruction = "Write the body."
+    with pytest.raises(AuthoringBlocked, match="input=40000"):
+        pipeline._bounded_section_text(
+            "section", instruction, lambda with_fragments: prompt, output=900
+        )
+    # Без дублей фактуры запрос помещается целиком.
+    reduced = pipeline._bounded_section_text(
+        "section",
+        instruction,
+        lambda with_fragments: prompt if with_fragments else "Requirements.",
+        output=900,
+    )
+    assert reduced == "Requirements."
+
+
+def test_second_repair_sees_the_first_accepted_repair(project) -> None:
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/repair-visibility"
+    )
+    repaired = {
+        "s4": bodies["s4"] + " The pricing detail is now attributed to its source.",
+        "s5": bodies["s5"] + " The comparison now names both plans.",
+    }
+    editor = json.dumps(
+        {
+            "result": "blocked",
+            "note": "reviewed",
+            "issues": [
+                {"sectionId": "s4", "problem": "attribute the price"},
+                {"sectionId": "s5", "problem": "name both plans"},
+            ],
+        }
+    )
+    responses = (
+        prefix
+        + [PASSED] * len(PUBLICATION)
+        + [editor]
+        + [json.dumps({"text": repaired["s4"]}), json.dumps({"text": repaired["s5"]})]
+        + [PASSED] * 4
+        + [PASSED]
+    )
+    transport = FakeChatTransport(responses)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    result = pipeline.run()
+    repairs = _stage(transport, "section_repair")
+    assert len(repairs) == 2
+    assert repaired["s4"] in repairs[1]
+    assert repaired["s5"] not in repairs[0]
+    assert result["checks"]["result"] == "passed"
+    assert pipeline.state["sections"]["s4"]["text"] == repaired["s4"]
+    assert pipeline.state["sections"]["s5"]["text"] == repaired["s5"]
+    assert repaired["s4"] in pipeline.state["draft"]
+
+
+# --- 6.2 два ключа и зависимости --------------------------------------------
+
+
+def test_fact_key_is_local_and_independent_section_is_not_rechecked(project) -> None:
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/fact-key-split"
+    )
+    repaired = bodies["s4"] + " The plan limitation is now attributed to its source."
+    blocked = json.dumps(
+        {
+            "result": "blocked",
+            "note": "checked",
+            "issues": [
+                {"sectionId": "s4", "problem": "Attribute the plan limitation."}
+            ],
+        }
+    )
+    responses = (
+        prefix
+        + [blocked if sid == "s4" else PASSED for sid in PUBLICATION[:4]]
+        + [json.dumps({"text": repaired})]
+        + [PASSED] * 6
+        + [PASSED]
+    )
+    transport = FakeChatTransport(responses)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    result = pipeline.run()
+    assert result["checks"]["result"] == "passed"
+    facts = _stage(transport, "fact_check")
+    counts = _counts(facts)
+    # Первый проход останавливается на s4; второй получает только работу.
+    assert counts["s1"] == 1
+    assert counts["s2"] == 1  # независимый: прежний принятый фактчек переиспользован
+    assert counts["s3"] == 2  # зависимый: сосед по структуре с изменённым s4
+    assert counts["s4"] == 2  # новое тело
+    for sid in PUBLICATION[4:]:
+        assert counts[sid] == 1  # результат ещё не получен — обязателен
+    assert len(facts) == 10
+    s2_prompts = [prompt for prompt in facts if "SECTION ID: s2\n" in prompt]
+    assert repaired not in s2_prompts[0]
+    s3_prompts = [prompt for prompt in facts if "SECTION ID: s3\n" in prompt]
+    assert repaired in s3_prompts[-1]
+
+
+def test_dependencies_follow_product_tariff_value_and_structure(project) -> None:
+    page_id = _page_with_candidates(project, "https://example.com/dependency-signals")
+    task = _capture(project, page_id, "draft")
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    publication = [
+        {
+            "sectionId": sid,
+            "heading": f"Heading {sid}",
+            "level": 2,
+            "evidenceIds": ["e1"],
+        }
+        for sid in ("s1", "s2", "s3", "s4", "s5", "s6")
+    ]
+    records = {
+        "s1": {"text": "The $9 price applies to the standard tier only."},
+        "s2": {"text": "Calendar keeps appointments in order for a solo barber."},
+        "s3": {"text": "Setmore Free is cheaper than the paid tier for one chair."},
+        "s4": {"text": "Setmore Free costs $9 and caps appointments at 50."},
+        "s5": {"text": "Cancellation rules are described in this part."},
+        "s6": {"text": "Booking steps for one barber stay in one calendar."},
+    }
+    changed = {"s4": "Setmore Free costs $9 and caps appointments at 200."}
+    previous = {"s4": "Setmore Free costs $9 and caps appointments at 50."}
+    result = pipeline._dependent_sections(
+        changed, previous, publication, records, checked={"s1", "s2", "s3", "s5", "s6"}
+    )
+    assert set(result["s1"]) == {"s4"}  # то же значение ($9), не сосед
+    assert set(result["s3"]) == {"s4"}  # тот же тариф и сравнение
+    assert set(result["s5"]) == {"s4"}  # структурная связь
+    assert "s2" not in result  # общий evidenceId сам по себе не зависимость
+    assert "s6" not in result
+
+    # Непроверенный раздел сверяется со всеми изменениями этой сборки.
+    fresh = pipeline._dependent_sections(
+        changed, previous, publication, records, checked={"s1"}
+    )
+    assert set(fresh["s2"]) == {"s4"}
+    assert set(fresh["s6"]) == {"s4"}
+
+
+def test_editor_needs_a_complete_fact_sweep(project) -> None:
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/editor-gate"
+    )
+    unaddressed = json.dumps(
+        {"result": "blocked", "note": "checked", "issues": ["unaddressed problem"]}
+    )
+    responses = prefix + [PASSED] * 4 + [unaddressed]
+    transport = FakeChatTransport(responses)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    result = pipeline.run()
+    assert result["checks"]["result"] == "blocked"
+    assert _stage(transport, "editor_review") == []
+    assert _stage(transport, "section_repair") == []
+    # Строковое замечание сохраняется для совместимости.
+    assert "unaddressed problem" in result["checks"]["issues"]
+    assert result["checks"]["repairable"] is False
+
+
+def test_local_block_accepts_obtained_results_and_closes_new_work(project) -> None:
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/local-block"
+    )
+    s2_blocked = json.dumps(
+        {
+            "result": "blocked",
+            "note": "checked",
+            "issues": [{"sectionId": "s2", "problem": "unsupported claim"}],
+        }
+    )
+    repaired = bodies["s2"] + " The claim now cites its source."
+    responses = (
+        prefix
+        + [PASSED, s2_blocked]
+        + [json.dumps({"text": repaired})]
+        + [PASSED] * 8
+        + [PASSED]
+    )
+    transport = FakeChatTransport(responses)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    result = pipeline.run()
+    facts = _stage(transport, "fact_check")
+    counts = _counts(facts)
+    assert counts["s2"] == 2
+    # Работа после локального отказа не открывалась: s5 ни разу не спрошен, пока
+    # s2 не исправлен; s1 и s3 перепроверены как соседи по структуре.
+    assert counts["s5"] == 1
+    assert counts["s1"] == 2
+    order = [_counts([prompt]) for prompt in facts]
+    assert order[0] == {"s1": 1}
+    assert order[1] == {"s2": 1}
+    assert order[2] == {"s1": 1}  # новый проход начинается после правки s2
+    assert "s3" not in order[1]
+    assert result["checks"]["result"] == "passed"
+
+
+# --- 6.4 редакционная проверка перед passed ---------------------------------
+
+
+def test_editorial_finding_keeps_sentence_and_evidence_address(project) -> None:
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/editor-address"
+    )
+    sentence = "CozyCal assigns appointments to the right master automatically."
+    editor = json.dumps(
+        {
+            "result": "blocked",
+            "note": "reviewed",
+            "issues": [
+                {
+                    "sectionId": "s3",
+                    "problem": "The product, condition and speaker do not match the evidence.",
+                    "sentence": sentence,
+                    "evidenceIds": ["e1"],
+                }
+            ],
+        }
+    )
+    responses = (
+        prefix
+        + [PASSED] * len(PUBLICATION)
+        + [editor]
+        + [json.dumps({"text": bodies["s3"]})]  # неизменное тело: правка невозможна
+    )
+    transport = FakeChatTransport(responses)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    result = pipeline.run()
+    checks = result["checks"]
+    assert checks["result"] == "blocked"
+    assert checks["repairable"] is False
+    finding = checks["findings"][0]
+    assert finding["sectionId"] == "s3"
+    assert finding["sentence"] == sentence
+    assert finding["evidenceIds"] == ["e1"]
+    assert any(issue.startswith("s3: ") for issue in checks["issues"])
+    assert len(_stage(transport, "editor_review")) == 1
+    prompt = _stage(transport, "editor_review")[0]
+    for criterion in ("product", "tariff", "conditions", "speaker", "date", "sentence"):
+        assert criterion in prompt
+    assert "Keys" in prompt  # подсказка покрытия, не доказательство
+
+
+def test_historical_claim_cases_are_judged_on_synthetic_analogs(project) -> None:
+    page_id = _page_with_candidates(project, "https://example.com/historic-cases")
+    task = _capture(project, page_id, "draft")
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    pipeline.state["outline"] = {
+        "sections": [
+            {"sectionId": "s3", "heading": "Plans", "level": 2, "keys": ["plans"]},
+            {"sectionId": "s7", "heading": "Assign", "level": 2, "keys": ["assign"]},
+        ]
+    }
+    pipeline.state["map"] = {"queries": [{"rowId": 1, "disposition": "section:s3"}]}
+
+    def issues(body: str) -> list[str]:
+        pipeline.state["sections"] = {"s3": {"text": body}, "s7": {"text": body}}
+        pipeline.state["draft"] = f"# H\n\n## Plans\n\n{body}\n"
+        return pipeline._draft_checks(pipeline.state["outline"])
+
+    # e27: чужой опыт, выданный за собственный.
+    experience = issues(
+        "We tested dozens of apps before writing this review of Zapier and its plans."
+    )
+    assert any("first-hand experience" in issue for issue in experience)
+    # e61: цена, которой нет ни в одном сохранённом теле.
+    price = issues("Square charges $29 per month for the standard plan.")
+    assert any("invented price" in issue for issue in price)
+    # s7: обещание от имени нашего продукта без собственного факта.
+    promise = issues(
+        "Our product can assign every booking to the right master automatically in plans."
+    )
+    assert any("product promise" in issue for issue in promise)
+    # e50/e59/e60 и лимит «200 или unlimited» — не выдумка сама по себе:
+    # решение принимает адресная редакционная проверка.
+    limits = issues(
+        "Setmore Free caps bookings at 200 and the paid plans remove this limit."
+    )
+    assert not any("invented" in issue for issue in limits)
+
+
+# --- 7 предсказуемая смена версии -------------------------------------------
+
+
+def _run_draft(project, url: str):
+    page_id = _page_with_candidates(project, url)
+    task = _capture(project, page_id, "draft")
+    snapshot = ContentService(project).latest_snapshot(page_id)
+    outline = json.loads(_outline(snapshot))
+    body = _section_body(snapshot)
+    responses = (
+        [_reading()] * 5
+        + [json.dumps(outline)]
+        + [json.dumps({"text": body})]
+        + [PASSED, PASSED]
+    )
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport(responses))
+    result = pipeline.run()
+    assert result["checks"]["result"] == "passed"
+    return page_id, task, pipeline
+
+
+def _rewrite(pipeline: AuthoringPipeline, **changes) -> dict:
+    state = json.loads(pipeline.path.read_text(encoding="utf-8"))
+    state.update(changes)
+    pipeline.path.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    return state
+
+
+def test_version_change_reports_stages_before_any_send(project) -> None:
+    page_id, task, pipeline = _run_draft(project, "https://example.com/version-block")
+    _rewrite(
+        pipeline,
+        promptVersion="content-authoring-6",
+        stageVersions={**STAGE_VERSIONS, "reading": "reading-0"},
+        rowUnits={"r1": {"unit": 1}},
+        rowDispositions=[{"rowId": 1, "disposition": "section:s1"}],
+        rowDispositionsBinding="old",
+        evidenceSelections={"s1": {"evidenceId": "e1"}},
+        readerIntent={"question": "old"},
+        outlinePlan={"h1": "old"},
+        pendingRepairs={"inputDigest": "x", "sections": {"s1": "old"}},
+        repairAttempt={"draftDigest": "x"},
+        terminalReview={"inputDigest": "x"},
+    )
+    resumed = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    with pytest.raises(AuthoringVersionMismatch) as info:
+        resumed.run()
+    assert resumed.transport.calls == []
+    report = info.value.report
+    assert report["readingCompatible"] is False
+    assert report["reusable"] == []
+    assert {"reading", "evidence", "ranking", "draft", "review"} <= set(
+        report["requiresRecompute"]
+    )
+    assert "reading" in str(info.value)
+    # Отказ не стирает данные: перечень этапов отдаётся до перечитывания.
+    assert resumed.state["checkpoints"]
+
+
+def test_compatible_reading_is_reused_and_derived_state_is_invalidated(project) -> None:
+    page_id, task, pipeline = _run_draft(project, "https://example.com/version-reuse")
+    edited_brief = (
+        "# Test article\n\n## Page identity\n\n- Manual client requirement: keep X\n"
+    )
+    ArtifactService(project).register(
+        page_id, "brief", "brief.md", edited_brief, task_id=task["taskId"]
+    )
+    _rewrite(
+        pipeline,
+        promptVersion="content-authoring-6",
+        stageVersions=dict(STAGE_VERSIONS),
+        rowUnits={"r1": {"unit": 1}},
+        rowDispositions=[{"rowId": 1, "disposition": "section:s1"}],
+        rowDispositionsBinding="old",
+        evidenceSelections={"s1": {"evidenceId": "e1"}},
+        readerIntent={"question": "old"},
+        outlinePlan={"h1": "old"},
+        pendingRepairs={"inputDigest": "x", "sections": {"s1": "old"}},
+        repairAttempt={"draftDigest": "x"},
+        terminalReview={"inputDigest": "x"},
+        selfCheck={"result": "passed"},
+    )
+    resumed = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    with pytest.raises(AuthoringVersionMismatch) as info:
+        resumed._ensure_version_compatibility()
+    report = info.value.report
+    assert report["readingCompatible"] is True
+    assert report["reusable"] == ["reading"]
+    assert report["requiresRecompute"] == ["ranking", "draft", "review"]
+    assert resumed.transport.calls == []
+    assert resumed.state["checkpoints"]  # до одобрения ничего не стёрто
+
+    approved = AuthoringPipeline(
+        project,
+        {**task, "plan": {**task["plan"], "versionApproval": report["digest"]}},
+        transport=FakeChatTransport([]),
+    )
+    done = approved._ensure_version_compatibility()
+    assert done["approved"] is True
+    assert approved.transport.calls == []
+    assert approved.state["checkpoints"]  # чтение переиспользовано
+    for key, empty in (
+        ("rowUnits", {}),
+        ("rowDispositions", []),
+        ("rowDispositionsBinding", None),
+        ("evidenceSelections", {}),
+        ("readerIntent", None),
+        ("outlinePlan", None),
+        ("pendingRepairs", None),
+        ("repairAttempt", None),
+        ("terminalReview", None),
+        ("selfCheck", None),
+        ("sections", {}),
+        ("draft", None),
+    ):
+        assert approved.state[key] == empty, key
+    # Ручная правка брифа и зарегистрированные версии сохраняются.
+    assert approved._registered_brief_view()["text"] == edited_brief
+
+
+def test_incompatible_reread_starts_only_after_approval(project) -> None:
+    page_id, task, pipeline = _run_draft(project, "https://example.com/version-approve")
+    _rewrite(
+        pipeline,
+        promptVersion="content-authoring-6",
+        stageVersions={**STAGE_VERSIONS, "ranking": "ranking-0"},
+    )
+    resumed = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    with pytest.raises(AuthoringVersionMismatch) as info:
+        resumed._ensure_version_compatibility()
+    report = info.value.report
+    assert report["readingCompatible"] is True
+    assert report["requiresRecompute"] == ["ranking", "draft", "review"]
+    assert resumed.transport.calls == []
+
+    approved = AuthoringPipeline(
+        project,
+        {**task, "plan": {**task["plan"], "versionApproval": report["digest"]}},
+        transport=FakeChatTransport([]),
+    )
+    done = approved._ensure_version_compatibility()
+    assert done["approved"] is True
+    assert approved.transport.calls == []
+    assert approved.state["rowUnits"] in (None, {})

@@ -258,7 +258,7 @@ def test_batch_runner_executes_pages_with_shared_budget(
     batch = service.start(
         preview["plan"], expected_plan_digest=preview["plan"]["planDigest"]
     )
-    transport = FakeChatTransport(_responses(project, page_id))
+    transport = FakeChatTransport(_responses(project, page_id, auto=True))
     worker = TaskWorker(
         project.path,
         provider=FakeReaderProvider(delay=0),
@@ -352,9 +352,9 @@ def test_local_failure_pauses_page_and_continues(
             "https://example.com/local-c",
         ],
     )
-    responses = _responses(project, pages[0])
+    responses = _responses(project, pages[0], auto=True)
     responses.append("not a json object")
-    responses.extend(_responses(project, pages[2]))
+    responses.extend(_responses(project, pages[2], auto=True))
     transport = FakeChatTransport(responses)
     worker = TaskWorker(
         project.path,
@@ -394,7 +394,7 @@ def test_global_provider_failure_stops_the_batch(
             "https://example.com/global-c",
         ],
     )
-    responses = _responses(project, pages[0])
+    responses = _responses(project, pages[0], auto=True)
     responses.append(LLMError("bad key", kind="auth", http_status=401))
     transport = FakeChatTransport(responses)
     worker = TaskWorker(

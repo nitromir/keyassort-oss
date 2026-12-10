@@ -7,6 +7,7 @@ import json
 import socket
 import urllib.error
 import urllib.request
+from dataclasses import replace
 
 import pytest
 
@@ -16,6 +17,8 @@ from keyassort.content_llm import (
     LLMProfile,
     LLMProfileError,
     OpenAIChatTransport,
+    fits_call,
+    input_budget,
     profile_digest,
     resolve_secret,
 )
@@ -31,6 +34,74 @@ def _profile(**overrides) -> LLMProfile:
     }
     values.update(overrides)
     return LLMProfile(**values).validate()
+
+
+def test_input_budget_uses_the_window_the_call_is_checked_against() -> None:
+    # A profile that declares more than the trusted ceiling must not widen the
+    # packing: 130 000 - 32 768 - reserve is 96 720, which the call itself
+    # refuses, and that is exactly how a packed evidence request blocked.
+    profile = _profile(context_window_tokens=130_000, max_output_tokens=32_768)
+    assert fits_call(profile, 96_720, 32_768) is False
+    assert input_budget(profile, 32_768) == 87_232
+    assert fits_call(profile, 87_232, 32_768) is True
+    assert fits_call(profile, 87_233, 32_768) is False
+
+
+@pytest.mark.parametrize("input_tokens, expected", [(119100, True), (119101, False)])
+def test_fits_call_enforces_120k_window(input_tokens: int, expected: bool) -> None:
+    assert fits_call(_profile(), input_tokens, 900) is expected
+
+
+@pytest.mark.parametrize(
+    "window, input_tokens, expected",
+    [
+        (200_000, 119_100, True),
+        (200_000, 119_101, False),
+        (4096, 3196, True),
+        (4096, 3197, False),
+    ],
+)
+def test_fits_call_respects_profile_window(
+    window: int, input_tokens: int, expected: bool
+) -> None:
+    assert fits_call(_profile(context_window_tokens=window), input_tokens, 900) is expected
+
+
+def test_fits_call_uses_default_for_zero_context() -> None:
+    profile = replace(_profile(), context_window_tokens=0)
+    assert fits_call(profile, 119_100, 900) is True
+    assert fits_call(profile, 119_101, 900) is False
+
+
+@pytest.mark.parametrize(
+    "bound, input_tokens, expected",
+    [
+        (1000, 1000, True),
+        (1000, 1001, False),
+        (0, 0, True),
+        (0, 1, False),
+        (-1, 0, False),
+    ],
+)
+def test_fits_call_respects_input_bound(bound: int, input_tokens: int, expected: bool) -> None:
+    assert fits_call(_profile(input_token_bound=bound), input_tokens, 900) is expected
+
+
+@pytest.mark.parametrize(
+    "input_tokens, output_tokens, expected",
+    [
+        (0, 1, True),
+        (-1, 1, False),
+        (0, 0, False),
+        (0, -1, False),
+        (0, 800, True),
+        (0, 801, False),
+    ],
+)
+def test_fits_call_requires_valid_token_counts(
+    input_tokens: int, output_tokens: int, expected: bool
+) -> None:
+    assert fits_call(_profile(max_output_tokens=800), input_tokens, output_tokens) is expected
 
 
 def test_endpoint_does_not_double_v1() -> None:
@@ -265,6 +336,43 @@ def test_provider_http_error_never_retains_the_secret(body: bytes) -> None:
     assert caught.value.kind == "auth"
     assert caught.value.http_status == 401
     assert _leaked(caught.value, _SENTINEL) is False
+
+
+@pytest.mark.parametrize(
+    "code, expected",
+    [(500, "transport"), (502, "transport"), (503, "transport"), (504, "transport")],
+)
+def test_transient_provider_failure_is_classified_as_retryable(
+    code: int, expected: str
+) -> None:
+    """A crashed model backend is retryable; its kind must say so."""
+
+    def opener(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, code, "boom", {}, io.BytesIO(b"{}")
+        )
+
+    with pytest.raises(LLMError) as caught:
+        OpenAIChatTransport(_profile(), secret=_SENTINEL, opener=opener).complete(
+            [{"role": "user", "content": "Hi"}]
+        )
+    assert caught.value.kind == expected
+    assert caught.value.retryable is True
+    assert caught.value.http_status == code
+
+
+def test_permanent_provider_failure_stays_unclassified() -> None:
+    def opener(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, 400, "bad request", {}, io.BytesIO(b"{}")
+        )
+
+    with pytest.raises(LLMError) as caught:
+        OpenAIChatTransport(_profile(), secret=_SENTINEL, opener=opener).complete(
+            [{"role": "user", "content": "Hi"}]
+        )
+    assert caught.value.kind == "provider_http"
+    assert caught.value.retryable is False
 
 
 def test_provider_connection_error_never_retains_the_secret() -> None:

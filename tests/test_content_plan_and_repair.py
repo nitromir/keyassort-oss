@@ -1,0 +1,140 @@
+"""A bad overview plan keeps its reading; two repairs share accepted text."""
+
+import json
+
+import pytest
+
+from keyassort.content import ContentService
+from keyassort.content_authoring import (
+    AuthoringBlocked,
+    AuthoringPipeline,
+    AuthoringResponseError,
+)
+from keyassort.content_llm import FakeChatTransport
+from test_content_authoring import _capture, _outline, _reading
+from test_content_plan_overview import _overview, _profile, _stages
+from test_content_tasks import _page_with_candidates
+
+
+@pytest.mark.parametrize("bad", [[], "a plan", 17])
+def test_an_unusable_overview_plan_keeps_the_paid_reading(project, bad) -> None:
+    page_id = _page_with_candidates(project, f"https://example.com/plan-shape-{bad is None}")
+    task = _capture(project, page_id, "brief")
+    snapshot = ContentService(project).latest_snapshot(page_id)
+    plan = json.loads(_outline(snapshot))
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    response = _overview(pipeline.source_ids)
+    response["plan"] = bad
+    transport = FakeChatTransport([json.dumps(response), json.dumps(plan)])
+    transport.profile = _profile()
+    pipeline.transport = transport
+
+    pipeline.read_all()
+    # The reading answer was paid for and stays on disk before the plan shape
+    # is judged, so the next stage reads from the checkpoint instead of again.
+    saved = journal = None
+    journal = pipeline.state
+    saved = journal.get("checkpoints") or {}
+    assert saved and all((saved[sid] or {}).get("complete") for sid in pipeline.source_ids)
+    assert journal["overviewPlanRejected"]
+    assert journal.get("overviewPlan") is None
+    assert _stages(transport) == ["Stage: reading_overview"]
+
+
+def test_a_second_unusable_plan_stops_before_any_assignment(project) -> None:
+    page_id = _page_with_candidates(project, "https://example.com/plan-shape-twice")
+    task = _capture(project, page_id, "brief")
+    task["plan"] = {**task["plan"], "executionMode": "auto"}
+    snapshot = ContentService(project).latest_snapshot(page_id)
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    response = _overview(pipeline.source_ids)
+    response["plan"] = []
+    transport = FakeChatTransport([json.dumps(response), json.dumps({"h1": ""})])
+    transport.profile = _profile()
+    pipeline.transport = transport
+    pipeline.read_all()
+    with pytest.raises(Exception):
+        pipeline.outline()
+    stages = _stages(transport)
+    assert stages.count("Stage: outline") == 1
+    assert not any(stage.startswith("Stage: dispose") for stage in stages)
+    assert not any(stage.startswith("Stage: select_evidence") for stage in stages)
+
+
+def _repair_setup(project, page_id: str):
+    task = _capture(project, page_id, "draft")
+    task["plan"] = {**task["plan"], "executionMode": "auto"}
+    snapshot = ContentService(project).latest_snapshot(page_id)
+    outline = json.loads(_outline(snapshot))
+    template = outline["sections"][0]
+    outline["sections"] = [
+        {**template, "sectionId": sid, "heading": f"Heading {sid}"} for sid in ("s4", "s8")
+    ]
+    outline["writeOrder"] = ["s4", "s8"]
+    return task, snapshot, outline
+
+
+def test_an_accepted_repair_is_visible_to_the_next_repair_after_restart(project) -> None:
+    page_id = _page_with_candidates(project, "https://example.com/repair-restart")
+    task, _snapshot, outline = _repair_setup(project, page_id)
+    first = AuthoringPipeline(
+        project, task, transport=FakeChatTransport([json.dumps({"text": "Accepted fixed s4 body."})])
+    )
+    first.state["outline"] = outline
+    first.state["sections"] = {
+        "s4": {"text": "Old s4 body.", "bindingDigest": "x"},
+        "s8": {"text": "Old s8 body.", "bindingDigest": "x"},
+    }
+    first._save()
+    first._repair_draft({"s4": ["fix the limit"]}, ["artifact"])
+    # A stop between accepting the repair and writing the records leaves the
+    # accepted text only in the pending repairs.
+    stopped = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    stopped.state["sections"]["s4"] = {"text": "Old s4 body.", "bindingDigest": "x"}
+    stopped.state["sections"]["s8"] = {"text": "Old s8 body.", "bindingDigest": "x"}
+    stopped.state["draft"] = "# Old\n\nOld s4 body.\n\nOld s8 body.\n"
+    stopped._save()
+
+    transport = FakeChatTransport([json.dumps({"text": "New s8 body."})])
+    restarted = AuthoringPipeline(project, task, transport=transport)
+    restarted._repair_draft({"s8": ["tighten the conclusion"]}, ["artifact"])
+    prompt = transport.calls[0][-1]["content"]
+    assert "Accepted fixed s4 body." in prompt
+    assert "Old s4 body." not in prompt
+
+def _finding_pipeline(project, page_id: str) -> tuple[AuthoringPipeline, list[dict]]:
+    task, _snapshot, outline = _repair_setup(project, page_id)
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    pipeline.state["outline"] = outline
+    records = {"s4": {"text": "The free plan allows unlimited appointments."}}
+    return pipeline, records
+
+
+def test_a_finding_must_quote_the_reviewed_section(project) -> None:
+    page_id = _page_with_candidates(project, "https://example.com/repair-finding")
+    pipeline, records = _finding_pipeline(project, page_id)
+    sections = [{"sectionId": "s4", "evidenceIds": ["e1"]}]
+    with pytest.raises(AuthoringResponseError, match="not in the reviewed section"):
+        pipeline._check_finding_scope(
+            {"sectionId": "s4", "problem": "limit", "sentence": "not in the body"},
+            sections, records, "s4",
+        )
+    # The real sentence of that section is accepted.
+    pipeline._check_finding_scope(
+        {"sectionId": "s4", "problem": "limit",
+         "sentence": "The free plan allows unlimited appointments.",
+         "evidenceIds": ["e1"]},
+        sections, records, "s4",
+    )
+
+
+def test_a_finding_cannot_cite_evidence_of_another_section(project) -> None:
+    page_id = _page_with_candidates(project, "https://example.com/repair-evidence")
+    pipeline, records = _finding_pipeline(project, page_id)
+    sections = [{"sectionId": "s4", "evidenceIds": ["e1"]},
+                {"sectionId": "s8", "evidenceIds": ["e2"]}]
+    with pytest.raises(AuthoringResponseError, match="outside this section"):
+        pipeline._check_finding_scope(
+            {"sectionId": "s4", "problem": "limit", "evidenceIds": ["e2"]},
+            sections, records, "s4",
+        )

@@ -96,7 +96,10 @@ def _wait(
     while time.monotonic() < deadline:
         task = service.get_task(task_id)
         if task["state"] in states:
-            return task
+            # waiting_agent is also the transient state of a claim: a task
+            # that a worker owns is not waiting for anyone.
+            if task["state"] != "waiting_agent" or not task.get("authoringWorkerId"):
+                return task
         time.sleep(0.05)
     task = service.get_task(task_id)
     raise AssertionError(f"task stayed {task['state']}, expected {states}")

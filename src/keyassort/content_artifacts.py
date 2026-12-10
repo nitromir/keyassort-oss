@@ -107,10 +107,14 @@ def validate_row_dispositions(
         if row is None:
             raise ValueError("outline query is not a snapshot result row")
         identity = _row_identity(row)
-        if int(item.get("phraseId") or 0) != identity[1]:
-            raise ValueError("outline query phraseId does not match its row")
-        if item.get("tabId") is not None and int(item.get("tabId") or 0) != identity[2]:
-            raise ValueError("outline query tabId does not match its row")
+        # A stated identity must agree with the snapshot; an absent one is read
+        # from the row itself, so an answer that only decides never fails here.
+        if item.get("phraseId") not in (None, ""):
+            if int(item.get("phraseId") or 0) != identity[1]:
+                raise ValueError("outline query phraseId does not match its row")
+        if item.get("tabId") not in (None, ""):
+            if int(item.get("tabId") or 0) != identity[2]:
+                raise ValueError("outline query tabId does not match its row")
         # KA-AUTO-05: a qualified identity is not enough; a query may not claim a
         # foreign namespace (tab/pane) that the snapshot row does not live in.
         # Every explicitly stated namespace field is checked, so a query cannot
@@ -280,9 +284,11 @@ class ArtifactService:
             "readiness": {
                 "brief": bool(latest["brief"] and latest["map"]),
                 "draft": bool(latest["draft"]),
-                "selfCheckPassed": check["current"] is not None,
+                # A refusal still ships its text, but it is not a completed
+                # goal: only a passing or defect-bearing check is.
+                "selfCheckPassed": check["state"] in ("passed", "defects"),
                 "goalCompleted": bool(
-                    check["current"] is not None
+                    check["state"] in ("passed", "defects")
                     and latest["brief"]
                     and latest["map"]
                     and (
@@ -427,6 +433,11 @@ class ArtifactService:
             "artifactVersionIds": (
                 parsed.get("artifactVersionIds") if isinstance(parsed, dict) else None
             ),
+            # The defect manifest travels with the receipt so an export can
+            # ship it beside the text instead of inventing it later.
+            "defects": (
+                parsed.get("defects") if isinstance(parsed, dict) else None
+            ),
         }
         # meta.json is the commit marker: content is durable before the receipt.
         _atomic_json(meta_path, meta)
@@ -545,10 +556,17 @@ class ArtifactService:
             for kind in expected
             if latest.get(kind)
         }
-        if check.get("result") != "passed":
+        verdict = str(check.get("result") or "")
+        if verdict not in ("passed", "passed_with_defects", "blocked"):
             return {"current": None, "state": "blocked", "version": check}
         if len(wanted) != len(expected) or ids != wanted:
+            # A check of other versions is stale: it never describes this text.
             return {"current": None, "state": "stale", "version": check}
+        if verdict == "passed_with_defects":
+            return {"current": check, "state": "defects", "version": check}
+        if verdict == "blocked":
+            # The text still ships; the refusal ships with it.
+            return {"current": check, "state": "blocked", "version": check}
         return {"current": check, "state": "passed", "version": check}
 
     def _meta(self, version_id: str) -> dict[str, Any]:
@@ -762,7 +780,7 @@ class ArtifactService:
                 )
             body_path = self.sources.root / source_id / "clean.md"
             try:
-                body = body_path.read_text(encoding="utf-8")
+                body = body_path.read_bytes().decode("utf-8")
             except OSError as exc:
                 raise ArtifactError("retained source body is unreadable") from exc
             for block in blocks:
@@ -871,15 +889,29 @@ class ArtifactService:
             raise ArtifactError("self-check.json belongs to another page")
         if payload.get("inputSnapshotId") != snapshot_id:
             raise ArtifactError("self-check.json belongs to another input snapshot")
-        if payload.get("result") not in ("passed", "blocked"):
-            raise ArtifactError("self-check.json result must be passed or blocked")
+        if payload.get("result") not in ("passed", "passed_with_defects", "blocked"):
+            raise ArtifactError(
+                "self-check.json result must be passed, passed_with_defects or blocked"
+            )
         ids = payload.get("artifactVersionIds")
         if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
             raise ArtifactError("self-check.json artifactVersionIds must be a list")
         if not _clean_text(payload.get("note")):
             raise ArtifactError("self-check.json needs a note")
         expected_kinds = ["brief", "map"]
-        if task.get("goal") == "draft":
+        referenced = set(ids or [])
+        draft_now = [
+            item
+            for item in self._versions(
+                str(page["pageId"]), snapshot_id, str(task.get("taskId") or "")
+            )["draft"]
+        ]
+        text_ships = any(item["artifactVersionId"] in referenced for item in draft_now)
+        if task.get("goal") == "draft" and (
+            payload.get("result") != "blocked" or text_ships
+        ):
+            # A refusal with no readable body ships the materials and its
+            # reason; it must not pretend a draft exists.
             expected_kinds.append("draft")
         versions = self._versions(
             str(page["pageId"]), snapshot_id, str(task.get("taskId") or "")

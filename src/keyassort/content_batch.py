@@ -232,6 +232,11 @@ class TokenLedger:
         entry = self.entries.get(operation_id)
         if entry is None:
             raise BatchError("unknown token operation")
+        if entry["state"] == "settled" and not unknown and actual is not None:
+            # A retained receipt may be applied twice after a failed write;
+            # the same operation with the same spend is one charge, not two.
+            if int(actual) == int(entry.get("actual") or 0):
+                return entry
         if entry["state"] not in ("reserved", "unknown"):
             raise BatchError("token operation is already settled")
         if unknown or actual is None:

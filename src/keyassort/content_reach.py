@@ -17,6 +17,14 @@ from .content_sources import SourceError
 
 __all__ = ["ReachStage"]
 
+# Служебные слова в запросе только мешают поиску.
+_STOP = frozenset(
+    {
+        "для", "или", "и", "в", "на", "с", "по", "к", "от", "до", "за",
+        "the", "a", "an", "for", "of", "and", "or", "to", "in", "with",
+    }
+)
+
 
 class ReachStage:
     """Поиск по разрывам, захват новых страниц и слияние улик с origin reach."""
@@ -32,19 +40,28 @@ class ReachStage:
             name
             for name in self._known_products()
             if isinstance(name, str) and name.strip()
-        ][:2]
+        ][:1]
         queries: list[str] = []
         for section in payload.get("sections") or []:
             keys = [
                 str(key).strip()
                 for key in section.get("keys") or []
-                if str(key).strip()
+                if str(key).strip() and str(key).strip().lower() not in _STOP
             ]
-            if not keys:
-                continue
-            # Голодная секция важнее: её ключи и есть разрыв темы.
-            parts = keys[:3] if not section.get("evidenceIds") else keys[:2]
-            query = " ".join(parts + [name for name in entities if name not in parts])
+            # Ключи секции идут парами: длинный хвост склеивается в мусор
+            # («crm таблица для amoCRM») и поиск тонет в страницах вендора.
+            words: list[str] = []
+            for key in keys[:2]:
+                words.extend(key.split())
+            seen: set[str] = set()
+            unique = [
+                word
+                for word in words
+                if word.lower() not in _STOP
+                and word.lower() not in seen
+                and seen.add(word.lower()) is None
+            ]
+            query = " ".join(unique[:4] + [name for name in entities if name not in unique])
             query = query.strip()
             if query and query not in queries:
                 queries.append(query)

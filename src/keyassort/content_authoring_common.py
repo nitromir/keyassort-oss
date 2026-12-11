@@ -838,6 +838,10 @@ STOPWORDS = frozenset(
     " most other some such only own same than also about into over under"
     " again once during before after above below up down out off".split()
 )
+RETRIEVE_CHUNKS_MAX = 3  # чанков на секцию
+RETRIEVE_CHARS = 4000  # символов чанков на секцию
+RETRIEVE_WINDOW = 800  # окно вокруг найденного слова, символы
+RETRIEVE_LINE_RE = re.compile(r"^\s*RETRIEVE:\s*(.+?)\s*$", re.MULTILINE)
 SOURCE_FEED_CHARS = 60000  # тела источников в писательском брифе, ~15K токенов
 
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\(\s*([^)\s]+)")

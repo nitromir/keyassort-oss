@@ -43,6 +43,7 @@ from .content_authoring_common import (  # noqa: F401
     AuthoringResponseError,
     AuthoringVersionMismatch,
     REFUSAL_RULE_CODES,
+    RETRIEVE_LINE_RE,
     CHUNK_CHARS,
     CORPUS_PRODUCTS,
     READING_FREE_FIELDS,
@@ -317,7 +318,8 @@ def _selection_evidence(item: Mapping[str, Any]) -> bool:
 
 
 def _json_object(text: str, stage: str) -> dict[str, Any]:
-    value = str(text or "").strip()
+    # text-quality 4.3: писатель вправе попросить чанки строкой RETRIEVE до JSON.
+    value = RETRIEVE_LINE_RE.sub("", str(text or "")).strip()
     if value.startswith("```"):
         value = value.strip("`")
         if value.startswith("json"):
@@ -960,6 +962,9 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
                 self.budget.settle(operation, result.total_tokens)
         if result.finish_reason == "length":
             raise AuthoringResponseError(f"{stage}: LLM response was truncated")
+        # text-quality 4.3: сырой ответ нужен вызывающему — строки RETRIEVE
+        # снимает парсер, запросы писателя иначе потеряются.
+        self._last_response_text = result.text
         return _json_object(result.text, stage)
 
     def reader_intent(self) -> dict[str, Any]:

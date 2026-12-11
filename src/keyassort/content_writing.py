@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from .content import ContentError
 from .content_page_rules import page_rules_text
+from .content_review import _lemma
 from .content_llm import fits_call
 from typing import Any
 import json
@@ -22,6 +23,10 @@ from .content_authoring_common import (
     BRIEF_OPTIONAL_BLOCKS,
     BRIEF_SECTION_BLOCK,
     FRAGMENT_CHARS,
+    RETRIEVE_CHARS,
+    RETRIEVE_CHUNKS_MAX,
+    RETRIEVE_LINE_RE,
+    RETRIEVE_WINDOW,
     SOURCE_FEED_CHARS,
     SECTION_ATTEMPTS,
     _HEADING_LINE_RE,
@@ -276,6 +281,45 @@ class WritingStage:
                 body = body[:share].rstrip() + "\n...[truncated]"
             result.append((title, url, body))
         return result
+
+    def _bodies_are_truncated(self) -> bool:
+        """Есть ли в брифе усечённые тела: только тогда писатель зовёт ретрив."""
+        return any(
+            body.rstrip().endswith("...[truncated]")
+            for _title, _url, body in self._source_bodies_in_budget()
+        )
+
+    def _retrieved_chunks(self, queries: list[str]) -> str:
+        """Чанки полных тел по словам запроса, с провенансом [title, offset]."""
+        words = {
+            _lemma(word)
+            for query in queries
+            for word in re.findall(r"[^\W\d_]{3,}", str(query).lower())
+        }
+        if not words:
+            return ""
+        chunks: list[str] = []
+        spent = 0
+        for source_id in self.source_ids:
+            meta = self._source_meta(source_id)
+            title = str(meta.get("title") or "untitled")
+            body = self._body(source_id)
+            tokens = [
+                (match.start(), _lemma(match.group(0)))
+                for match in re.finditer(r"[^\W\d_]{3,}", body.lower())
+            ]
+            for offset, lemma in tokens:
+                if lemma not in words:
+                    continue
+                start = max(0, offset - RETRIEVE_WINDOW)
+                chunk = body[start : offset + RETRIEVE_WINDOW].strip()
+                if not chunk or spent + len(chunk) > RETRIEVE_CHARS:
+                    continue
+                chunks.append(f"[{title}, {start}]\n{chunk}")
+                spent += len(chunk)
+                if len(chunks) >= RETRIEVE_CHUNKS_MAX:
+                    return "\n\n".join(chunks)
+        return "\n\n".join(chunks)
 
     def _allowed_links(self) -> set[str]:
         plan = self.task.get("plan") or {}
@@ -558,6 +602,7 @@ class WritingStage:
                     ),
                 ]
             )
+            truncated_bodies = self._bodies_are_truncated()
             instruction = (
                 "Write only the markdown body of this one section. Lead with the "
                 "direct answer and cover the keys naturally. Include at least one "
@@ -570,6 +615,13 @@ class WritingStage:
                 "product facts, prices, links or first-hand experience. Return "
                 '{"text":"markdown body"}.'
             )
+            # text-quality 4.3: усечённые тела — писатель может догрести чанки.
+            if truncated_bodies:
+                instruction += (
+                    " If you need facts not present in the truncated bodies, add "
+                    f"lines `RETRIEVE: <query>` (at most {RETRIEVE_CHUNKS_MAX}) "
+                    "before the JSON."
+                )
             # Модель рассуждает вслух: телу раздела нужен запас и на это.
             budget = max(8192, target_words * 3)
 
@@ -581,9 +633,12 @@ class WritingStage:
                     text = text.replace("Reopened source fragments:\n" + reopened, "")
                 if level >= 2:
                     text = text.replace(assigned_block, assigned_short)
+                if retrieved_block:
+                    text += "\n\nRETRIEVED CHUNKS:\n" + retrieved_block
                 return text
 
             limited = self._output_limit(budget, "section")
+            retrieved_block = ""
             for attempt in range(SECTION_ATTEMPTS):
                 attempt_instruction = (
                     instruction
@@ -607,6 +662,28 @@ class WritingStage:
                     # instead of discarding every accepted section before it.
                     if "truncated" not in str(exc) or attempt + 1 >= SECTION_ATTEMPTS:
                         raise
+            # text-quality 4.3: писатель попросил чанки — один повтор с ними.
+            queries = RETRIEVE_LINE_RE.findall(self._last_response_text or "")[
+                :RETRIEVE_CHUNKS_MAX
+            ]
+            if queries and not retrieved_block:
+                retrieved_block = self._retrieved_chunks(queries)
+                metrics = self.state.setdefault("runMetrics", {}).setdefault(
+                    "retriev", {"queries": 0, "chunks": 0}
+                )
+                metrics["queries"] = int(metrics.get("queries") or 0) + len(queries)
+                metrics["chunks"] = int(metrics.get("chunks") or 0) + (
+                    retrieved_block.count("]\n") if retrieved_block else 0
+                )
+                if retrieved_block:
+                    payload = self._call(
+                        "section",
+                        instruction,
+                        self._bounded_section_text(
+                            "section", instruction, build, output=limited
+                        ),
+                        max_output_tokens=limited,
+                    )
             text = self._body_without_heading(
                 section, str(payload.get("text") or "").strip()
             )

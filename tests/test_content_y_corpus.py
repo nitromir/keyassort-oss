@@ -13,6 +13,7 @@ from keyassort.content_authoring import (
     AuthoringResponseError,
     _source_identity,
 )
+from keyassort.content_corpus import CorpusStage
 from keyassort.content_llm import FakeChatTransport
 from keyassort.content_sources import SourceStore
 from test_content_authoring import _capture, _grouped, _outline, _reading, _selection
@@ -495,6 +496,25 @@ def test_substituted_speaker_is_refused(project) -> None:
     with pytest.raises(AuthoringResponseError, match="empty-support"):
         pipeline.outline()
     assert pipeline.state["evidence"] == before
+
+
+def test_registered_quote_keeps_the_condition_it_was_verified_with() -> None:
+    """Та же цитата с тем же условием ссылается на запись реестра, с другим — отказ."""
+    record = {
+        "product": "Calendly",
+        "conditions": "Premium",
+        "tariff": "Calendly Pricing",
+        "speaker": "EmailTooltester",
+    }
+    CorpusStage._same_attribution(record, "Calendly", "Premium", "EmailTooltester")
+    with pytest.raises(AuthoringResponseError, match="tariff attribution differs"):
+        CorpusStage._same_attribution(record, "Calendly", "Pro", "EmailTooltester")
+    with pytest.raises(AuthoringResponseError, match="product attribution differs"):
+        CorpusStage._same_attribution(record, "Acuity", "Premium", "EmailTooltester")
+    # Запись без условия сверяется с заголовком карточки, как и раньше.
+    CorpusStage._same_attribution(
+        {"product": "Calendly", "heading": "Get Pro"}, "Calendly", "Pro", ""
+    )
 
 
 def test_known_refusals_are_recalled_into_the_selection_prompt(project) -> None:

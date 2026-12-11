@@ -1471,6 +1471,21 @@ def test_after_recall_counts_a_repeat_inside_one_run(project) -> None:
     assert record["count"] == 2 and record["afterRecall"] == 1
 
 
+def test_attribution_refusal_is_classified_and_recalled(project: KapProject) -> None:
+    """Отказ атрибуции — известный код: счётчик растёт, recall включается."""
+    page_id = _page_with_candidates(project, "https://example.com/after-recall-attribution")
+    task = _capture(project, page_id, "brief")
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    pipeline._record_failure_rule(
+        "select_evidence",
+        "select_evidence: tariff attribution differs from the registered evidence",
+    )
+    rules = pipeline._failure_rules["rules"]["select_evidence"]
+    assert rules["attribution-differs"]["count"] == 1
+    assert "attribution-differs" in pipeline._failure_recall("select_evidence")
+    assert (pipeline.root / "failure-rules.json").exists()
+
+
 def test_recall_decays_after_clean_passes_and_returns_on_refusal(project) -> None:
     """Правило живёт в recall, только пока отказ повторяется."""
     page_id = _page_with_candidates(project, "https://example.com/failure-rules-decay")

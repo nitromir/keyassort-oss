@@ -117,6 +117,13 @@ REFUSAL_RULE_CODES = (
         "return only claims you can support with existing evidenceIds or "
         "verifiable newEvidence; omit every claim you cannot support",
     ),
+    (
+        "attribution-differs",
+        "attribution differs from the registered evidence",
+        "a quote that is already registered keeps the product, tariff and "
+        "speaker it was verified with: cite its evidenceId instead of "
+        "registering the same address again with another attribution",
+    ),
 )
 
 

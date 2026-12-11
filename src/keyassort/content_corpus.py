@@ -947,10 +947,12 @@ class CorpusStage:
             if not value:
                 continue
             if field == "tariff":
-                # A condition resolves against the tariff label exactly as
-                # admission resolves it against the card's own heading.
-                label = str(record.get("tariff") or record.get("heading") or "")
-                if _resolves_in_card(value, label):
+                # The condition a quote was verified with is the registered
+                # one; the card labels stay the fallback of an unconditional entry.
+                if any(
+                    _resolves_in_card(value, str(record.get(key) or ""))
+                    for key in ("conditions", "tariff", "heading")
+                ):
                     continue
             elif str(record.get(field) or "").strip().casefold() == (
                 value.strip().casefold()

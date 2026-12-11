@@ -428,8 +428,8 @@ def _spam_word(outline: dict) -> str:
     return max(re.findall(r"[a-z]{4,}", key.lower()), key=len)
 
 
-def test_keyword_density_merges_word_forms_by_language() -> None:
-    """Формы слова сливаются усечением окончаний; язык задан явно."""
+def test_keyword_density_merges_word_forms_by_script() -> None:
+    """Формы слова сливаются усечением окончаний — по письму самого слова."""
     draft = "booking bookings business businesses calendar calendars free"
     bodies = ["booking businesses calendar free word"]
     stats = _keyword_density(draft, bodies, ["bookings business calendar"])
@@ -440,7 +440,6 @@ def test_keyword_density_merges_word_forms_by_language() -> None:
         "календаря календари календарь",
         ["календарь"],
         ["календари"],
-        language="ru",
     )
     assert list(ru) == ["календар"] and ru["календар"]["count"] == 3
 

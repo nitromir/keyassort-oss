@@ -62,18 +62,23 @@ _CYRILLIC_ENDINGS = (
 )
 
 
-def _lemma(word: str, language: str) -> str:
+_CYRILLIC_SCRIPT_RE = re.compile(r"[а-яё]")
+
+
+def _lemma(word: str) -> str:
     """Нормальная форма для счёта плотности: усечение окончаний без словаря.
 
-    Морфологическая точность не нужна: статья, источники и запросы считаются
-    одним и тем же правилом, сходимость форм важнее правильности основы.
+    Письмо слова выбирает список окончаний: кириллица — падежные, латиница —
+    множественное и глагольные. Морфологическая точность не нужна: статья,
+    источники и запросы считаются одним правилом, сходимость форм важнее
+    правильности основы; язык страницы не требуется, покрываются любые языки
+    этих двух письменностей.
     shortcut: грубые списки окончаний, живой прогон покажет, что уточнить.
     """
-    endings, keep = (
-        (_CYRILLIC_ENDINGS, 3)
-        if language.lower().startswith("ru")
-        else (_LATIN_ENDINGS, 4)
-    )
+    if _CYRILLIC_SCRIPT_RE.search(word):
+        endings, keep = _CYRILLIC_ENDINGS, 3
+    else:
+        endings, keep = _LATIN_ENDINGS, 4
     while len(word) > keep:
         ending = next((e for e in endings if word.endswith(e)), None)
         if ending is None or len(word) - len(ending) < keep:
@@ -82,22 +87,22 @@ def _lemma(word: str, language: str) -> str:
     return word
 
 
-def _word_tokens(text: str, language: str = "") -> list[str]:
-    return [_lemma(word, language) for word in re.findall(r"[^\W\d_]+", text.lower())]
+def _word_tokens(text: str) -> list[str]:
+    return [_lemma(word) for word in re.findall(r"[^\W\d_]+", text.lower())]
 
 
 def _keyword_density(
-    draft: str, bodies: list[str], phrases: list[str], language: str = ""
+    draft: str, bodies: list[str], phrases: list[str]
 ) -> dict[str, dict[str, Any]]:
     """Плотность монослов запроса (на 1000 слов) против медианы источников."""
     words = {
-        _lemma(word, language)
+        _lemma(word)
         for phrase in phrases
         for word in re.findall(r"[^\W\d_]{4,}", str(phrase).lower())
     }
-    article_tokens = _word_tokens(draft, language)
+    article_tokens = _word_tokens(draft)
     total = max(1, len(article_tokens))
-    source_tokens = [_word_tokens(body, language) for body in bodies]
+    source_tokens = [_word_tokens(body) for body in bodies]
     stats: dict[str, dict[str, Any]] = {}
     for word in words:
         count = article_tokens.count(word)
@@ -1021,22 +1026,16 @@ class ReviewStage:
             for row in self.snapshot.get("rows") or []
         ]
         bodies = [self._body(source_id) for source_id in self.source_ids]
-        language = str(self.page.get("language") or "")
-        overload = _density_overload(
-            _keyword_density(draft, bodies, phrases, language)
-        )
+        overload = _density_overload(_keyword_density(draft, bodies, phrases))
         self.state.setdefault("runMetrics", {})["density"] = overload
         findings: list[dict[str, Any]] = []
         for word, entry in sorted(overload.items(), key=lambda kv: -kv[1]["count"]):
             counts = {
                 str(section["sectionId"]): (
                     _word_tokens(
-                        str((records.get(section["sectionId"]) or {}).get("text") or ""),
-                        language,
+                        str((records.get(section["sectionId"]) or {}).get("text") or "")
                     ).count(word)
-                    + _word_tokens(
-                        str(section.get("heading") or ""), language
-                    ).count(word)
+                    + _word_tokens(str(section.get("heading") or "")).count(word)
                 )
                 for section in sections
             }

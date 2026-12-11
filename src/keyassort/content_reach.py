@@ -21,22 +21,32 @@ class ReachStage:
     """Поиск по разрывам, захват новых страниц и слияние улик с origin reach."""
 
     def _reach_queries(self, payload: Mapping[str, Any]) -> list[str]:
-        """Запросы из разрывов и ключей секций, без вызова модели."""
+        """Запросы из ключей голодных секций, без вызова модели.
+
+        Текст gaps — это предложения для ревьюера, а не поисковые запросы:
+        поиск по ним возвращает пусто. Запрос собирается из ключей секции
+        и названий сущностей корпуса.
+        """
+        entities = [
+            name
+            for name in self._known_products()
+            if isinstance(name, str) and name.strip()
+        ][:2]
         queries: list[str] = []
-        for selection in payload.get("evidenceSelections") or []:
-            for gap in selection.get("gaps") or []:
-                text = str(gap).strip()
-                if text and text not in queries:
-                    queries.append(text)
         for section in payload.get("sections") or []:
-            if section.get("evidenceIds"):
+            keys = [
+                str(key).strip()
+                for key in section.get("keys") or []
+                if str(key).strip()
+            ]
+            if not keys:
                 continue
-            keys = [str(key).strip() for key in section.get("keys") or []]
-            keys = [key for key in keys if key]
-            if keys:
-                text = " ".join(keys[:3])
-                if text not in queries:
-                    queries.append(text)
+            # Голодная секция важнее: её ключи и есть разрыв темы.
+            parts = keys[:3] if not section.get("evidenceIds") else keys[:2]
+            query = " ".join(parts + [name for name in entities if name not in parts])
+            query = query.strip()
+            if query and query not in queries:
+                queries.append(query)
         return queries[:REACH_CALLS]
 
     def _reach_urls(self, queries: list[str]) -> list[str]:
@@ -58,9 +68,14 @@ class ReachStage:
             use_proxy=False,
         )
         errors: list[tuple[str, Exception]] = []
-        found = collector.collect_serp(
-            queries, "google", REACH_PAGES, errors=errors
-        )
+        try:
+            found = collector.collect_serp(
+                queries, "google", REACH_PAGES, errors=errors
+            )
+        except Exception:
+            # Поиск недоступен — это отказ reach, а не падение прогона:
+            # секции без улик уйдут под срез правилом 3.1.
+            return []
         urls: list[str] = []
         known = self._known_urls()
         for values in found.values():

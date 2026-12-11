@@ -49,10 +49,12 @@ def _hungry_payload():
     }
 
 
-def test_queries_come_from_gaps_and_keys_without_a_model_call(project) -> None:
+def test_queries_come_from_keys_without_a_model_call(project) -> None:
     pipeline = _pipeline(project)
+    pipeline._known_products = lambda: ["FakeApp"]
     queries = pipeline._reach_queries(_hungry_payload())
-    assert queries == ["no pricing facts", "pricing plans"]
+    # Запрос — ключи секции плюс сущности корпуса, а не текст gap.
+    assert queries == ["pricing plans FakeApp"]
     # Ни одного вызова модели: запросы формулируются детерминированно.
     assert len(pipeline.transport.calls) == 5
 
@@ -82,7 +84,7 @@ def test_reach_merges_evidence_with_origin_reach(project, monkeypatch) -> None:
     ]
     assert added and all(item["origin"] == "reach" for item in added)
     metrics = pipeline.state["runMetrics"]["reach"]
-    assert metrics["queries"] == 2
+    assert metrics["queries"] == 1
     assert metrics["pages"] == 1
     assert metrics["evidence"] == 1
 
@@ -102,7 +104,7 @@ def test_an_empty_search_leaves_the_section_for_the_cut(project, monkeypatch) ->
 def test_the_budget_is_not_exceeded(project, monkeypatch) -> None:
     pipeline = _pipeline(project)
     payload = _hungry_payload()
-    payload["evidenceSelections"][0]["gaps"] = [f"gap {index}" for index in range(20)]
+    payload["sections"][0]["keys"] = [f"key{index}" for index in range(20)]
     queries = pipeline._reach_queries(payload)
     assert len(queries) <= 6
 
@@ -158,5 +160,5 @@ def test_the_board_carries_a_reach_line(project, monkeypatch) -> None:
     report = json.loads(
         (pipeline.root / "run-report.json").read_text(encoding="utf-8")
     )
-    assert report["reach"]["queries"] == 2
+    assert report["reach"]["queries"] == 1
     assert "Reach:" in (pipeline.root / "run-report.md").read_text(encoding="utf-8")

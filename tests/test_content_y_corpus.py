@@ -518,7 +518,11 @@ def test_registered_quote_keeps_the_condition_it_was_verified_with() -> None:
     # Условие записи — не всегда название тарифа («no credit card required»):
     # заголовок карточки остаётся запасным и при заполненном условии.
     CorpusStage._same_attribution(
-        {"conditions": "no credit card required", "heading": "Free scheduling software"},
+        {
+            "product": "Cal.com",
+            "conditions": "no credit card required",
+            "heading": "Free scheduling software",
+        },
         "Cal.com",
         "Free",
         "",

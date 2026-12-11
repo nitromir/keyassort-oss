@@ -11,6 +11,7 @@ import pytest
 
 from keyassort.content import ContentService
 from keyassort.content_artifacts import ArtifactService
+from keyassort.content_authoring_common import VERSION_DERIVED_DEFAULTS
 from keyassort.content_authoring import (
     STAGE_VERSIONS,
     AuthoringBlocked,
@@ -659,6 +660,24 @@ def test_compatible_reading_is_reused_and_derived_state_is_invalidated(project) 
         assert approved.state[key] == empty, key
     # Ручная правка брифа и зарегистрированные версии сохраняются.
     assert approved._registered_brief_view()["text"] == edited_brief
+
+
+def test_version_reset_gives_each_pipeline_its_own_derived_state(project) -> None:
+    page_id, task, pipeline = _run_draft(project, "https://example.com/version-own-state")
+    _rewrite(pipeline, promptVersion="content-authoring-6")
+    resumed = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    with pytest.raises(AuthoringVersionMismatch) as info:
+        resumed._ensure_version_compatibility()
+    approved = AuthoringPipeline(
+        project,
+        {**task, "plan": {**task["plan"], "versionApproval": info.value.report["digest"]}},
+        transport=FakeChatTransport([]),
+    )
+    approved._ensure_version_compatibility()
+    # Кэш выборок пишет в state["evidenceSelections"] на месте: константа модуля
+    # не должна копить выборки чужих задач и отдавать их следующим сбросам.
+    approved.state["evidenceSelections"]["s1"] = {"inputDigest": "x"}
+    assert VERSION_DERIVED_DEFAULTS["evidenceSelections"] == {}
 
 
 def test_incompatible_reread_starts_only_after_approval(project) -> None:

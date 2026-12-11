@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import copy
+
 from .content_llm import LLMProfile, input_budget
 from typing import Any, Mapping
 
@@ -196,7 +198,9 @@ class ReviewStage:
         if approval != report["digest"]:
             raise AuthoringVersionMismatch(report)
         self.state.pop("versionChange", None)
-        self.state.update(VERSION_DERIVED_DEFAULTS)
+        # Копия: кэш выборок пишет в state на месте, общая константа модуля
+        # иначе копит выборки чужих задач.
+        self.state.update(copy.deepcopy(VERSION_DERIVED_DEFAULTS))
         if not report["readingCompatible"]:
             self.state["checkpoints"] = {}
             self.state["assessments"] = {}

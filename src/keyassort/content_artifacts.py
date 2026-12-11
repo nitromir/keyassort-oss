@@ -213,6 +213,8 @@ def _version_summary(meta: dict[str, Any]) -> dict[str, Any]:
             "commission",
             "result",
             "artifactVersionIds",
+            # Без этого ключа манифест экспорта всегда отдаёт пустые defects.
+            "defects",
         )
     }
 

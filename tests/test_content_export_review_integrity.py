@@ -106,3 +106,20 @@ def test_taskless_export_does_not_mix_a_brief_check_with_another_tasks_draft(
     with zipfile.ZipFile(destination) as archive:
         assert not any(name.startswith("artifacts/draft/") for name in archive.namelist())
         assert not any(name.startswith("artifacts/self_check/") for name in archive.namelist())
+
+
+@pytest.mark.parametrize("mode", ["full", "metadata"])
+def test_export_manifest_carries_the_defects_of_the_check(project, tmp_path, mode):
+    page_id, task = _packed_page(project, "https://example.com/review-defects", goal="draft")
+    artifacts = ArtifactService(project)
+    review = artifacts.read_page(page_id, task_id=task["taskId"])["selfCheck"]["current"]
+    defects = [{"sectionId": "s5", "issue": "quote lists calendars, not double booking"}]
+    _self_check(
+        artifacts, page_id, task, review["artifactVersionIds"], result="blocked", defects=defects
+    )
+    destination = tmp_path / f"defects-{mode}.zip"
+    receipt = ExportService(project).export_page(
+        page_id, str(destination), mode=mode, task_id=task["taskId"]
+    )
+    assert receipt["manifest"]["selfCheck"]["state"] == "blocked"
+    assert receipt["manifest"]["selfCheck"]["defects"] == defects

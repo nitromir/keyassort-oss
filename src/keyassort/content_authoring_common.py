@@ -818,6 +818,25 @@ BRIEF_SECTION_BLOCK = "Sections"
 SECTION_ATTEMPTS = 2
 FRAGMENT_CHARS = 640  # reopened evidence fragment, bounded
 ANSWER_FIRST_MIN_CHARS = 120
+WATER_MIN_WORDS = 40
+WATER_DENSITY_TOLERANCE = 1.5
+STOPWORDS = frozenset(
+    # Компактные списки служебных слов RU/EN: плотность — доля знаменательных
+    # слов (Ure); морфологии нет, порог с запасом.
+    "и в во не что он на я с со как а то все она так его но да ты к у же"
+    " вы за бы по только ее мне было вот от меня еще нет о из ему теперь"
+    " когда даже ну ли если уже или ни быть был него до вас опять уж вам"
+    " ведь там потом себя ничего ей может они тут где есть надо ней для мы"
+    " тебя их чем была сам чтоб без будто чего раз тоже себе под будет ж"
+    " тогда кто этот того потому этого какой совсем ним здесь один из"
+    " the a an and or but if then of to in on at by for with without from"
+    " as is are was were be been being it its this that these those he she"
+    " they we you i me my your our their his her them us not no so too very"
+    " can will just should would could have has had do does did done there"
+    " here what which who when where why how all any both each few more"
+    " most other some such only own same than also about into over under"
+    " again once during before after above below up down out off".split()
+)
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\(\s*([^)\s]+)")
 _HEADING_LINE_RE = re.compile(r"^#{1,6}\s+(.*\S)\s*$", re.MULTILINE)
 _LEADING_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)[ \t]*$", re.MULTILINE)

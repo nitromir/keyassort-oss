@@ -21,6 +21,9 @@ from .content_authoring_common import (
     READING_VERSION,
     REVIEW_RULE_VERSION,
     SECTION_ATTEMPTS,
+    STOPWORDS,
+    WATER_DENSITY_TOLERANCE,
+    WATER_MIN_WORDS,
     STAGE_VERSIONS,
     VERDICT_OUTPUT_TOKENS,
     VERSION_DERIVED_DEFAULTS,
@@ -180,6 +183,40 @@ def _leak_findings(
             }
         )
     return findings
+
+
+_PARAGRAPH_SPLIT_RE = re.compile(r"\n\s*\n")
+_FACT_MARKER_RE = re.compile(
+    r"\d|https?://|www\.|[₽$€£]|руб|тыс|млн|млрд|usd|eur",
+    re.IGNORECASE,
+)
+
+
+def _paragraphs(text: str) -> list[str]:
+    return [part.strip() for part in _PARAGRAPH_SPLIT_RE.split(text) if part.strip()]
+
+
+def _lexical_density(text: str) -> float:
+    """Доля знаменательных слов (Ure): контент-слова после лемматизации."""
+    tokens = _word_tokens(text)
+    if not tokens:
+        return 1.0
+    content = sum(1 for token in tokens if token not in STOPWORDS)
+    return content / len(tokens)
+
+
+def _median_density(text: str) -> float | None:
+    values = sorted(
+        _lexical_density(paragraph)
+        for paragraph in _paragraphs(text)
+        if len(paragraph.split()) >= WATER_MIN_WORDS
+    )
+    if not values:
+        return None
+    middle = len(values) // 2
+    if len(values) % 2:
+        return values[middle]
+    return (values[middle - 1] + values[middle]) / 2
 
 
 class ReviewStage:
@@ -375,6 +412,7 @@ class ReviewStage:
             density_findings
             + _leak_findings(draft, sections, records)
             + self._structure_findings(draft, sections)
+            + self._water_findings(draft, sections, records)
         )
         if deterministic.get("issues"):
             checks = {
@@ -1124,6 +1162,91 @@ class ReviewStage:
             }
         ]
 
+    def _water_findings(
+        self, draft: str, sections: list[dict[str, Any]], records: Mapping[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Вода: плотность ниже базы источников и ноль факт-маркеров.
+
+        Решение ровно одно: delete / compress / enrich. shortcut: до
+        reach-цикла (задача 3.2) enrich сжимается в вопрос читателю.
+        """
+        base = _median_density(
+            "\n\n".join(self._body(sid) for sid in self.source_ids)
+        )
+        if base is None:
+            return []
+        entities = [
+            str(name).casefold()
+            for item in (self.state.get("sourceMaps") or {}).values()
+            for name in item.get("entities") or []
+            if isinstance(name, str) and name.strip()
+        ]
+        findings: list[dict[str, Any]] = []
+        stats = {"paragraphs": 0, "delete": 0, "compress": 0, "enrich": 0}
+        for section in sections:
+            sid = str(section.get("sectionId") or "")
+            text = str((records.get(sid) or {}).get("text") or "")
+            paras = _paragraphs(text)
+            keys = [str(key).casefold() for key in section.get("keys") or []]
+            has_evidence = bool(section.get("evidenceIds"))
+            for index, paragraph in enumerate(paras):
+                if len(paragraph.split()) < WATER_MIN_WORDS:
+                    continue
+                stats["paragraphs"] += 1
+                density = _lexical_density(paragraph)
+                facts = (
+                    len(_FACT_MARKER_RE.findall(paragraph))
+                    + sum(1 for name in entities if name in paragraph.casefold())
+                    + paragraph.count("](")
+                )
+                if facts or density * WATER_DENSITY_TOLERANCE >= base:
+                    continue
+                if not has_evidence:
+                    decision = "enrich"
+                elif (
+                    index == 0
+                    or len(paras) == 1
+                    or "?" in paragraph
+                    or any(key in paragraph.casefold() for key in keys)
+                ):
+                    decision = "compress"
+                else:
+                    decision = "delete"
+                stats[decision] += 1
+                directives = {
+                    "delete": "delete this paragraph entirely and do not restate it",
+                    "compress": (
+                        "shrink this paragraph to one or two sentences or a "
+                        "meaningful question to the reader"
+                    ),
+                    "enrich": (
+                        "no evidence covers this topic: shrink the paragraph to "
+                        "a specific question to the reader until new facts arrive"
+                    ),
+                }
+                findings.append(
+                    {
+                        "sectionId": sid,
+                        "kind": "water",
+                        "evidenceIds": [],
+                        "sentence": (
+                            _SENTENCE_SPLIT_RE.split(paragraph)[0] or ""
+                        )[:200],
+                        "decision": decision,
+                        "problem": (
+                            f"Water paragraph ({len(paragraph.split())} words, "
+                            f"density {density:.2f} vs base {base:.2f}, {facts} "
+                            f"fact markers): {directives[decision]}."
+                        ),
+                    }
+                )
+        self.state.setdefault("runMetrics", {})["water"] = {
+            **stats,
+            "base": round(base, 3),
+            "article": round(_median_density(draft) or 0.0, 3),
+        }
+        return findings
+
     def _density_findings(
         self, draft: str, sections: list[dict[str, Any]], records: Mapping[str, Any]
     ) -> list[dict[str, Any]]:
@@ -1299,6 +1422,13 @@ class ReviewStage:
                         "new facts: replace that keyword's repeats with synonyms "
                         "or pronouns where the sentence allows; the article title "
                         "and one heading per query keep the exact keyword. "
+                        # Вода: решение находки (delete/compress/enrich)
+                        # напечатано в самом тексте находки.
+                        "A water finding names a paragraph and its decision: "
+                        "delete means remove that paragraph entirely without "
+                        "restating it; compress and enrich mean shrink it to "
+                        "one or two sentences or a meaningful question to the "
+                        "reader. Never pad a water paragraph back. "
                         # Синоним не должен сносить ключи секции: rX-r2 потерял
                         # покрытие ключей ремонтом и упёрся в пречек.
                         "Keep every SECTION KEYS term verbatim in the body: "

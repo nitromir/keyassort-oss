@@ -236,6 +236,21 @@ def _render_run_report(report: dict, events: list | None = None) -> str:
             + (f" [{intents}]" if intents else "")
         )
 
+    water = report.get("water") or {}
+    if water:
+        lines.append(
+            "Вода: абзацев %d, удалить %d, сжать %d, обогатить %d; "
+            "плотность статьи %s против базы %s"
+            % (
+                int(water.get("paragraphs") or 0),
+                int(water.get("delete") or 0),
+                int(water.get("compress") or 0),
+                int(water.get("enrich") or 0),
+                water.get("article"),
+                water.get("base"),
+            )
+        )
+
     if events:
         lines.append("События отказов (последние %d):" % len(events))
         for item in events:
@@ -629,6 +644,7 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
             "salvage": metrics.get("salvage") or {},
             "density": metrics.get("density") or {},
             "pageType": self.state.get("pageType") or {},
+            "water": metrics.get("water") or {},
             "floorLifts": metrics.get("floorLifts") or {},
             "refusals": {
                 stage: {

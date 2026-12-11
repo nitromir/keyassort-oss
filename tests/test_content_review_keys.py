@@ -963,3 +963,78 @@ def test_comparison_requires_a_table(project) -> None:
     assert len(repairs) == 1
     assert "comparison table" in repairs[0]
     assert pipeline.state["sections"]["s1"]["text"] == table
+
+
+def test_water_findings_decide_delete_compress_and_escape(project) -> None:
+    """Вода меряется против медианы источников; факты спасают абзац."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/water-gate"
+    )
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    dense = (
+        "The vendor page states the price: 990 dollars per month, the trial "
+        "runs 14 days, support covers chat, email and phone; limits are 3 "
+        "users and 500 requests per month, with mail, site forms and two "
+        "messenger channels integrated by default."
+    )
+    watery = (
+        "It is also important to understand that this topic is really very "
+        "interesting and useful for many people who want to be sure that "
+        "they are making the right choice in this difficult matter of "
+        "everyday work and planning in the modern world of today."
+    )
+    pipeline._body = lambda sid: dense
+    records = {
+        "s1": {"text": dense},
+        "s2": {"text": watery},
+        "s3": {"text": watery + "\n\n" + watery},
+    }
+    sections = [
+        section
+        for section in outline["sections"]
+        if section["sectionId"] in records
+    ]
+    findings = pipeline._water_findings(
+        "\n\n".join(record["text"] for record in records.values()),
+        sections,
+        records,
+    )
+    decisions = {
+        finding["sectionId"] + ":" + str(finding["decision"])
+        for finding in findings
+    }
+    assert "s2:compress" in decisions  # единственный абзац секции
+    assert "s3:compress" in decisions  # первый абзац
+    assert "s3:delete" in decisions  # второй абзац без ключа и вопроса
+    assert not any(finding["sectionId"] == "s1" for finding in findings)
+    assert "question to the reader" in findings[0]["problem"]
+    assert pipeline.state["runMetrics"]["water"]["base"] > 0.4
+    pipeline._write_run_report()
+    report = (pipeline.root / "run-report.md").read_text(encoding="utf-8")
+    assert "Вода: абзацев 4" in report
+
+
+def test_water_enrich_for_section_without_evidence(project) -> None:
+    """Секция без улик и с водой — enrich: сжать в вопрос до прихода фактов."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/water-enrich"
+    )
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    dense = (
+        "The vendor page states the price: 990 dollars per month, the trial "
+        "runs 14 days, support covers chat, email and phone; limits are 3 "
+        "users and 500 requests per month, with mail, site forms and two "
+        "messenger channels integrated by default."
+    )
+    watery = (
+        "It is also important to understand that this topic is really very "
+        "interesting and useful for many people who want to be sure that "
+        "they are making the right choice in this difficult matter of "
+        "everyday work and planning in the modern world of today."
+    )
+    pipeline._body = lambda sid: dense
+    section = {**outline["sections"][1], "evidenceIds": []}
+    records = {"s2": {"text": watery}}
+    findings = pipeline._water_findings(watery, [section], records)
+    assert [finding["decision"] for finding in findings] == ["enrich"]
+    assert "no evidence covers this topic" in findings[0]["problem"]

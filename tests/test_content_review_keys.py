@@ -294,9 +294,9 @@ def test_fact_key_is_local_and_independent_section_is_not_rechecked(project) -> 
     )
     responses = (
         prefix
-        + [blocked if sid == "s4" else PASSED for sid in PUBLICATION[:4]]
+        + [blocked if sid == "s4" else PASSED for sid in PUBLICATION]
         + [json.dumps({"text": repaired})]
-        + [PASSED] * 6
+        + [PASSED] * 3
         + [PASSED]
     )
     transport = FakeChatTransport(responses)
@@ -305,14 +305,15 @@ def test_fact_key_is_local_and_independent_section_is_not_rechecked(project) -> 
     assert result["checks"]["result"] == "passed"
     facts = _stage(transport, "fact_check")
     counts = _counts(facts)
-    # Первый проход останавливается на s4; второй получает только работу.
+    # Первый проход проверяет всю статью; второй получает только работу.
     assert counts["s1"] == 1
     assert counts["s2"] == 1  # независимый: прежний принятый фактчек переиспользован
     assert counts["s3"] == 2  # зависимый: сосед по структуре с изменённым s4
     assert counts["s4"] == 2  # новое тело
-    for sid in PUBLICATION[4:]:
-        assert counts[sid] == 1  # результат ещё не получен — обязателен
-    assert len(facts) == 10
+    assert counts["s5"] == 2  # зависимый: второй сосед изменённого s4
+    for sid in PUBLICATION[5:]:
+        assert counts[sid] == 1  # проверен в первом проходе, во втором переиспользован
+    assert len(facts) == 11
     s2_prompts = [prompt for prompt in facts if "SECTION ID: s2\n" in prompt]
     assert repaired not in s2_prompts[0]
     s3_prompts = [prompt for prompt in facts if "SECTION ID: s3\n" in prompt]
@@ -366,7 +367,8 @@ def test_editor_needs_a_complete_fact_sweep(project) -> None:
     unaddressed = json.dumps(
         {"result": "blocked", "note": "checked", "issues": ["unaddressed problem"]}
     )
-    responses = prefix + [PASSED] * 4 + [unaddressed]
+    # Адресованное замечание в s5 не закрывает работу: s6..s8 проверены тоже.
+    responses = prefix + [PASSED] * 4 + [unaddressed] + [PASSED] * (len(PUBLICATION) - 5)
     transport = FakeChatTransport(responses)
     pipeline = AuthoringPipeline(project, task, transport=transport)
     result = pipeline.run()
@@ -378,7 +380,8 @@ def test_editor_needs_a_complete_fact_sweep(project) -> None:
     assert result["checks"]["repairable"] is False
 
 
-def test_local_block_accepts_obtained_results_and_closes_new_work(project) -> None:
+def test_local_block_keeps_obtained_results_and_reviews_the_rest(project) -> None:
+    """Локальный отказ не закрывает работу: остаток статьи проверен в том же проходе."""
     page_id, task, outline, bodies, prefix = _auto_fixture(
         project, "https://example.com/local-block"
     )
@@ -393,8 +396,9 @@ def test_local_block_accepts_obtained_results_and_closes_new_work(project) -> No
     responses = (
         prefix
         + [PASSED, s2_blocked]
+        + [PASSED] * (len(PUBLICATION) - 2)
         + [json.dumps({"text": repaired})]
-        + [PASSED] * 8
+        + [PASSED] * 3
         + [PASSED]
     )
     transport = FakeChatTransport(responses)
@@ -403,16 +407,51 @@ def test_local_block_accepts_obtained_results_and_closes_new_work(project) -> No
     facts = _stage(transport, "fact_check")
     counts = _counts(facts)
     assert counts["s2"] == 2
-    # Работа после локального отказа не открывалась: s5 ни разу не спрошен, пока
-    # s2 не исправлен; s1 и s3 перепроверены как соседи по структуре.
+    # s5 проверен в первом проходе, несмотря на отказ s2, и переиспользован во
+    # втором; s1 и s3 перепроверены как соседи по структуре.
     assert counts["s5"] == 1
     assert counts["s1"] == 2
     order = [_counts([prompt]) for prompt in facts]
-    assert order[0] == {"s1": 1}
-    assert order[1] == {"s2": 1}
-    assert order[2] == {"s1": 1}  # новый проход начинается после правки s2
-    assert "s3" not in order[1]
+    assert order[: len(PUBLICATION)] == [{sid: 1} for sid in PUBLICATION]
+    assert order[len(PUBLICATION)] == {"s1": 1}  # новый проход после правки s2
+    assert len(facts) == len(PUBLICATION) + 3
     assert result["checks"]["result"] == "passed"
+
+
+def test_every_finding_is_repaired_within_the_round_budget(project) -> None:
+    """Три отказовые секции чинятся за один раунд: ни одна не остаётся без ремонта."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/three-findings"
+    )
+    faulty = ["s3", "s4", "s5"]
+
+    def verdict(sid: str) -> str:
+        if sid not in faulty:
+            return PASSED
+        return json.dumps(
+            {
+                "result": "blocked",
+                "note": "checked",
+                "issues": [{"sectionId": sid, "problem": f"Attribute the {sid} claim."}],
+            }
+        )
+
+    repaired = {sid: bodies[sid] + " The claim now cites its source." for sid in faulty}
+    responses = (
+        prefix
+        + [verdict(sid) for sid in PUBLICATION]
+        + [json.dumps({"text": repaired[sid]}) for sid in faulty]
+        + [PASSED] * len(PUBLICATION)
+        + [PASSED]
+    )
+    transport = FakeChatTransport(responses)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    result = pipeline.run()
+    assert result["checks"]["result"] == "passed", result["checks"].get("issues")
+    for sid in faulty:
+        assert pipeline.state["sections"][sid]["text"] == repaired[sid]
+    assert len(_stage(transport, "section_repair")) == 3
+    assert not any("rounds exhausted" in issue for issue in result["checks"]["issues"])
 
 
 # --- 6.4 редакционная проверка перед passed ---------------------------------

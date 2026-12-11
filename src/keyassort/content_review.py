@@ -392,7 +392,8 @@ class ReviewStage:
             changed, previous_bodies, sections, records, checked=checked
         )
         fact_results: list[dict[str, Any]] = []
-        closed = False
+        # Проход не обрывается на первой блокировке: обрыв открывал по одной
+        # находке за раунд, и третья находка всегда оставалась без ремонта.
         for section in sections:
             sid = section["sectionId"]
             record = records.get(sid) or {}
@@ -428,7 +429,7 @@ class ReviewStage:
                 )
             )
             result = cache.get(key)
-            if result is None and not closed:
+            if result is None:
                 result = review(
                     key,
                     "fact_check",
@@ -453,14 +454,8 @@ class ReviewStage:
                     + _canonical(related),
                     expected_sid=sid,
                 )
-            if result is None:
-                # 6.3: известный локальный отказ закрыл допуск новых дорогих
-                # работ; уже полученные результаты остаются.
-                continue
             checked.add(sid)
             fact_results.append({**result, "sectionId": sid})
-            if result["result"] == "blocked" or result["issues"]:
-                closed = True
         self.state["factChecked"] = sorted(checked)
 
         editorial = None
@@ -1024,6 +1019,8 @@ class ReviewStage:
         evidence = {
             item["evidenceId"]: item for item in self.state.get("evidence") or []
         }
+        failed: dict[str, str] = {}
+        applied = False
         for section in publication:
             sid = section["sectionId"]
             if sid not in groups or sid in pending["sections"]:
@@ -1039,6 +1036,7 @@ class ReviewStage:
                 if eid in evidence
             ]
             payload: dict[str, Any] = {}
+            failure = ""
             # Обрезанный ответ не разбирается: тот же вход просят ещё раз, иначе
             # платный прогон теряет уже написанный раздел.
             for attempt in range(SECTION_ATTEMPTS):
@@ -1089,31 +1087,38 @@ class ReviewStage:
                     if "truncated" not in str(exc):
                         raise
                     if attempt + 1 >= SECTION_ATTEMPTS:
+                        failure = f"section {sid} repair was truncated"
+            if not failure:
+                text = self._body_without_heading(
+                    section, str(payload.get("text") or "").strip()
+                )
+                try:
+                    if not text or text == original.strip():
                         raise AuthoringBlocked(
-                            f"section {sid} repair was truncated"
-                        ) from exc
-            text = self._body_without_heading(
-                section, str(payload.get("text") or "").strip()
-            )
-            try:
-                if not text or text == original.strip():
-                    raise AuthoringBlocked(
-                        f"section {sid} repair is empty or unchanged"
-                    )
-                self._validate_section(section, text)
-            except AuthoringBlocked:
-                self.state["repairAttempt"] = {
-                    "inputArtifactIds": artifact_ids[:2],
-                    "draftDigest": _digest(str(self.state.get("draft") or "")),
-                    # Правка не изменила драфт: повторять её на нём незачем.
-                    "beforeDigest": _digest(str(self.state.get("draft") or "")),
-                }
-                self._save()
-                raise
+                            f"section {sid} repair is empty or unchanged"
+                        )
+                    self._validate_section(section, text)
+                except AuthoringBlocked as exc:
+                    failure = str(exc)
+            if failure:
+                # Отказ одной секции не срывает правки остальных: они применяются,
+                # а эта секция остаётся со своей находкой до следующего раунда.
+                failed[sid] = failure
+                continue
+            applied = True
             pending["sections"][sid] = text
             pending["previous"].setdefault(sid, original)
             working[sid] = {**(working.get(sid) or {}), "text": text}
             self._save()
+        if failed and not applied:
+            self.state["repairAttempt"] = {
+                "inputArtifactIds": artifact_ids[:2],
+                "draftDigest": _digest(str(self.state.get("draft") or "")),
+                # Правка не изменила драфт: повторять её на нём незачем.
+                "beforeDigest": _digest(str(self.state.get("draft") or "")),
+            }
+            self._save()
+            raise AuthoringBlocked("; ".join(failed.values()))
         for sid, text in pending["sections"].items():
             records[sid] = {**records[sid], "text": text, "repairedAt": _now()}
         draft = f"# {outline['h1']}\n\n" + render_parts(publication, records) + "\n"
@@ -1128,6 +1133,7 @@ class ReviewStage:
             # Прежние тела: без них нельзя отделить изменённый вывод от
             # повторённого и найти зависимые разделы.
             "previous": dict(pending.get("previous") or {}),
+            "failed": failed,
         }
         self._save()
         return draft

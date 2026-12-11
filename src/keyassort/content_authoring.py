@@ -1458,6 +1458,10 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
                 self.state.pop("pendingRepairs", None)
                 self.state["selfCheck"] = None
                 checks = self.self_check(artifact_ids)
+                # Секции, чья правка не применилась, названы честно: их находка
+                # пережила попытку, а не осталась без ремонта.
+                failed = dict((self.state.get("repairAttempt") or {}).get("failed") or {})
+                checks["issues"].extend(failed.values())
                 if not checks.get("repairable"):
                     # Another look cannot help unless the review says the
                     # remaining defects are addressable.

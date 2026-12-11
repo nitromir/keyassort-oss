@@ -2441,7 +2441,7 @@ def test_auto_repair_rechecks_dependencies_and_reviews_the_new_article(project: 
                  + [json.dumps(outline), _grouped(snapshot, outline["queries"])]
                  + [_selection(sid) for sid in publication]
                  + [json.dumps({"text": bodies[sid]}) for sid in outline["writeOrder"]]
-                 + [blocked if sid == "s4" else passed for sid in publication[:4]]
+                 + [blocked if sid == "s4" else passed for sid in publication]
                  + [json.dumps({"text": repaired})] + [passed] * (len(publication) + 1))
     transport = FakeChatTransport(responses)
     pipeline = AuthoringPipeline(project, task, transport=transport)
@@ -2451,19 +2451,21 @@ def test_auto_repair_rechecks_dependencies_and_reviews_the_new_article(project: 
     assert all(pipeline.state["sections"][sid]["text"] == bodies[sid] for sid in publication if sid != "s4")
     facts = [call[-1]["content"] for call in transport.calls
              if call[-1]["content"].startswith("Stage: fact_check\n")]
-    # 4 проверки до остановки на s4, затем только работа: зависимый s3, новое
-    # тело s4 и ещё ни разу не проверенные s5..s8. Независимый s2 переиспользован.
-    assert len(facts) == 4 + 2 + 4
+    # Вся статья проверена в первом проходе, затем только работа: зависимые s3,
+    # и s5, новое тело s4. Независимый s2 переиспользован.
+    assert len(facts) == 8 + 3
     assert "A recommendation or a selection criterion is not a fact" in facts[0]
     # Сводный раздел опирается на доказанное в статье, а не на чужую цитату.
     assert "may rest a fact another section of this article already supports" in facts[0]
     assert not any(
         "SECTION ID: s2\n" in prompt and repaired in prompt for prompt in facts
     )
-    for sid in ("s3", "s8"):
-        related = [prompt for prompt in facts if f"SECTION ID: {sid}\n" in prompt]
-        assert len(related) == (2 if sid == "s3" else 1)
-        assert repaired in related[-1]
+    related = [prompt for prompt in facts if "SECTION ID: s3\n" in prompt]
+    assert len(related) == 2 and repaired in related[-1]
+    # Независимый s8 проверен до правки и не перепроверяется: его вердикт
+    # держится, а согласие всей статьи — работа редакционной вычитки ниже.
+    related = [prompt for prompt in facts if "SECTION ID: s8\n" in prompt]
+    assert len(related) == 1 and repaired not in related[0]
     editors = [call[-1]["content"] for call in transport.calls
                if call[-1]["content"].startswith("Stage: editor_review\n")]
     assert len(editors) == 1

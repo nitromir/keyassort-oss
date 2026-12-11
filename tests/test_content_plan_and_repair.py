@@ -101,6 +101,43 @@ def test_an_accepted_repair_is_visible_to_the_next_repair_after_restart(project)
     assert "Accepted fixed s4 body." in prompt
     assert "Old s4 body." not in prompt
 
+def test_one_unchanged_repair_does_not_block_the_other_sections(project) -> None:
+    """Отказ одной секции не срывает принятые правки остальных."""
+    from keyassort.content_authoring import AuthoringBlocked
+
+    page_id = _page_with_candidates(project, "https://example.com/repair-partial")
+    task, _snapshot, outline = _repair_setup(project, page_id)
+    pipeline = AuthoringPipeline(
+        project,
+        task,
+        transport=FakeChatTransport([
+            json.dumps({"text": "Fixed s4 body."}),
+            json.dumps({"text": "Old s8 body."}),  # модель вернула то же тело
+        ]),
+    )
+    pipeline.state["outline"] = outline
+    pipeline.state["sections"] = {
+        "s4": {"text": "Old s4 body.", "bindingDigest": "x"},
+        "s8": {"text": "Old s8 body.", "bindingDigest": "x"},
+    }
+    pipeline._save()
+    pipeline._repair_draft({"s4": ["fix the limit"], "s8": ["tighten"]}, ["artifact"])
+    assert pipeline.state["sections"]["s4"]["text"] == "Fixed s4 body."
+    assert pipeline.state["sections"]["s8"]["text"] == "Old s8 body."
+    assert pipeline.state["repairAttempt"]["sectionIds"] == ["s4"]
+    assert pipeline.state["repairAttempt"]["failed"] == {
+        "s8": "section s8 repair is empty or unchanged"
+    }
+
+    # Ни одной принятой правки: раунд честно отказывает, как и раньше.
+    stubborn = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    stubborn.state["outline"] = outline
+    stubborn.state["sections"] = dict(pipeline.state["sections"])
+    stubborn.transport = FakeChatTransport([json.dumps({"text": "Old s8 body."})])
+    with pytest.raises(AuthoringBlocked, match="s8 repair is empty or unchanged"):
+        stubborn._repair_draft({"s8": ["tighten"]}, ["artifact"])
+    assert "sectionIds" not in stubborn.state["repairAttempt"]
+
 def _finding_pipeline(project, page_id: str) -> tuple[AuthoringPipeline, list[dict]]:
     task, _snapshot, outline = _repair_setup(project, page_id)
     pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))

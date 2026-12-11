@@ -289,7 +289,7 @@ class WritingStage:
             for _title, _url, body in self._source_bodies_in_budget()
         )
 
-    def _retrieved_chunks(self, queries: list[str]) -> str:
+    def _retrieved_chunks(self, queries: list[str]) -> tuple[str, int]:
         """Чанки полных тел по словам запроса, с провенансом [title, offset]."""
         words = {
             _lemma(word)
@@ -297,7 +297,7 @@ class WritingStage:
             for word in re.findall(r"[^\W\d_]{3,}", str(query).lower())
         }
         if not words:
-            return ""
+            return "", 0
         chunks: list[str] = []
         spent = 0
         for source_id in self.source_ids:
@@ -318,8 +318,8 @@ class WritingStage:
                 chunks.append(f"[{title}, {start}]\n{chunk}")
                 spent += len(chunk)
                 if len(chunks) >= RETRIEVE_CHUNKS_MAX:
-                    return "\n\n".join(chunks)
-        return "\n\n".join(chunks)
+                    return "\n\n".join(chunks), len(chunks)
+        return "\n\n".join(chunks), len(chunks)
 
     def _allowed_links(self) -> set[str]:
         plan = self.task.get("plan") or {}
@@ -447,6 +447,8 @@ class WritingStage:
                 )
             )
 
+        # Признак усечения тел один на прогон: тела читаются с диска.
+        truncated_bodies = self._bodies_are_truncated()
         accepted: list[str] = []
         accepted_records = {
             section["sectionId"]: self.state["sections"][section["sectionId"]]
@@ -602,7 +604,6 @@ class WritingStage:
                     ),
                 ]
             )
-            truncated_bodies = self._bodies_are_truncated()
             instruction = (
                 "Write only the markdown body of this one section. Lead with the "
                 "direct answer and cover the keys naturally. Include at least one "
@@ -667,23 +668,28 @@ class WritingStage:
                 :RETRIEVE_CHUNKS_MAX
             ]
             if queries and not retrieved_block:
-                retrieved_block = self._retrieved_chunks(queries)
+                retrieved_block, chunk_count = self._retrieved_chunks(queries)
                 metrics = self.state.setdefault("runMetrics", {}).setdefault(
                     "retriev", {"queries": 0, "chunks": 0}
                 )
                 metrics["queries"] = int(metrics.get("queries") or 0) + len(queries)
-                metrics["chunks"] = int(metrics.get("chunks") or 0) + (
-                    retrieved_block.count("]\n") if retrieved_block else 0
-                )
+                metrics["chunks"] = int(metrics.get("chunks") or 0) + chunk_count
                 if retrieved_block:
-                    payload = self._call(
-                        "section",
-                        instruction,
-                        self._bounded_section_text(
-                            "section", instruction, build, output=limited
-                        ),
-                        max_output_tokens=limited,
-                    )
+                    # Обрезанный повтор не должен ронять прогон: первый ответ
+                    # с RETRIEVE уже разобран, его тело и есть раздел.
+                    try:
+                        payload = self._call(
+                            "section",
+                            instruction,
+                            self._bounded_section_text(
+                                "section", instruction, build, output=limited
+                            ),
+                            max_output_tokens=limited,
+                        )
+                    except AuthoringResponseError as exc:
+                        if "truncated" not in str(exc):
+                            raise
+                        retrieved_block = ""
             text = self._body_without_heading(
                 section, str(payload.get("text") or "").strip()
             )

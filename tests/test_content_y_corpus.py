@@ -595,6 +595,33 @@ def test_mixed_memory_digest_is_traced(project) -> None:
     assert reopened._failure_rules["rules"]["select_evidence"]["conditions-not-in-card"]
 
 
+def test_dropped_claim_takes_its_staged_evidence_and_frees_the_id(project) -> None:
+    """Дропнутый claim не оставляет в реестре верифицированную сироту."""
+    page_id = _page_with_candidates(project, "https://example.com/y-orphan-rollback")
+    pipeline, _task, snapshot, plan, vendor, _review = _tariff_setup(project, page_id)
+    # Плохой claim: его newEvidence валидна и уже застейджена, а сам он
+    # отказывает по speaker. Хороший claim идёт следом и должен занять
+    # освободившийся evidenceId, без дыр и коллизий.
+    bad = {
+        "claim": "A review reports a 200 appointment limit on the free plan.",
+        "product": None,
+        "speaker": "EmailTooltester",
+        "conditions": None,
+        "evidenceIds": [],
+        "newEvidence": [_card_line(5, "Unlimited appointments", vendor)],
+    }
+    good = _free_claim(vendor, [_card_line(4, "$0", vendor)])
+    _tariff_outline(
+        pipeline, snapshot, plan, [_tariff_selection([bad, good]), _selection("s2", "e1")]
+    )
+    candidates = [item for item in pipeline.state["evidence"] if item.get("paragraphId")]
+    # Только цитата выжившего claim: запись дропнутого ушла вместе с ним.
+    assert [item["quote"] for item in candidates] == ["$0"]
+    ids = [item["evidenceId"] for item in pipeline.state["evidence"]]
+    assert len(ids) == len(set(ids)), "evidenceId collision after rollback"
+    assert candidates[0]["evidenceId"] == f"e{len(ids)}"
+
+
 def test_a_claim_with_a_null_speaker_keeps_the_evidence_voice(project) -> None:
     """Шаблон инструкции разрешает "speaker":null: это не подмена голоса."""
     page_id = _page_with_candidates(project, "https://example.com/y-tariff-null-speaker")

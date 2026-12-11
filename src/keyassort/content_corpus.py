@@ -220,6 +220,7 @@ class CorpusStage:
                     merged[entry["evidenceId"]] = len(registry_order) + position
                 return merged
 
+            dropped_here = 0
             for claim in claims:
                 try:
                     if (
@@ -228,6 +229,7 @@ class CorpusStage:
                         or not claim["claim"].strip()
                     ):
                         raise AuthoringResponseError("select_evidence: empty claim")
+                    staged_before = len(pending)
                     new_ids = self._salvage_new_evidence(
                         claim, shown=shown, pending=pending
                     )
@@ -289,13 +291,16 @@ class CorpusStage:
                 except AuthoringResponseError as exc:
                     # Гейт claim-левел не вешает прогон: claim дропается, отказ
                     # уезжает в правила (recall на следующей задаче), конвейер
-                    # идёт дальше. Уже зарегистрированная этим claim-ом
-                    # newEvidence остаётся: она верифицирована гейтом.
+                    # идёт дальше. Застейдженная этим claim-ом newEvidence
+                    # уходит вместе с ним: верифицированная, но никем не
+                    # процитированная запись — сирота, реестр её не копит.
+                    del pending[staged_before:]
                     self._record_failure_rule("select_evidence", str(exc))
                     salvage = (
                         self.state.setdefault("runMetrics", {}).setdefault("salvage", {})
                     )
                     salvage["claimsDropped"] = int(salvage.get("claimsDropped") or 0) + 1
+                    dropped_here += 1
                     continue
             if claims and not normalized:
                 # Вся секция без единой опоры: честная смерть прогона; отказ
@@ -303,6 +308,9 @@ class CorpusStage:
                 raise AuthoringResponseError(
                     "select_evidence: empty-support: every claim was refused"
                 )
+            if dropped_here == 0:
+                # Секция прошла без отказов: известные коды копят чистые проходы.
+                self._stage_passed_clean("select_evidence")
             final_order = staged_order()
             if pending:
                 registry = self.state.setdefault("evidence", [])

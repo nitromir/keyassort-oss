@@ -101,9 +101,11 @@ SELF_CHECK_INPUT_BYTES = 12000
 # One durable row per model call: bytes, counts, reservation and real usage.
 STAGE_TRACE_LIMIT = 200
 # Числовая тень: фактические out этапов переживают задачу (формула версии).
-OUTPUT_STATS_VERSION = 1
+OUTPUT_STATS_VERSION = 2
 # Правила отказов: счётчики верифицированных отказов переживают задачу.
 FAILURE_RULES_VERSION = 1
+# Сколько чистых проходов этапа подряд держат код вне recall.
+RECALL_CLEAN_RUNS = 3
 # Табло прогона: только числа (run-report.json/md).
 RUN_REPORT_VERSION = 1
 # One answer cannot hold an outline plus a disposition for every result row of a
@@ -482,15 +484,23 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
             if stage is not None:
                 floor = self._output_floor(stage, ceiling)
                 if floor > value:
-                    # Подъём капа полом — число в табло, не невидимая магия.
-                    lifts = self.state.setdefault("runMetrics", {}).setdefault("floorLifts", {})
+                    # Пол реально поднял кап этого вызова — число в табло.
+                    lifts = self.state.setdefault("runMetrics", {}).setdefault(
+                        "floorLifts", {}
+                    )
                     lifts[stage] = int(lifts.get(stage) or 0) + 1
                 value = max(value, floor)
             return value
         return value
 
     def _load_output_stats(self) -> dict[str, Any]:
-        """Пер-профильная статистика вывода этапов; живёт в kap дольше задачи."""
+        """Сжатая сводка вывода по (профиль, этап); живёт в kap дольше задачи.
+
+        Хранится не поток сэмплов, а ровно то, что нужно полу капа и табло:
+        maxOk — максимум out среди НЕобрезанных ответов, truncated — сколько
+        раз ответ упёрся в кап, calls — сколько ответов было. Три числа на
+        этап вместо массива: файл не растёт с числом прогонов.
+        """
         try:
             data = json.loads(
                 (self.root / "output-stats.json").read_text(encoding="utf-8")
@@ -512,13 +522,20 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
             digest = profile_digest(profile)
         except Exception:
             return
-        samples = (
+        summary = (
             self._output_stats.setdefault("profiles", {})
             .setdefault(digest, {})
-            .setdefault(stage, [])
+            .setdefault(stage, {"maxOk": 0, "truncated": 0, "calls": 0})
         )
-        samples.append({"out": out, "finish": str(finish or "")})
-        del samples[:-50]
+        summary["calls"] = int(summary.get("calls") or 0) + 1
+        if str(finish or "") == "length":
+            # Обрезанный out — это кап, в который упёрлись, а не потребность.
+            # Успехи ДО обрезки потребность тоже не оценивают (им капа хватало),
+            # поэтому maxOk отсчитывается заново с ответов ПОСЛЕ обрезки.
+            summary["truncated"] = int(summary.get("truncated") or 0) + 1
+            summary["maxOk"] = 0
+        else:
+            summary["maxOk"] = max(int(summary.get("maxOk") or 0), out)
         try:
             _atomic_json(self.root / "output-stats.json", self._output_stats)
         except Exception:
@@ -577,33 +594,31 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
     def _output_floor(self, stage: str, ceiling: int | None) -> int:
         """Кап этапа поднимается только после реальной обрезки (finish=length).
 
-        4× максимума наблюдённых out: у eco рассуждение съедало до 3/4 запаса
-        (измерено на чтении/outline/dispose); верхняя граница — потолок профиля.
-        Этап без обрезок держит дефолтный кап.
+        Пол = 4 × самый большой УСПЕШНЫЙ ответ этого этапа: у eco рассуждение
+        съедало до 3/4 запаса, четырёхкратный максимум его покрывает. Пол
+        считается только по необрезанным out, поэтому опускается сам, когда
+        модель перестала обрезаться, а этап без единой обрезки держит дефолт.
+        Верхняя граница — потолок профиля; капы двигаются только вверх.
         """
         profile = getattr(self.transport, "profile", None)
         if profile is None:
             return 0
         try:
-            samples = (
+            summary = (
                 self._output_stats.get("profiles", {})
                 .get(profile_digest(profile), {})
                 .get(stage)
             )
         except Exception:
             return 0
-        if not isinstance(samples, list) or not any(
-            isinstance(s, dict) and s.get("finish") == "length" for s in samples
-        ):
+        if not isinstance(summary, dict):
             return 0
-        outs = [
-            s["out"]
-            for s in samples
-            if isinstance(s, dict) and type(s.get("out")) is int
-        ]
-        if not outs:
+        if int(summary.get("truncated") or 0) <= 0:
             return 0
-        floor = 4 * max(outs)
+        max_ok = int(summary.get("maxOk") or 0)
+        if max_ok <= 0:
+            return 0
+        floor = 4 * max_ok
         if isinstance(ceiling, int) and ceiling > 0:
             return min(floor, ceiling)
         return floor
@@ -650,6 +665,8 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
             # провал после recall: считаем отдельно (Soft-HURT из Barney).
             known = (self._failure_rules_baseline or {}).get(stage, {}).get(code)
             record["count"] = int(record.get("count") or 0) + 1
+            # Новый отказ возвращает код в recall немедленно.
+            record["clean"] = 0
             if type(known) is int and known > 0:
                 record["afterRecall"] = int(record.get("afterRecall") or 0) + 1
             try:
@@ -659,24 +676,48 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
             return
 
     def _failure_recall(self, stage: str) -> str:
-        """Принудительный recall: директивы кодов, уже отказанных на этапе."""
+        """Принудительный recall: директивы кодов, уже отказанных на этапе.
+
+        Правило проверяется пользой, а не живёт вечно: три прохода этапа
+        подряд без этого отказа — и код уходит из recall (счётчик обнуляется,
+        новое повторение возвращает его сразу).
+        """
         rules = (self._failure_rules.get("rules") or {}).get(stage) or {}
         lines = []
         for code, _pattern, directive in REFUSAL_RULE_CODES:
             record = rules.get(code)
-            if isinstance(record, dict) and int(record.get("count") or 0) > 0:
-                note = (
-                    " (this exact refusal happened before; comply exactly)"
-                    if int(record.get("afterRecall") or 0) > 0
-                    else ""
-                )
-                lines.append(f"- {code}{note}: {directive}.")
+            if not isinstance(record, dict) or int(record.get("count") or 0) <= 0:
+                continue
+            if int(record.get("clean") or 0) >= RECALL_CLEAN_RUNS:
+                continue
+            note = (
+                " (this exact refusal happened before; comply exactly)"
+                if int(record.get("afterRecall") or 0) > 0
+                else ""
+            )
+            lines.append(f"- {code}{note}: {directive}.")
         if not lines:
             return ""
         return (
             "KNOWN REFUSALS OF THIS STAGE (the verifier refuses items like "
             "these; do not produce them):\n" + "\n".join(lines)
         )
+
+    def _stage_passed_clean(self, stage: str) -> None:
+        """Этап прошёл без отказов: у известных кодов растёт счётчик clean."""
+        changed = False
+        for record in (self._failure_rules.get("rules") or {}).get(stage, {}).values():
+            if not isinstance(record, dict) or int(record.get("count") or 0) <= 0:
+                continue
+            if int(record.get("clean") or 0) < RECALL_CLEAN_RUNS:
+                record["clean"] = int(record.get("clean") or 0) + 1
+                changed = True
+        if not changed:
+            return
+        try:
+            _atomic_json(self.root / "failure-rules.json", self._failure_rules)
+        except Exception:
+            pass
 
     def _output_ceiling(self) -> int:
         """The most the profile lets one answer spend, or the stage floor."""
@@ -1433,7 +1474,17 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         return draft_result, checks, artifact_ids
 
     def run(self) -> dict[str, Any]:
-        """Produce and register map/brief/(draft)/self-check."""
+        """Produce and register map/brief/(draft)/self-check.
+
+        Табло пишется при любом выходе: умерший прогон — самый интересный
+        для разбора случай, и он не должен уходить без чисел.
+        """
+        try:
+            return self._run()
+        finally:
+            self._write_run_report()
+
+    def _run(self) -> dict[str, Any]:
         self._ensure_version_compatibility()
         if self.task.get("goal") == "draft" and not (self.task.get("plan") or {}).get(
             "commissionDraft"

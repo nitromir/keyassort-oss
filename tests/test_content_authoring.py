@@ -1313,8 +1313,8 @@ def test_empty_source_body_is_blocked(project: KapProject) -> None:
         pipeline.read_all()
 
 
-def test_output_stats_raise_the_cap_only_after_a_truncation(project) -> None:
-    """Числовая тень: кап этапа поднимается только после finish=length."""
+def test_output_stats_floor_follows_successful_answers(project) -> None:
+    """Числовая тень: пол считается по УСПЕШНЫМ ответам после обрезки."""
     page_id = _page_with_candidates(project, "https://example.com/output-stats")
     task = _capture(project, page_id, "brief")
     from keyassort.content_llm import LLMProfile
@@ -1325,26 +1325,27 @@ def test_output_stats_raise_the_cap_only_after_a_truncation(project) -> None:
         max_output_tokens=32768, context_window_tokens=120000,
     )
     pipeline = AuthoringPipeline(project, task, transport=transport)
-    # Без обрезок капы не двигаются, даже если успешные ответы большие.
+    # Без обрезок пол нулевой, даже если успешные ответы большие.
     pipeline._record_output_stat("select_evidence", 1400, "stop")
     assert pipeline._output_limit(1600, "select_evidence") == 1600
-    # Обрезка поднимает: 4× максимума наблюдённого out, не выше потолка.
+    # Одна обрезка ещё не даёт пола: обрезанный out — это кап, а не потребность.
     pipeline._record_output_stat("select_evidence", 1600, "length")
-    assert pipeline._output_limit(1600, "select_evidence") == 6400
-    pipeline._record_output_stat("select_evidence", 5000, "stop")
-    assert pipeline._output_limit(1600, "select_evidence") == 20000
+    assert pipeline._output_limit(1600, "select_evidence") == 1600
+    # Успешный ответ после обрезки оценивает потребность: 4 x его out.
+    pipeline._record_output_stat("select_evidence", 2000, "stop")
+    assert pipeline._output_limit(1600, "select_evidence") == 8000
     # Потолок профиля ограничивает подъём.
-    pipeline._record_output_stat("reading", 20000, "length")
-    assert pipeline._output_limit(8192, "reading") == 32768
+    pipeline._record_output_stat("select_evidence", 9000, "stop")
+    assert pipeline._output_limit(1600, "select_evidence") == 32768
     # Этап без обрезок не тронут.
     assert pipeline._output_limit(1600, "reader_intent") == 1600
 
 
-def test_output_stats_survive_the_task_and_are_best_effort(project, monkeypatch) -> None:
-    """Статистика переживает задачу; сбой записи не роняет прогон."""
+def test_output_stats_are_three_numbers_and_survive_the_task(project, monkeypatch) -> None:
+    """Тень сжата до трёх чисел на этап, переживает задачу, сбой записи не роняет."""
     page_id = _page_with_candidates(project, "https://example.com/output-stats-file")
     task = _capture(project, page_id, "brief")
-    from keyassort.content_llm import LLMProfile
+    from keyassort.content_llm import LLMProfile, profile_digest
 
     transport = FakeChatTransport([])
     transport.profile = LLMProfile(
@@ -1352,18 +1353,59 @@ def test_output_stats_survive_the_task_and_are_best_effort(project, monkeypatch)
         max_output_tokens=32768, context_window_tokens=120000,
     )
     pipeline = AuthoringPipeline(project, task, transport=transport)
-    pipeline._record_output_stat("reader_intent", 4000, "length")
-    assert (pipeline.root / "output-stats.json").exists()
-    # Новый инстанс той же kap поднимает кап по файлу.
+    # Сотни ответов не растят файл: поток сэмплов не хранится.
+    for index in range(200):
+        pipeline._record_output_stat("reading", 1000 + index % 7, "stop")
+    pipeline._record_output_stat("reading", 4000, "length")
+    pipeline._record_output_stat("reading", 5000, "stop")
+    digest = profile_digest(transport.profile)
+    stored = json.loads((pipeline.root / "output-stats.json").read_text(encoding="utf-8"))
+    assert stored["profiles"][digest]["reading"] == {
+        "maxOk": 5000, "truncated": 1, "calls": 202
+    }
+    # Новый инстанс той же kap читает пол из файла.
     reopened = AuthoringPipeline(project, task, transport=transport)
-    assert reopened._output_limit(4000, "reader_intent") == 16000
+    assert reopened._output_limit(8192, "reading") == 20000
     # Сбой записи статистики не роняет прогон.
     from keyassort import content_authoring
 
     def disk_full(path, payload):
         raise OSError("disk full")
+
     monkeypatch.setattr(content_authoring, "_atomic_json", disk_full)
-    pipeline._record_output_stat("reader_intent", 100, "stop")
+    pipeline._record_output_stat("reading", 100, "stop")
+
+
+def test_old_sample_stream_is_discarded_not_misread(project) -> None:
+    """Массив сэмплов прошлой версии не читается как сводка: пол честно нулевой."""
+    page_id = _page_with_candidates(project, "https://example.com/output-stats-old")
+    task = _capture(project, page_id, "brief")
+    from keyassort.content_llm import LLMProfile, profile_digest
+
+    transport = FakeChatTransport([])
+    transport.profile = LLMProfile(
+        base_url="https://llm.example/v1", model="fake", secret_ref="env:TEST_LLM_KEY",
+        max_output_tokens=32768, context_window_tokens=120000,
+    )
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    digest = profile_digest(transport.profile)
+    pipeline.root.mkdir(parents=True, exist_ok=True)
+    (pipeline.root / "output-stats.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "profiles": {digest: {"reading": [{"out": 32768, "finish": "length"}]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    reopened = AuthoringPipeline(project, task, transport=transport)
+    assert reopened._output_limit(8192, "reading") == 8192
+    # Новая запись честно заводит сводку поверх устаревшего файла.
+    reopened._record_output_stat("reading", 1200, "stop")
+    stored = json.loads((reopened.root / "output-stats.json").read_text(encoding="utf-8"))
+    assert stored["version"] == 2
+    assert stored["profiles"][digest]["reading"]["maxOk"] == 1200
 
 
 def test_failure_rules_classify_refusals_and_are_recalled(project) -> None:
@@ -1407,6 +1449,43 @@ def test_failure_rules_classify_refusals_and_are_recalled(project) -> None:
     record = reopened._failure_rules["rules"]["select_evidence"]["conditions-not-in-card"]
     assert record["count"] == 3 and record["afterRecall"] == 1
     assert "comply exactly" in reopened._failure_recall("select_evidence")
+
+
+def test_recall_decays_after_clean_passes_and_returns_on_refusal(project) -> None:
+    """Правило живёт в recall, только пока отказ повторяется."""
+    page_id = _page_with_candidates(project, "https://example.com/failure-rules-decay")
+    task = _capture(project, page_id, "brief")
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    refused = (
+        "select_evidence: newEvidence conditions 'free plan' do not resolve "
+        "in the source card 'Get Pro'"
+    )
+    pipeline._record_failure_rule("select_evidence", refused)
+    assert "conditions-not-in-card" in pipeline._failure_recall("select_evidence")
+    # Два чистых прохода — правило ещё в recall.
+    pipeline._stage_passed_clean("select_evidence")
+    pipeline._stage_passed_clean("select_evidence")
+    assert "conditions-not-in-card" in pipeline._failure_recall("select_evidence")
+    # Третий чистый проход: этап научился, код уходит из промпта.
+    pipeline._stage_passed_clean("select_evidence")
+    assert pipeline._failure_recall("select_evidence") == ""
+    # Счётчик истории не стёрт: новое повторение возвращает код сразу.
+    pipeline._record_failure_rule("select_evidence", refused)
+    assert "conditions-not-in-card" in pipeline._failure_recall("select_evidence")
+
+
+def test_run_report_is_written_even_when_the_run_dies(project) -> None:
+    """Умерший прогон оставляет табло: это самый интересный для разбора случай."""
+    page_id = _page_with_candidates(project, "https://example.com/report-on-death")
+    task = _capture(project, page_id, "brief")
+    # Цель draft без заказа черновика умирает на первой же проверке run().
+    task["goal"] = "draft"
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    with pytest.raises(AuthoringError, match="draft was not commissioned"):
+        pipeline.run()
+    assert (pipeline.root / "run-report.json").exists()
+    report = json.loads((pipeline.root / "run-report.json").read_text(encoding="utf-8"))
+    assert report["taskId"] == pipeline.task_id and report["version"] >= 1
 
 
 def test_reading_assessment_requires_values() -> None:

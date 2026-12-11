@@ -894,11 +894,13 @@ _PRICE_RE = re.compile(
     r"|\d[\d\s.,]*\s*(?:₽|руб(?:\.|лей|ля)?|долл|тыс|млн|млрд|\$|€|£|usd|eur|rub|k\b))",
     re.IGNORECASE,
 )
+# Граница слова перед я/мы обязательна: «включая проверки» — причастие,
+# а не первое лицо (rX-r3c: три ложных «invented experience» заблокировали
+# кириллическую статью до вычитки).
 _EXPERIENCE_RE = re.compile(
-    r"(я\s+(?:протест\w*|провер\w*|использ\w*|попробов\w*)|"
-    r"мы\s+(?:протест\w*|провер\w*|использ\w*)|"
+    r"\b(?:я|мы)\s+(?:протест\w*|провер\w*|использ\w*|попробов\w*)|"
     r"на\s+собственном\s+опыте|in\s+my\s+experience|"
-    r"\b(?:i|we)\s+(?:tested|tried|used|verified)\b)",
+    r"\b(?:i|we)\s+(?:tested|tried|used|verified)\b",
     re.IGNORECASE,
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")

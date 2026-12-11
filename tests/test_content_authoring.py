@@ -2403,7 +2403,7 @@ def test_a_body_that_opens_with_a_deeper_subheading_keeps_it(project: KapProject
 
 
 def test_a_truncated_section_verdict_is_asked_once_more(project: KapProject) -> None:
-    """A verdict cut by the output ceiling carries nothing; the same input is re-asked."""
+    """Обрезанный вердикт пустой; повтор просит только JSON, без правил и рассуждений."""
     page_id = _page_with_candidates(project, "https://example.com/truncated-verdict")
     task = _capture(project, page_id, "draft")
     task["plan"] = {**task["plan"], "executionMode": "auto"}
@@ -2441,7 +2441,8 @@ def test_a_truncated_section_verdict_is_asked_once_more(project: KapProject) -> 
     checks = [call[-1]["content"] for call in transport.calls
               if call[-1]["content"].startswith("Stage: fact_check\n")]
     assert len(checks) == 3
-    assert checks[0] == checks[1]
+    # Повтор компактный: те же данные, но без правил вычитки — экономит рассуждение.
+    assert "No reasoning" in checks[1] and "Check only this section" not in checks[1]
 
 
 def test_a_second_repair_round_runs_after_the_first_one_changed_the_draft(

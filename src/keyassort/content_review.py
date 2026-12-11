@@ -72,9 +72,12 @@ def _lemma(word: str) -> str:
     множественное и глагольные. Морфологическая точность не нужна: статья,
     источники и запросы считаются одним правилом, сходимость форм важнее
     правильности основы; язык страницы не требуется, покрываются любые языки
-    этих двух письменностей.
+    этих двух письменностей. -ies сводится к -y (agencies→agency), иначе
+    множественное осталось бы отдельным словом от исходной формы.
     shortcut: грубые списки окончаний, живой прогон покажет, что уточнить.
     """
+    if word.endswith("ies") and len(word) > 4:
+        word = word[:-3] + "y"
     if _CYRILLIC_SCRIPT_RE.search(word):
         endings, keep = _CYRILLIC_ENDINGS, 3
     else:
@@ -319,6 +322,10 @@ class ReviewStage:
         previous = self.state.get("selfCheck") or {}
         if previous.get("inputDigest") == binding:
             return previous
+        # Тошнота считается до пречека: структурная блокировка не должна
+        # прятать плотность с табло и из манифеста (rX-r3c: строки «Тошнота»
+        # не было, потому что пречек сработал раньше подсчёта).
+        density_findings = self._density_findings(draft, sections, records)
         if deterministic.get("issues"):
             checks = {
                 "schemaVersion": 1,
@@ -328,7 +335,7 @@ class ReviewStage:
                 "result": "blocked",
                 "note": "deterministic preflight",
                 "issues": list(deterministic["issues"]),
-                "findings": [],
+                "findings": density_findings,
                 "repairable": False,
                 "artifactVersionIds": list(artifact_ids),
                 "factChecks": [],
@@ -371,6 +378,12 @@ class ReviewStage:
             "supports is unsupported."
         )
 
+        _COMPACT_VERDICT = (
+            'Return only {"result":"passed|blocked","note":"...","issues":'
+            '[{"sectionId":"...","problem":"...","sentence":"...",'
+            '"evidenceIds":["..."]}]}. No reasoning, no restating the text.'
+        )
+
         def review(
             key: str,
             stage: str,
@@ -389,15 +402,32 @@ class ReviewStage:
                         max_output_tokens=self._output_limit(VERDICT_OUTPUT_TOKENS, stage),
                     )
                 except AuthoringResponseError as exc:
-                    # Обрезанный вердикт нечего разбирать: тот же вход просят ещё раз.
+                    # Обрезанный вердикт нечего разбирать: компактный повтор без
+                    # правил и рассуждений (rX-r1: вторая обрезка убила прогон
+                    # на 1923-й секунде оплаченной вычитки).
                     if "truncated" not in str(exc):
                         raise
-                    result = self._call(
-                        stage,
-                        prompt,
-                        data,
-                        max_output_tokens=self._output_limit(VERDICT_OUTPUT_TOKENS, stage),
-                    )
+                    try:
+                        result = self._call(
+                            stage,
+                            _COMPACT_VERDICT,
+                            data,
+                            max_output_tokens=self._output_limit(VERDICT_OUTPUT_TOKENS, stage),
+                        )
+                    except AuthoringResponseError as exc2:
+                        if "truncated" not in str(exc2):
+                            raise
+                        # Дважды обрезано: потеряна одна проверка, а не прогон.
+                        # Раздел остаётся непроверенным — вердикт честно blocked,
+                        # статья и квитанция остаются (П3), кэш не отравляется.
+                        return {
+                            "result": "blocked",
+                            "note": "verdict lost: the answer was truncated twice",
+                            "issues": [
+                                f"{stage}: verdict was truncated twice; "
+                                "the section stays unchecked"
+                            ],
+                        }
             if (
                 not isinstance(result, dict)
                 or result.get("result") not in ("passed", "blocked")
@@ -586,9 +616,9 @@ class ReviewStage:
                     issues.append(f"{sid}: {problem}")
                 else:
                     raise AuthoringResponseError("review finding is invalid")
-        # Тошнота — дефект, чинимый синонимами, а не отказ: считаем локально
-        # и кладём в findings, чтобы вердикт остался ремонтопригодным.
-        findings.extend(self._density_findings(draft, sections, records))
+        # Тошнота — дефект, чинимый синонимами, а не отказ: считается до
+        # пречека и кладётся в findings, чтобы вердикт остался ремонтопригодным.
+        findings.extend(density_findings)
         if inconsistent:
             issues.append("self-check passed with blocking issues")
         # П3: the pipeline never ends with nothing.  A finding is a defect
@@ -1188,6 +1218,10 @@ class ReviewStage:
                         "new facts: replace that keyword's repeats with synonyms "
                         "or pronouns where the sentence allows; the article title "
                         "and one heading per query keep the exact keyword. "
+                        # Синоним не должен сносить ключи секции: rX-r2 потерял
+                        # покрытие ключей ремонтом и упёрся в пречек.
+                        "Keep every SECTION KEYS term verbatim in the body: "
+                        "synonyms replace only the repeats beyond them. "
                         # Цитата может говорить «its» или «this tool»: продукт
                         # называет предложение вокруг неё, иначе вычитка не отнесёт.
                         "Name the product of every evidence line you use in the "
@@ -1197,6 +1231,9 @@ class ReviewStage:
                         'Return {"text":"revised markdown body"}.',
                         "SECTION: "
                         + section["heading"]
+                        + "\nSECTION KEYS:\n"
+                        + (", ".join(str(item) for item in section.get("keys") or [])
+                           or "none")
                         + "\nFINDINGS:\n"
                         + "\n".join(groups[sid])
                         + "\nORIGINAL BODY:\n"

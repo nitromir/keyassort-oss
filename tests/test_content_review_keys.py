@@ -19,7 +19,7 @@ from keyassort.content_authoring import (
     AuthoringPipeline,
     AuthoringVersionMismatch,
 )
-from keyassort.content_llm import FakeChatTransport, LLMProfile
+from keyassort.content_llm import ChatResult, FakeChatTransport, LLMProfile
 from keyassort.content_review import _density_overload, _keyword_density
 from test_content_authoring import (
     _capture,
@@ -442,6 +442,9 @@ def test_keyword_density_merges_word_forms_by_script() -> None:
         ["календари"],
     )
     assert list(ru) == ["календар"] and ru["календар"]["count"] == 3
+    # -ies сводится к -y: множественное не отделяется от исходной формы.
+    merged = _keyword_density("agencies agency", ["agency"], ["agencies"])
+    assert list(merged) == ["agency"] and merged["agency"]["count"] == 2
 
 
 def test_density_finding_addresses_the_sections_of_concentration(project) -> None:
@@ -486,6 +489,9 @@ def test_keyword_overload_is_repaired_with_synonyms(project) -> None:
     assert ('Keyword "' + word + '" is overused') in repairs[0]
     assert "Replace repeats with synonyms" in repairs[0]
     assert "one heading per query keep the exact keyword" in repairs[0]
+    # Ключи секции печатаются и оберегаются: синоним не сносит покрытие.
+    assert "SECTION KEYS" in repairs[0]
+    assert "Keep every SECTION KEYS term verbatim" in repairs[0]
     assert pipeline.state["runMetrics"]["density"] == {}
 
 
@@ -502,6 +508,72 @@ def test_spread_overload_still_addresses_a_section(project) -> None:
     assert [finding["word"] for finding in findings] == [word]
     assert findings[0]["sectionId"] == "s1"
     assert "1 of them sit in this section" in findings[0]["problem"]
+
+
+def test_a_twice_truncated_verdict_blocks_one_section_not_the_run(project) -> None:
+    """Дважды обрезанный вердикт — потеря одной проверки, а не смерть прогона."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/truncated-verdict"
+    )
+    cut = ChatResult(
+        text='{"result":"pas', input_tokens=10, output_tokens=5, total_tokens=15,
+        model="fake", finish_reason="length",
+    )
+    # s3 обрезается дважды: компактный повтор тоже режется — вердикт синтетический.
+    responses = (
+        prefix
+        + [PASSED] * 2
+        + [cut, cut]
+        + [PASSED] * 5
+        + [PASSED]
+    )
+    transport = FakeChatTransport(responses)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    result = pipeline.run()
+    assert result["checks"]["result"] == "blocked"
+    assert any("truncated twice" in issue for issue in result["checks"]["issues"])
+    facts = _stage(transport, "fact_check")
+    assert len(facts) == 9  # 7 секций + два обрезанных вызова s3
+    assert _stage(transport, "section_repair") == []
+    # П3: статья и квитанция остались, кэш не отравлен синтетикой.
+    assert result["draft"]["artifactVersionId"] in result["checks"]["artifactVersionIds"]
+    assert pipeline.state["editorialReviewStages"]
+
+
+def test_cyrillic_participles_are_not_first_hand_experience(project) -> None:
+    """«включая проверки» — причастие, а не первое лицо автора."""
+    page_id = _page_with_candidates(project, "https://example.com/cyr-experience")
+    task = _capture(project, page_id, "brief")
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    assert pipeline._invented("", "Мы сравнили планы, включая проверки календарей.") == []
+    assert pipeline._invented("", "Сервис описан без опыта, включая проверяемым путём.") == []
+    assert pipeline._invented("", "я протестировал сервис на своих данных")
+
+
+def test_density_stays_visible_when_the_preflight_blocks(project) -> None:
+    """rX-r3c: пречек-блокировка не прячет плотность с табло и из манифеста."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/density-preflight"
+    )
+    word = _spam_word(outline)
+    spam = " " + " ".join([word] * 12)
+    prefix[-3] = json.dumps({"text": bodies["s3"] + spam})
+    prefix[-7] = json.dumps({"text": bodies["s4"] + spam})
+    transport = FakeChatTransport(prefix)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    result = pipeline.run()
+    # Пречек блокирует (одинаковый хвост-«предложение» в s3 и s4), но плотность
+    # посчитана ДО него: находки в вердикте, числа на табло, манифест не молчит.
+    assert result["checks"]["result"] == "blocked"
+    assert result["checks"]["note"] == "deterministic preflight"
+    assert result["checks"]["issues"]
+    assert result["checks"]["findings"]
+    assert result["checks"]["findings"][0]["kind"] == "density"
+    assert result["checks"]["findings"][0]["word"] == word
+    assert pipeline.state["runMetrics"]["density"]
+    assert _stage(transport, "fact_check") == []
+    text = (pipeline.root / "run-report.md").read_text(encoding="utf-8")
+    assert "Тошнота" in text and word in text
 
 
 def test_run_report_carries_keyword_density(project) -> None:

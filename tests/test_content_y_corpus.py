@@ -515,6 +515,14 @@ def test_registered_quote_keeps_the_condition_it_was_verified_with() -> None:
     CorpusStage._same_attribution(
         {"product": "Calendly", "heading": "Get Pro"}, "Calendly", "Pro", ""
     )
+    # Условие записи — не всегда название тарифа («no credit card required»):
+    # заголовок карточки остаётся запасным и при заполненном условии.
+    CorpusStage._same_attribution(
+        {"conditions": "no credit card required", "heading": "Free scheduling software"},
+        "Cal.com",
+        "Free",
+        "",
+    )
 
 
 def test_known_refusals_are_recalled_into_the_selection_prompt(project) -> None:

@@ -152,6 +152,64 @@ def test_a_vendor_claim_from_reach_keeps_its_attribution(project, monkeypatch) -
     assert item["origin"] == "reach"
 
 
+def test_a_captured_page_is_saved_with_a_valid_attempt_id(project, monkeypatch) -> None:
+    pipeline = _pipeline(project)
+
+    class _Provider:
+        name = "jina"
+
+        def capture(self, url):
+            return {
+                "status": "ok",
+                "text": "Independent review body with pricing facts.",
+                "raw_text": "Independent review body with pricing facts.",
+                "title": "Independent review",
+                "truncated": False,
+                "finalUrl": url,
+                "httpStatus": 200,
+            }
+
+    monkeypatch.setattr(
+        "keyassort.content_reach.JinaReaderProvider.from_env",
+        classmethod(lambda cls: _Provider()),
+    )
+    added = pipeline._capture_reach(["https://independent.test/review"])
+    # save_capture принимает только hex-идентификатор попытки.
+    assert len(added) == 1
+    assert added[0] in pipeline.source_ids
+
+
+def test_the_vendor_domain_already_in_the_corpus_is_not_fetched_again(
+    project, monkeypatch
+) -> None:
+    pipeline = _pipeline(project)
+    vendor_url = str(
+        (pipeline._source_meta(pipeline.source_ids[0]) or {}).get("requestedUrl") or ""
+    )
+    host = vendor_url.split("//")[1].split("/")[0].removeprefix("www.")
+    assert host in pipeline._known_urls()
+
+    monkeypatch.setenv("XMLRIVER_USER", "user")
+    monkeypatch.setenv("XMLRIVER_KEY", "key")
+
+    class _Collector:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def collect_serp(self, phrases, engine, top, *, errors=None):
+            return {
+                phrase: [
+                    f"https://{host}/buy",
+                    "https://independent.test/review",
+                ]
+                for phrase in phrases
+            }
+
+    monkeypatch.setattr("keyassort.collect.XmlRiverCollector", _Collector)
+    urls = pipeline._reach_urls(["anything"])
+    assert urls == ["https://independent.test/review"]
+
+
 def test_the_board_carries_a_reach_line(project, monkeypatch) -> None:
     pipeline = _pipeline(project)
     monkeypatch.setattr(pipeline, "_reach_urls", lambda queries: [])

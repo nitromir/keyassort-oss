@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 from .content_authoring_common import (
     REACH_CALLS,
@@ -82,18 +83,32 @@ class ReachStage:
             for url in values:
                 if len(urls) >= REACH_PAGES:
                     return urls
-                if url not in urls and url not in known:
-                    urls.append(url)
+                if url in urls:
+                    continue
+                host = urlsplit(url).hostname or ""
+                if host.startswith("www."):
+                    host = host[4:]
+                if host in known:
+                    continue
+                urls.append(url)
         return urls
 
     def _known_urls(self) -> set[str]:
+        """URL и хосты корпуса: вендор уже в корпусе, догребать его страницы
+        не нужно — reach ищет независимые источники."""
         known: set[str] = set()
         for source_id in self.source_ids:
             meta = self._source_meta(source_id)
             for key in ("finalUrl", "requestedUrl"):
                 url = str(meta.get(key) or "")
-                if url:
-                    known.add(url)
+                if not url:
+                    continue
+                known.add(url)
+                host = urlsplit(url).hostname or ""
+                if host.startswith("www."):
+                    host = host[4:]
+                if host:
+                    known.add(host)
         return known
 
     def _capture_reach(self, urls: list[str]) -> list[str]:
@@ -120,7 +135,8 @@ class ReachStage:
                     project_id=project_id,
                     page_id=self.page_id,
                     task_id=self.task_id,
-                    attempt_id=f"reach-{uuid.uuid4().hex}",
+                    # Идентификатор попытки — hex, как у остальных захватов.
+                    attempt_id=uuid.uuid4().hex,
                     input_snapshot_id=self.snapshot_id,
                     requested_url=url,
                     provider=provider.name,

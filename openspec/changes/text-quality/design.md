@@ -46,6 +46,15 @@ rX-r3c («лучшая CRM для студии», матричный кейс, �
 - Позиционное смещение внимания: Liu et al., «Lost in the Middle: How Language Models Use Long Contexts», TACL 2024.
 - Main-content захват: Jina Reader API, https://jina.ai/reader/ (X-Target-Selector, X-Remove-Selector, срезание навигации и футеров по умолчанию).
 
+## Карта внедрения (детализация перед кодом)
+
+- Классификация едет в вызове outline, не отдельным stage; фолбэк без модели не запускает повтор плана.
+- Бриф: блок Page type rules, удалены Open questions/Limitations, gaps уходит ревьюеру.
+- Протечки: _leak_findings в content_review, local_findings = density + leak в оба пути _review_auto_draft.
+- Вода: стоп-слова RU/EN, _water_findings с базой-медианой плотности абзацев тел источников; решения delete/compress/enrich; runMetrics.water.
+- Корм: brief блок Source bodies (SOURCE_FEED_CHARS, comparable-тела по краям); секция и факт-чек: тела авторизуют факты; JinaReaderProvider + X-Remove-Selector; direct-urllib — харнесс воркера, чистка уходит в ТЗ воркеру.
+- Версия: PROMPT_VERSION переходит на content-authoring-8.
+
 ## Границы
 
 - Плотность — прокси: ловит связки и пустые обороты, не «банальность»; семантическую новизну не меряем.

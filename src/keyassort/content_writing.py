@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 from .content import ContentError
+from .content_page_rules import page_rules_text
 from .content_llm import fits_call
 from typing import Any
 import json
 import re
 
 from .content_authoring_common import (
+    _drop_rules_block,
     ANSWER_FIRST_MIN_CHARS,
     AuthoringBlocked,
     AuthoringError,
@@ -80,7 +82,36 @@ class WritingStage:
         add("- Every factual sentence must trace to an evidence address listed below.")
         add(f"- Overall intent: {outline.get('intent') or 'not stated'}")
         add(f"- Format: {outline.get('format') or 'not stated'}")
-        add("")
+
+        # text-quality 1.2: жёсткие правила типа страницы — в писательский бриф.
+        page_type = self.state.get("pageType") or {}
+        rules = page_rules_text(
+            str(page_type.get("site") or ""), str(page_type.get("page") or "")
+        )
+        if page_type or rules:
+            add("## Page type rules")
+            add("")
+            add(f"- Site type: {page_type.get('site') or 'unclassified'}")
+            add(f"- Page type: {page_type.get('page') or 'unclassified'}")
+            intents = page_type.get("intents") or {}
+            if intents:
+                add(
+                    "- Intent shares: "
+                    + ", ".join(
+                        f"{key} {round(float(value), 2)}"
+                        for key, value in sorted(
+                            intents.items(), key=lambda kv: -kv[1]
+                        )
+                    )
+                )
+            add(
+                "- Tables, numbered lists and links to the listed sources are "
+                "expected where these rules require them."
+            )
+            if rules:
+                add("")
+                add(rules)
+            add("")
 
         add("## Selected sources")
         add("")
@@ -151,7 +182,9 @@ class WritingStage:
                 None,
             )
             if selection is not None:
-                add("- Evidence selection: " + _canonical(selection))
+                # text-quality 1.3: gaps — диагностика ревью, писателю не показываем.
+                shown = {k: v for k, v in selection.items() if k != "gaps"}
+                add("- Evidence selection: " + _canonical(shown))
             for evidence_id in section.get("evidenceIds") or []:
                 item = evidence.get(evidence_id)
                 if item:
@@ -191,36 +224,13 @@ class WritingStage:
         )
         add("")
 
-        add("## Open questions")
-        add("")
-        questions = [
-            f"limitation {item.get('kind')}: {item.get('reason')}"
-            for item in map_payload.get("limitations") or []
-        ]
-        questions.extend(
-            f"section {section['sectionId']} has no evidence address"
-            for section in outline["sections"]
-            if not section.get("evidenceIds")
-        )
-        if questions:
-            for question in questions:
-                add(f"- {question}")
-        else:
-            add("- None recorded.")
-        add("")
-
-        if map_payload.get("limitations"):
-            add("## Limitations")
-            add("")
-            for item in map_payload["limitations"]:
-                add(f"- {item['kind']}: {item['reason']}")
-            add("")
-
+        # text-quality 1.3: машинная диагностика не протекает в бриф писателя;
+        # ревьюер берёт её из state (см. _self_check_context).
         text = "\n".join(lines).rstrip() + "\n"
         self.state["briefSha256"] = _digest(text)
         self.state["briefText"] = text
         self._save()
-        return self.state["map"], text
+        return map_payload, text
 
     def _allowed_links(self) -> set[str]:
         plan = self.task.get("plan") or {}
@@ -632,7 +642,9 @@ class WritingStage:
         """KA-AUTO-04: self-check получает бриф, диспозиции, факты и запреты."""
         map_payload = self.state.get("map") or {}
         outline = self.state.get("outline") or {}
-        brief_text = str(self.state.get("briefText") or "")
+        # Правила типа — контракт писателя: ревьюеру они не нужны, а контекст
+        # вычитки не должен пересекать границу куска из-за них.
+        brief_text = _drop_rules_block(str(self.state.get("briefText") or ""))
         lines = [
             "ARTICLE UNDER REVIEW:",
             subject or "(empty)",
@@ -678,6 +690,17 @@ class WritingStage:
                     for item in self.state.get("evidence") or []
                 ],
                 ensure_ascii=False,
+            ),
+            "",
+            "CORPUS LIMITATIONS AND SECTION GAPS (reviewer-only, never article text):",
+            *(
+                f"- limitation {item.get('kind')}: {item.get('reason')}"
+                for item in map_payload.get("limitations") or []
+            ),
+            *(
+                f"- section {item.get('sectionId')}: {gap}"
+                for item in map_payload.get("evidenceSelections") or []
+                for gap in item.get("gaps") or []
             ),
             "",
             "PRODUCT PROHIBITIONS:",

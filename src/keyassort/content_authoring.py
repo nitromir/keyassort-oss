@@ -82,7 +82,7 @@ __all__ = [
     "write_authoring_checkpoint",
 ]
 
-PROMPT_VERSION = "content-authoring-7"
+PROMPT_VERSION = "content-authoring-8"
 # Контракты этапов версионируются отдельно от текста промптов: смена правил
 # вычитки не должна оплачивать повторное чтение источников.
 VERSION_STAGES = ("reading", "evidence", "ranking", "draft", "review")
@@ -95,7 +95,8 @@ VERSION_READING_STATE = ("checkpoints", "assessments", "evidence")
 # Повторённая фактура вокруг тела: адреса источников и цитаты уже приходят
 # отдельно, поэтому в срезе этот блок не нужен (при переполнении он уходит
 # первым). Незнакомая рубрика остаётся ручным требованием и возвращает бриф.
-SELF_CHECK_INPUT_BYTES = 12000
+# text-quality: бриф несёт блок правил типа (~2 КБ) — кусок вычитки вырос.
+SELF_CHECK_INPUT_BYTES = 24576
 # A billed answer with unusable evidence is re-asked for the same chunk before
 # the whole source is failed; the alternative is discarding every accepted chunk.
 # One durable row per model call: bytes, counts, reservation and real usage.
@@ -219,6 +220,20 @@ def _render_run_report(report: dict, events: list | None = None) -> str:
                     density.items(), key=lambda kv: -int(kv[1].get("count") or 0)
                 )
             )
+        )
+
+    page_type = report.get("pageType") or {}
+    if page_type:
+        intents = ", ".join(
+            f"{key} {round(float(value), 2)}"
+            for key, value in sorted(
+                (page_type.get("intents") or {}).items(), key=lambda kv: -kv[1]
+            )
+        )
+        lines.append(
+            "Тип страницы: "
+            + f"{page_type.get('site') or '-'} / {page_type.get('page') or '-'}"
+            + (f" [{intents}]" if intents else "")
         )
 
     if events:
@@ -613,6 +628,7 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
             "truncated": metrics.get("truncated") or {},
             "salvage": metrics.get("salvage") or {},
             "density": metrics.get("density") or {},
+            "pageType": self.state.get("pageType") or {},
             "floorLifts": metrics.get("floorLifts") or {},
             "refusals": {
                 stage: {

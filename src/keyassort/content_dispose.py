@@ -6,6 +6,7 @@ from __future__ import annotations
 from .content_artifacts import validate_row_dispositions
 from .content_authoring_common import AuthoringBlocked, AuthoringError, AuthoringResponseError, _canonical, _digest
 from .content_clusters import CPU_GROUPING_VERSION, cluster_rows
+from .content_page_rules import intent_ids, page_ids, site_ids
 from .content_grouping import expand_groups
 from typing import Any, Mapping
 
@@ -35,6 +36,74 @@ def _outline_row_budget() -> int:
 
 class DisposeStage:
     """Outline building and row disposal."""
+    _COMPARISON_HINT_RE = re.compile(
+        r"сравн|vs\.?\b|лучш|топ\b|рейтинг|compare|best|versus",
+        re.IGNORECASE,
+    )
+
+    def _normalize_page_type(self, payload: dict[str, Any]) -> None:
+        """Классификация страницы из ответа плана; фолбэк локальный."""
+        value = payload.get("pageType")
+        if isinstance(value, dict):
+            site = str(value.get("site") or "").strip()
+            page = str(value.get("page") or "").strip()
+            intents: dict[str, float] = {}
+            for key, share in (value.get("intents") or {}).items():
+                if (
+                    isinstance(key, str)
+                    and key.strip()
+                    and not isinstance(share, bool)
+                    and isinstance(share, (int, float))
+                    and float(share) > 0
+                ):
+                    intents[key.strip()] = float(share)
+            total = sum(intents.values())
+            if site and page and intents and total > 0:
+                payload["pageType"] = {
+                    "site": site,
+                    "page": page,
+                    "intents": {k: round(v / total, 3) for k, v in intents.items()},
+                }
+                return
+        # План не классифицировал страницу: фолбэк не запускает повтор
+        # плана, чтобы старые ответы без pageType не платили за директиву.
+        rows = " ".join(
+            str(row.get("text") or row.get("masterText") or "")
+            for row in self.snapshot.get("rows") or []
+        )
+        payload["pageType"] = {
+            "site": "",
+            "page": "",
+            "fallback": True,
+            "intents": (
+                {"comparison": 0.6, "informational": 0.4}
+                if self._COMPARISON_HINT_RE.search(rows)
+                else {"informational": 1.0}
+            ),
+        }
+        self.state.setdefault("runMetrics", {}).setdefault("planFixes", {})[
+            "pageTypeFallback"
+        ] = 1
+
+    def _intent_plan_gap(self, payload: Mapping[str, Any]) -> bool:
+        """Доминирующий интент обязан получить секцию своей структуры."""
+        classification = payload.get("pageType") or {}
+        if classification.get("fallback"):
+            return False
+        intents = classification.get("intents") or {}
+        if not intents or max(intents.values()) < 0.5:
+            return False
+        if max(intents.items(), key=lambda kv: kv[1])[0] != "comparison":
+            return False
+        for section in payload.get("sections") or []:
+            haystack = " ".join(
+                [str(section.get("heading") or ""), str(section.get("intent") or "")]
+                + [str(key) for key in section.get("keys") or []]
+            )
+            if self._COMPARISON_HINT_RE.search(haystack):
+                return False
+        return True
+
     def _limitations(
         self, existing: list[dict[str, Any]] | None = None
     ) -> list[dict[str, Any]]:
@@ -163,17 +232,49 @@ class DisposeStage:
                     "section:<id>. Keys must be real sequences from the rows. "
                     "writeOrder lists every section once in dependency order; write "
                     "facts and comparisons before the introduction. Sections remain "
-                    "listed in publication order. Reconcile the source maps: say what "
-                    "two editorial reviews repeat, what the vendor pages confirm, and "
-                    "which reader question still has no answer."
+                    "listed in publication order. Reconcile the source maps: name "
+                    "what independent sources repeat and what only vendor pages "
+                    "claim. Classify the page first: return pageType with site, "
+                    "page and intents (shares between 0 and 1 that sum to 1) using "
+                    "ONLY the ids from PAGE TYPE IDS; the plan must deliver the "
+                    "dominant intent's structural duty (a comparison page needs a "
+                    "section that compares the named products side by side; a guide "
+                    "needs steps)."
                 ),
                 f"READER INTENT\n{_canonical(self.state.get('readerIntent') or {})}"
                 f"\n\nROWS\n{row_text}\n\nEVIDENCE\n{evidence_index}"
-                + f"\n\nSOURCE MAPS\n{self._source_maps_text()}",
+                + f"\n\nSOURCE MAPS\n{self._source_maps_text()}"
+                + "\n\nPAGE TYPE IDS\nintents: "
+                + ", ".join(intent_ids() or ("informational",))
+                + "\npages: "
+                + ", ".join(page_ids() or ("article",))
+                + "\nsites: "
+                + ", ".join(site_ids() or ("media",)),
                 # Эко режет план на 8192 (измерено: finish length, JSON не собран):
                 # рассуждение вслух съедает запас, а вход у этого вызова мал.
                 max_output_tokens=self._output_limit(self._output_ceiling()),
             )
+        # text-quality 1.1/1.5: классификация едет в ответе плана; план
+        # обязан обслужить доминирующий интент, иначе один повтор с директивой.
+        self._normalize_page_type(payload)
+        if self._intent_plan_gap(payload):
+            payload = self._call(
+                "outline",
+                "Design one article. Return the same JSON shape as the previous "
+                "plan. The dominant intent is comparison: the plan MUST include "
+                "a section that compares the named products side by side; keep "
+                "every other section and disposition.",
+                "PREVIOUS PLAN\n"
+                + _canonical(payload)
+                + "\n\nREADER INTENT\n"
+                + _canonical(self.state.get("readerIntent") or {}),
+                max_output_tokens=self._output_limit(self._output_ceiling()),
+            )
+            self._normalize_page_type(payload)
+            self.state.setdefault("runMetrics", {}).setdefault("planFixes", {})[
+                "intent"
+            ] = 1
+        self.state["pageType"] = payload.get("pageType") or {}
         self._normalize_plan_sections(payload)
         self._validate_outline_structure(payload)
         payload.setdefault(

@@ -20,7 +20,7 @@ from keyassort.content_authoring import (
     AuthoringVersionMismatch,
 )
 from keyassort.content_llm import ChatResult, FakeChatTransport, LLMProfile
-from keyassort.content_review import _density_overload, _keyword_density
+from keyassort.content_review import _density_overload, _keyword_density, _leak_findings
 from test_content_authoring import (
     _capture,
     _grouped,
@@ -842,3 +842,124 @@ def test_incompatible_reread_starts_only_after_approval(project) -> None:
     assert done["approved"] is True
     assert approved.transport.calls == []
     assert approved.state["rowUnits"] in (None, {})
+
+
+# --- text-quality 1.x: правила типа и анти-протечки ------------------------
+
+
+def test_brief_carries_page_type_rules_without_machine_blocks(project) -> None:
+    """Правила типа — в бриф; машинная диагностика — только у ревьюера."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/page-type-rules"
+    )
+    transport = FakeChatTransport(prefix + [PASSED] * 9)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    pipeline.run()
+    brief = pipeline.state["briefText"]
+    assert "## Page type rules" in brief
+    assert "Не писать раздел" in brief  # универсальный минимум из docs/page-types.md
+    assert "## Open questions" not in brief
+    assert "## Limitations" not in brief
+    assert '"gaps"' not in brief
+    context = pipeline._self_check_context(str(pipeline.state.get("draft") or ""))
+    assert "CORPUS LIMITATIONS AND SECTION GAPS" in context
+
+
+def test_leak_markers_become_findings_not_blocks() -> None:
+    """Маркеры улик и словарь реестра — находка правки, не блокировка пречека."""
+    sections = [{"sectionId": "s1", "keys": ["crm"]}]
+    records = {
+        "s1": {
+            "text": (
+                "Первый абзац с фактом: цена 990 рублей в месяц.\n\n"
+                "Второй абзац пересказывает диагностику: в исходных картах нет "
+                "двух редакционных обзоров (e2), поэтому вывод не установлен."
+            )
+        }
+    }
+    findings = _leak_findings("", sections, records)
+    assert len(findings) == 1
+    assert findings[0]["kind"] == "leak" and findings[0]["sectionId"] == "s1"
+    assert "Registry language leaked" in findings[0]["problem"]
+    assert "редакционных обзор" in findings[0]["sentence"]
+
+
+def test_comparison_intent_rebuilds_the_plan_once(project) -> None:
+    """Доминирует comparison без секции сравнения — один повтор плана."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/intent-gap"
+    )
+    classified = json.loads(prefix[6])
+    classified["pageType"] = {
+        "site": "media",
+        "page": "comparison",
+        "intents": {"comparison": 0.7, "informational": 0.3},
+    }
+    fixed = json.loads(prefix[6])
+    fixed["pageType"] = classified["pageType"]
+    fixed["sections"][0]["heading"] = "Comparison of the options"
+    fixed["sections"][0]["intent"] = "compare the options side by side"
+    responses = (
+        prefix[:6]
+        + [json.dumps(classified), json.dumps(fixed)]
+        + prefix[7:]
+        + [PASSED] * 9
+        + [
+            json.dumps(
+                {
+                    "text": bodies["s1"]
+                    + "\n\n| Criterion | Option A | Option B |\n|---|---|---|\n"
+                    "| Price | 10 | 20 |"
+                }
+            )
+        ]
+        + [PASSED] * 2
+    )
+    transport = FakeChatTransport(responses)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    pipeline.run()
+    outlines = _stage(transport, "outline")
+    assert len(outlines) == 2
+    assert "dominant intent is comparison" in outlines[1]
+    assert (
+        pipeline.state["outline"]["sections"][0]["heading"]
+        == "Comparison of the options"
+    )
+    assert pipeline.state["pageType"]["intents"]["comparison"] == 0.7
+    assert pipeline.state["runMetrics"]["planFixes"]["intent"] == 1
+
+
+def test_comparison_requires_a_table(project) -> None:
+    """Classification comparison без таблицы — дефект, чинится правкой."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/comparison-table"
+    )
+    classified = json.loads(prefix[6])
+    classified["pageType"] = {
+        "site": "media",
+        "page": "comparison",
+        "intents": {"comparison": 0.7, "informational": 0.3},
+    }
+    classified["sections"][0]["heading"] = "Comparison of the options"
+    classified["sections"][0]["intent"] = "compare the options side by side"
+    prefix[6] = json.dumps(classified)
+    table = (
+        bodies["s1"]
+        + "\n\n| Criterion | Option A | Option B |\n|---|---|---|\n"
+        "| Price | 10 | 20 |\n| Support | chat | email |"
+    )
+    responses = (
+        prefix
+        + [PASSED] * len(PUBLICATION)
+        + [PASSED]
+        + [json.dumps({"text": table})]
+        + [PASSED] * 2
+    )
+    transport = FakeChatTransport(responses)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    result = pipeline.run()
+    assert result["checks"]["result"] == "passed"
+    repairs = _stage(transport, "section_repair")
+    assert len(repairs) == 1
+    assert "comparison table" in repairs[0]
+    assert pipeline.state["sections"]["s1"]["text"] == table

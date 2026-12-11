@@ -809,6 +809,7 @@ def sections_for_writing(
 BRIEF_GLOBAL_BLOCKS = (
     "Page identity",
     "Answer-first and style rules",
+    "Page type rules",
     "Product boundaries",
 )
 BRIEF_OPTIONAL_BLOCKS = ("Open questions", "Limitations")
@@ -934,10 +935,24 @@ def _mentions(body: str, sentence: str) -> bool:
     folded_body = " ".join(body.split()).casefold()
     folded = " ".join(sentence.split()).casefold()
     return bool(folded) and folded in folded_body
+def _drop_rules_block(brief: str) -> str:
+    """Правила типа — контракт писателя: ревьюеру блок не нужен, а объём
+    съедает бюджет вычитки лишним куском (text-quality 1.2)."""
+    kept: list[str] = []
+    in_rules = False
+    for line in brief.splitlines():
+        if line.startswith("## "):
+            in_rules = line[3:].strip() == "Page type rules"
+        if in_rules:
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def _review_brief(brief: str) -> str:
     """Выборка доказательств развёрнута цитатами ниже: её JSON только дублирует их."""
     return "\n".join(
         line
-        for line in brief.splitlines()
+        for line in _drop_rules_block(brief).splitlines()
         if not line.startswith("- Evidence selection: ")
     )

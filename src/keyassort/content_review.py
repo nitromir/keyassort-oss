@@ -138,6 +138,50 @@ def _density_overload(stats: Mapping[str, Any]) -> dict[str, Any]:
 
 
 
+_LEAK_RE = re.compile(
+    r"\((?:e\d+)\)|исходн\w*\s+карт\w*|редакционн\w*\s+обзор\w*|evidence\s+address",
+    re.IGNORECASE,
+)
+
+
+def _leak_findings(
+    draft: str, sections: list, records: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """Протечка реестра в читательский текст: маркеры (eN) и словарь ревью.
+
+    Находка, а не deterministic-issue: чинится правкой, не блокировкой.
+    draft печатается целиком ниже; адрес секции берётся из records.
+    """
+    del draft
+    findings: list[dict[str, Any]] = []
+    for section in sections:
+        sid = str(section.get("sectionId") or "")
+        text = str((records.get(sid) or {}).get("text") or "")
+        match = _LEAK_RE.search(text)
+        if not match:
+            continue
+        start = text.rfind("\n\n", 0, match.start()) + 2
+        end = text.find("\n\n", match.start())
+        paragraph = text[start : end if end != -1 else len(text)].strip()
+        sentence = (_SENTENCE_SPLIT_RE.split(paragraph)[0] or "")[:200]
+        findings.append(
+            {
+                "sectionId": sid,
+                "kind": "leak",
+                "evidenceIds": [],
+                "sentence": sentence,
+                "problem": (
+                    "Registry language leaked into reader text: '"
+                    + match.group().strip()
+                    + "'. Remove evidence markers and registry vocabulary; "
+                    "the reader must not see internal addresses or corpus "
+                    "limitations."
+                ),
+            }
+        )
+    return findings
+
+
 class ReviewStage:
     """Auto review, self-check and draft repair."""
     def _review_common(self) -> list[Any]:
@@ -326,6 +370,12 @@ class ReviewStage:
         # прятать плотность с табло и из манифеста (rX-r3c: строки «Тошнота»
         # не было, потому что пречек сработал раньше подсчёта).
         density_findings = self._density_findings(draft, sections, records)
+        # Протечки реестра — дефект рядом с тошнотой: чинится, не блокирует.
+        local_findings = (
+            density_findings
+            + _leak_findings(draft, sections, records)
+            + self._structure_findings(draft, sections)
+        )
         if deterministic.get("issues"):
             checks = {
                 "schemaVersion": 1,
@@ -335,7 +385,7 @@ class ReviewStage:
                 "result": "blocked",
                 "note": "deterministic preflight",
                 "issues": list(deterministic["issues"]),
-                "findings": density_findings,
+                "findings": local_findings,
                 "repairable": False,
                 "artifactVersionIds": list(artifact_ids),
                 "factChecks": [],
@@ -618,7 +668,7 @@ class ReviewStage:
                     raise AuthoringResponseError("review finding is invalid")
         # Тошнота — дефект, чинимый синонимами, а не отказ: считается до
         # пречека и кладётся в findings, чтобы вердикт остался ремонтопригодным.
-        findings.extend(density_findings)
+        findings.extend(local_findings)
         if inconsistent:
             issues.append("self-check passed with blocking issues")
         # П3: the pipeline never ends with nothing.  A finding is a defect
@@ -1042,6 +1092,37 @@ class ReviewStage:
                     continue
                 issues.append(f"unsupported product promise: {match.group().strip()}")
         return issues
+
+    def _structure_findings(
+        self, draft: str, sections: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Comparison обязан дать таблицу сравнения; фолбэк не караем.
+
+        shortcut: структурная обязанность проверяется только для классификации
+        от модели; фолбэк по словам строк слишком груб для находки.
+        """
+        page_type = self.state.get("pageType") or {}
+        if page_type.get("fallback") or not sections:
+            return []
+        intents = page_type.get("intents") or {}
+        dominant = max(intents, key=lambda key: intents[key]) if intents else ""
+        if dominant != "comparison" and str(page_type.get("page") or "") != "comparison":
+            return []
+        if re.search(r"^\s*\|.+\|\s*$", draft, re.MULTILINE):
+            return []
+        return [
+            {
+                "sectionId": str(sections[0].get("sectionId") or ""),
+                "kind": "structure",
+                "evidenceIds": [],
+                "sentence": "",
+                "problem": (
+                    "The dominant intent is comparison but the article has no "
+                    "comparison table: add a markdown table (criterion x option) "
+                    "and a verdict on who should pick what."
+                ),
+            }
+        ]
 
     def _density_findings(
         self, draft: str, sections: list[dict[str, Any]], records: Mapping[str, Any]

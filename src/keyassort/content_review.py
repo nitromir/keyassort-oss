@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import re
 
 from .content_llm import LLMProfile, input_budget
 from typing import Any, Mapping
@@ -42,6 +43,12 @@ def _self_check_input_bytes() -> int:
     # SELF_CHECK_INPUT_BYTES: тесты патчат keyassort.content_authoring, читаем динамически.
     import keyassort.content_authoring
     return keyassort.content_authoring.SELF_CHECK_INPUT_BYTES
+
+
+def _names_a_product(text: str, names: list[str]) -> bool:
+    return any(
+        re.search(rf"\b{re.escape(name)}\b", text, re.IGNORECASE) for name in names
+    )
 
 
 class ReviewStage:
@@ -931,6 +938,17 @@ class ReviewStage:
         issues.extend(self._product_promises(draft))
         return issues
 
+    def _named_products(self) -> list[str]:
+        """Every product the reading named; a missed name is a false block."""
+        return sorted(
+            {
+                name.strip()
+                for item in (self.state.get("sourceMaps") or {}).values()
+                for name in item.get("entities") or []
+                if isinstance(name, str) and name.strip()
+            }
+        )
+
     def _product_promises(self, draft: str) -> list[str]:
         """KA-AUTO-04: обещание о нашем продукте без подтверждённого product_fact.
 
@@ -941,13 +959,21 @@ class ReviewStage:
         if self._confirmed_product_facts():
             return []
         issues: list[str] = []
+        named = self._named_products()
         for sentence in _SENTENCE_SPLIT_RE.split(draft):
             for match in _PRODUCT_PROMISE_RE.finditer(sentence):
+                before = sentence[: match.start()]
                 # A question about a generic tool is not our own promise; an
                 # asserted "our product" remains a promise even in that sentence.
-                if match.group().casefold().startswith(
-                    "the "
-                ) and _CONDITIONAL_PREFIX_RE.search(sentence[: match.start()]):
+                # A product named before "the product" is its referent: the
+                # sentence describes that product, it does not promise ours.
+                # shortcut: the referent is sought in this sentence only, a bare
+                # "the product" opening the next sentence still blocks; upgrade
+                # when a live draft shows that anaphora.
+                if match.group().casefold().startswith("the ") and (
+                    _CONDITIONAL_PREFIX_RE.search(before)
+                    or _names_a_product(before, named)
+                ):
                     continue
                 issues.append(f"unsupported product promise: {match.group().strip()}")
         return issues

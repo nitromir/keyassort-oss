@@ -2592,6 +2592,31 @@ def test_conditional_clause_does_not_hide_own_product_promise(project: KapProjec
     assert not pipeline._product_promises("Ask whether the tool can support a larger team.")
 
 
+def test_named_product_before_generic_subject_is_not_our_promise(
+    project: KapProject,
+) -> None:
+    """KA-AUTO-04 boundary: a sentence about a named product describes it."""
+    page_id = _page_with_candidates(project, "https://example.com/named-product")
+    task = _capture(project, page_id, "brief")
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    pipeline.state["sourceMaps"] = {
+        f"s{index}": {"entities": [f"Vendor{index}"] * 3} for index in range(6)
+    }
+    pipeline.state["sourceMaps"]["s9"] = {"entities": ["Setmore"]}
+    # Седьмой по упоминаниям продукт вне _known_products, но блок не ложный.
+    assert "Setmore" not in pipeline._known_products()
+    assert pipeline._product_promises(
+        "Setmore lists a free plan for up to 4 users; it also says the product "
+        "provides 24/7 automated online booking, reminders, and payments."
+    ) == []
+    # Без поименованного референта родовое подлежащее — наше обещание.
+    assert pipeline._product_promises("The tool can schedule every appointment.")
+    # «our product» остаётся обещанием и рядом с чужим продуктом.
+    assert pipeline._product_promises(
+        "Setmore is cheaper, but our product can book clients automatically."
+    )
+
+
 def test_competitor_product_fact_is_demoted_to_source_claim(
     project: KapProject,
 ) -> None:

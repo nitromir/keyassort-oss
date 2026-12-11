@@ -711,7 +711,10 @@ class AuthoringPipeline(
             return 0
         max_ok = int(summary.get("maxOk") or 0)
         if max_ok <= 0:
-            return 0
+            # Этап уже обрезался и ни разу не ответил целиком: пола нет, а
+            # дефолт снова обрежется. Единственный честный запас — потолок
+            # профиля: иначе прогон падает на первом же вызове.
+            return int(ceiling) if isinstance(ceiling, int) and ceiling > 0 else 0
         floor = 4 * max_ok
         if isinstance(ceiling, int) and ceiling > 0:
             return min(floor, ceiling)

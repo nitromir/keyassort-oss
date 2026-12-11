@@ -1328,9 +1328,10 @@ def test_output_stats_floor_follows_successful_answers(project) -> None:
     # Без обрезок пол нулевой, даже если успешные ответы большие.
     pipeline._record_output_stat("select_evidence", 1400, "stop")
     assert pipeline._output_limit(1600, "select_evidence") == 1600
-    # Одна обрезка ещё не даёт пола: обрезанный out — это кап, а не потребность.
+    # Обрезанный ответ без единого успешного: пола нет, дефолт обрежется
+    # снова, поэтому этап получает потолок профиля (живой прогон rX-r2e).
     pipeline._record_output_stat("select_evidence", 1600, "length")
-    assert pipeline._output_limit(1600, "select_evidence") == 1600
+    assert pipeline._output_limit(1600, "select_evidence") == 32768
     # Успешный ответ после обрезки оценивает потребность: 4 x его out.
     pipeline._record_output_stat("select_evidence", 2000, "stop")
     assert pipeline._output_limit(1600, "select_evidence") == 8000

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -19,6 +20,7 @@ from keyassort.content_authoring import (
     AuthoringVersionMismatch,
 )
 from keyassort.content_llm import FakeChatTransport, LLMProfile
+from keyassort.content_review import _density_overload, _keyword_density
 from test_content_authoring import (
     _capture,
     _grouped,
@@ -408,6 +410,84 @@ def test_every_finding_is_repaired_within_the_round_budget(project) -> None:
         assert pipeline.state["sections"][sid]["text"] == repaired[sid]
     assert len(_stage(transport, "section_repair")) == 3
     assert not any("rounds exhausted" in issue for issue in result["checks"]["issues"])
+
+
+def test_keyword_density_counts_words_against_the_source_median() -> None:
+    """Изолированный подсчёт: числа известны заранее, модель не участвует."""
+    draft = " ".join(["free"] * 30 + ["software"] * 12 + ["plain"] * 58)
+    bodies = ["free " + "filler " * 19, "free " + "filler " * 19]
+    stats = _keyword_density(draft, bodies, ["free booking software"])
+    assert stats["free"] == {"count": 30, "article": 300.0, "base": 50.0, "ratio": 6.0}
+    assert stats["software"] == {"count": 12, "article": 120.0, "base": 0.0, "ratio": None}
+    assert "booking" not in stats
+    assert set(_density_overload(stats)) == {"free", "software"}
+
+
+def _spam_word(outline: dict) -> str:
+    key = outline["sections"][0]["keys"][0]
+    return max(re.findall(r"[a-z]{4,}", key.lower()), key=len)
+
+
+def test_density_finding_addresses_the_sections_of_concentration(project) -> None:
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/density-finding"
+    )
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    word = _spam_word(outline)
+    spam = bodies["s3"] + " " + " ".join([word] * 12)
+    records = {sid: {"text": spam if sid == "s3" else bodies[sid]} for sid in PUBLICATION}
+    draft = "\n\n".join(bodies[sid] for sid in PUBLICATION) + " " + " ".join([word] * 12)
+    findings = pipeline._density_findings(draft, outline["sections"], records)
+    assert [finding["sectionId"] for finding in findings] == ["s3"]
+    assert findings[0]["kind"] == "density" and findings[0]["word"] == word
+    assert findings[0]["problem"].startswith('Keyword "' + word + '" is overused')
+    density = pipeline.state["runMetrics"]["density"]
+    assert density[word]["count"] >= 20 and density[word]["ratio"] is None
+
+
+def test_keyword_overload_is_repaired_with_synonyms(project) -> None:
+    """Тошнота — дефект: чинится синонимами, вердикт остаётся passed."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/density-repair"
+    )
+    word = _spam_word(outline)
+    prefix[-3] = json.dumps({"text": bodies["s3"] + " " + " ".join([word] * 12)})
+    repaired = bodies["s3"] + " The claim now cites its source."
+    responses = (
+        prefix
+        + [PASSED] * len(PUBLICATION)
+        + [PASSED]
+        + [json.dumps({"text": repaired})]
+        + [PASSED] * 2
+    )
+    transport = FakeChatTransport(responses)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    result = pipeline.run()
+    assert result["checks"]["result"] == "passed", result["checks"].get("issues")
+    assert pipeline.state["sections"]["s3"]["text"] == repaired
+    repairs = _stage(transport, "section_repair")
+    assert len(repairs) == 1
+    assert ('Keyword "' + word + '" is overused') in repairs[0]
+    assert "Replace repeats with synonyms" in repairs[0]
+    assert "one heading per query keep the exact keyword" in repairs[0]
+    assert pipeline.state["runMetrics"]["density"] == {}
+
+
+def test_run_report_carries_keyword_density(project) -> None:
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/density-board"
+    )
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    word = _spam_word(outline)
+    spam = bodies["s3"] + " " + " ".join([word] * 12)
+    records = {sid: {"text": spam if sid == "s3" else bodies[sid]} for sid in PUBLICATION}
+    draft = "\n\n".join(records[sid]["text"] for sid in PUBLICATION)
+    assert pipeline._density_findings(draft, outline["sections"], records)
+    pipeline._write_run_report()
+    report = json.loads((pipeline.root / "run-report.json").read_text(encoding="utf-8"))
+    assert report["density"][word]["count"] >= 12
+    text = (pipeline.root / "run-report.md").read_text(encoding="utf-8")
+    assert "Тошнота" in text and word in text
 
 
 # --- 6.4 редакционная проверка перед passed ---------------------------------

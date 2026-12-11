@@ -767,6 +767,13 @@ CORPUS_FUSED = 60
 CORPUS_CARD_LINES = 10
 CORPUS_CARDS_PER_PRODUCT = 2
 CORPUS_PRODUCTS = 6
+
+# Тошнота: перебор монослова запроса = плотность статьи строго выше
+# KEYWORD_DENSITY_TOLERANCE × медианы источников (замер r5-mem5: «free»
+# 9,6x при 94 вхождениях). Минимум KEYWORD_DENSITY_FLOOR вхождений: раз
+# упомянуть слово запроса в каждой секции — норма, не спам.
+KEYWORD_DENSITY_TOLERANCE = 3
+KEYWORD_DENSITY_FLOOR = 10
 CORPUS_RESERVE_TOKENS = 512
 CORPUS_INPUT_TOKENS = 6000
 def _shown_address_line(shown: set[tuple[str, int]]) -> str:

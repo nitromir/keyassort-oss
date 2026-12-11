@@ -204,6 +204,23 @@ def _render_run_report(report: dict, events: list | None = None) -> str:
         per_stage("Salvage:", report.get("salvage") or {}),
         per_stage("Отказы (код=счёт):", flat_refusals),
     ]
+    density = report.get("density") or {}
+    if density:
+        lines.append(
+            "Тошнота (слово статья/база=кратность): "
+            + ", ".join(
+                f"{word} {entry.get('article')}/{entry.get('base')}"
+                + (
+                    f"={entry.get('ratio')}x"
+                    if entry.get("ratio") is not None
+                    else " (нет в источниках)"
+                )
+                for word, entry in sorted(
+                    density.items(), key=lambda kv: -int(kv[1].get("count") or 0)
+                )
+            )
+        )
+
     if events:
         lines.append("События отказов (последние %d):" % len(events))
         for item in events:
@@ -595,6 +612,7 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
             "seconds": metrics.get("seconds") or {},
             "truncated": metrics.get("truncated") or {},
             "salvage": metrics.get("salvage") or {},
+            "density": metrics.get("density") or {},
             "floorLifts": metrics.get("floorLifts") or {},
             "refusals": {
                 stage: {

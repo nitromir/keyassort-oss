@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import re
+import statistics
 
 from .content_llm import LLMProfile, input_budget
 from typing import Any, Mapping
@@ -15,6 +16,8 @@ from .content_authoring_common import (
     AuthoringError,
     AuthoringResponseError,
     AuthoringVersionMismatch,
+    KEYWORD_DENSITY_FLOOR,
+    KEYWORD_DENSITY_TOLERANCE,
     READING_VERSION,
     REVIEW_RULE_VERSION,
     SECTION_ATTEMPTS,
@@ -48,6 +51,54 @@ def _names_a_product(text: str, names: list[str]) -> bool:
     return any(
         re.search(rf"\b{re.escape(name)}\b", text, re.IGNORECASE) for name in names
     )
+
+
+def _word_tokens(text: str) -> list[str]:
+    return re.findall(r"[^\W\d_]+", text.lower())
+
+
+def _keyword_density(
+    draft: str, bodies: list[str], phrases: list[str]
+) -> dict[str, dict[str, Any]]:
+    """Плотность монослов запроса (на 1000 слов) против медианы источников."""
+    words = {
+        word
+        for phrase in phrases
+        for word in re.findall(r"[^\W\d_]{4,}", str(phrase).lower())
+    }
+    article_tokens = _word_tokens(draft)
+    total = max(1, len(article_tokens))
+    source_tokens = [_word_tokens(body) for body in bodies]
+    stats: dict[str, dict[str, Any]] = {}
+    for word in words:
+        count = article_tokens.count(word)
+        if not count:
+            continue
+        densities = [
+            1000 * tokens.count(word) / max(1, len(tokens))
+            for tokens in source_tokens
+        ]
+        base = statistics.median(densities) if densities else 0.0
+        article = 1000 * count / total
+        stats[word] = {
+            "count": count,
+            "article": round(article, 1),
+            "base": round(base, 1),
+            # Нулевая база: кратность не считается, только абсолютный минимум.
+            "ratio": round(article / base, 1) if base > 0 else None,
+        }
+    return stats
+
+
+def _density_overload(stats: Mapping[str, Any]) -> dict[str, Any]:
+    """Слова сверх нормы: строго выше толерантности или нулевая база с минимумом."""
+    return {
+        word: entry
+        for word, entry in stats.items()
+        if int(entry["count"]) >= KEYWORD_DENSITY_FLOOR
+        and (entry["ratio"] is None or float(entry["ratio"]) > KEYWORD_DENSITY_TOLERANCE)
+    }
+
 
 
 class ReviewStage:
@@ -501,6 +552,9 @@ class ReviewStage:
                     issues.append(f"{sid}: {problem}")
                 else:
                     raise AuthoringResponseError("review finding is invalid")
+        # Тошнота — дефект, чинимый синонимами, а не отказ: считаем локально
+        # и кладём в findings, чтобы вердикт остался ремонтопригодным.
+        findings.extend(self._density_findings(draft, sections, records))
         if inconsistent:
             issues.append("self-check passed with blocking issues")
         # П3: the pipeline never ends with nothing.  A finding is a defect
@@ -925,6 +979,63 @@ class ReviewStage:
                 issues.append(f"unsupported product promise: {match.group().strip()}")
         return issues
 
+    def _density_findings(
+        self, draft: str, sections: list[dict[str, Any]], records: Mapping[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Тошнота монослов запроса: находки в секции наибольшей концентрации.
+
+        Считается локально, без вызовов модели, и идёт в общий findings, а не
+        в deterministic-печек: тот путь отдаёт blocked без ремонта.
+        """
+        phrases = [
+            str(row.get("text") or row.get("masterText") or "")
+            for row in self.snapshot.get("rows") or []
+        ]
+        bodies = [self._body(source_id) for source_id in self.source_ids]
+        overload = _density_overload(_keyword_density(draft, bodies, phrases))
+        self.state.setdefault("runMetrics", {})["density"] = overload
+        findings: list[dict[str, Any]] = []
+        for word, entry in sorted(overload.items(), key=lambda kv: -kv[1]["count"]):
+            counts = {
+                str(section["sectionId"]): (
+                    _word_tokens(
+                        str((records.get(section["sectionId"]) or {}).get("text") or "")
+                    ).count(word)
+                    + _word_tokens(str(section.get("heading") or "")).count(word)
+                )
+                for section in sections
+            }
+            concentrated = [
+                sid
+                for sid, _count in sorted(counts.items(), key=lambda kv: -kv[1])
+                if counts[sid] >= 2
+            ][:3]
+            for sid in concentrated:
+                detail = (
+                    f", {entry['ratio']}x the sources' median ({entry['base']}/1000)"
+                    if entry["ratio"] is not None
+                    else ", none in the sources"
+                )
+                findings.append(
+                    {
+                        "sectionId": sid,
+                        "kind": "density",
+                        "word": word,
+                        "ratio": entry["ratio"],
+                        "evidenceIds": [],
+                        "sentence": "",
+                        "problem": (
+                            f'Keyword "{word}" is overused: {entry["count"]} '
+                            f'occurrences in the article ({entry["article"]}/1000 '
+                            f'words{detail}); {counts[sid]} of them sit in this '
+                            "section. Replace repeats with synonyms where the "
+                            "sentence allows."
+                        ),
+                    }
+                )
+        return findings
+
+
     def _invented(self, corpus: str, draft: str) -> list[str]:
         """Цены/опыт, которых нет ни в одном сохранённом теле."""
         issues: list[str] = []
@@ -1033,6 +1144,12 @@ class ReviewStage:
                         "source says and which plan detail it describes, never by "
                         "explaining why the sources differ, dropping the topic or "
                         "picking one side silently. "
+                        # Тошнота лечится синонимами; точное слово запроса
+                        # остаётся в заголовке статьи и одном H2 на запрос.
+                        "An overused-keyword finding asks for fewer repeats, not "
+                        "new facts: replace that keyword's repeats with synonyms "
+                        "or pronouns where the sentence allows; the article title "
+                        "and one heading per query keep the exact keyword. "
                         # Цитата может говорить «its» или «this tool»: продукт
                         # называет предложение вокруг неё, иначе вычитка не отнесёт.
                         "Name the product of every evidence line you use in the "

@@ -735,7 +735,14 @@ class ArtifactService:
         for item in limitations:
             if not isinstance(item, dict) or not _clean_text(item.get("reason")):
                 raise ArtifactError("map.json limitation needs a reason")
-            if item.get("kind") not in ("transport", "language", "comparability"):
+            # text-quality 3.1/3.3: срез секции и вендорский корпус — тоже причины.
+            if item.get("kind") not in (
+                "transport",
+                "language",
+                "comparability",
+                "empty-section",
+                "source-diversity",
+            ):
                 raise ArtifactError("map.json limitation kind is unsupported")
         return payload
 

@@ -299,6 +299,7 @@ class DisposeStage:
                 for section, selection in zip(payload["sections"], selections)
             ]
             self._drop_empty_sections(payload)
+        self._note_source_diversity(payload)
         self.state["outline"] = payload
         self.state["map"] = self._map_payload(payload)
         self._save()
@@ -360,6 +361,36 @@ class DisposeStage:
         metrics["emptySections"] = int(metrics.get("emptySections") or 0) + len(
             empty
         )
+
+    def _note_source_diversity(self, payload: dict[str, Any]) -> None:
+        """text-quality 3.3: comparison на одних вендорах — наблюдение, не блок."""
+        classification = payload.get("pageType") or {}
+        if classification.get("fallback"):
+            return
+        intents = classification.get("intents") or {}
+        if not intents or max(intents.values()) < 0.5:
+            return
+        if max(intents.items(), key=lambda kv: kv[1])[0] != "comparison":
+            return
+        maps = self.state.get("sourceMaps") or {}
+        roles = [
+            str((maps.get(source_id) or {}).get("role") or "")
+            for source_id in self.source_ids
+        ]
+        if not roles or any(role != "vendor" for role in roles):
+            return
+        limits = list(payload.get("limitations") or [])
+        limits.append(
+            {
+                "kind": "source-diversity",
+                "reason": "comparison intent with vendor-only corpus",
+            }
+        )
+        payload["limitations"] = limits
+        metrics = self.state.setdefault("runMetrics", {}).setdefault(
+            "planFixes", {}
+        )
+        metrics["sourceDiversity"] = 1
 
     def _row_units(
         self, rows: list[dict[str, Any]], intent: Mapping[str, Any]

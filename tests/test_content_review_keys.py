@@ -473,6 +473,21 @@ def test_keyword_overload_is_repaired_with_synonyms(project) -> None:
     assert pipeline.state["runMetrics"]["density"] == {}
 
 
+def test_spread_overload_still_addresses_a_section(project) -> None:
+    """Слово по одному вхождению на секцию: находка адресована секции максимума."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/density-spread"
+    )
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    word = _spam_word(outline)
+    records = {sid: {"text": bodies[sid]} for sid in PUBLICATION}
+    draft = " ".join([word] * 12) + "\n\n" + "\n\n".join(bodies[sid] for sid in PUBLICATION)
+    findings = pipeline._density_findings(draft, outline["sections"], records)
+    assert [finding["word"] for finding in findings] == [word]
+    assert findings[0]["sectionId"] == "s1"
+    assert "1 of them sit in this section" in findings[0]["problem"]
+
+
 def test_run_report_carries_keyword_density(project) -> None:
     page_id, task, outline, bodies, prefix = _auto_fixture(
         project, "https://example.com/density-board"

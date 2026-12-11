@@ -1010,6 +1010,10 @@ class ReviewStage:
                 for sid, _count in sorted(counts.items(), key=lambda kv: -kv[1])
                 if counts[sid] >= 2
             ][:3]
+            if not concentrated and counts:
+                # Слово размазано по одному вхождению на секцию: находка всё
+                # равно адресована секции максимума, иначе ремонт не увидит её.
+                concentrated = [max(counts, key=lambda sid: counts[sid])]
             for sid in concentrated:
                 detail = (
                     f", {entry['ratio']}x the sources' median ({entry['base']}/1000)"

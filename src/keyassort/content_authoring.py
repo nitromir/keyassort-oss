@@ -1682,9 +1682,17 @@ class AuthoringPipeline(
                     )
                     or 0
                 ):
-                    # План строится заново уже с новым корпусом.
-                    self.state.pop("outline", None)
-                    self.state.pop("map", None)
+                    # План строится заново уже с новым корпусом. Группы строк
+                    # привязаны к секциям плана: со старыми секциями они
+                    # несовместимы, и диспозиция спросит строки заново.
+                    for key in (
+                        "outline",
+                        "map",
+                        "rowUnits",
+                        "rowDispositions",
+                        "rowDispositionsBinding",
+                    ):
+                        self.state.pop(key, None)
                     self._save()
             map_payload, brief_text = self.brief()
             self.artifacts.register(

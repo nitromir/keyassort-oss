@@ -257,6 +257,8 @@ class ExportService:
                 "result": (current_check or {}).get("result"),
                 "defects": list((current_check or {}).get("defects") or [])
                 or list((current_check or {}).get("findings") or []),
+                # A blocked pack says why.
+                "issues": list((current_check or {}).get("issues") or [])[:50],
             },
             "mode": mode,
             "notes": [

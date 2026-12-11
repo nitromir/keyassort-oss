@@ -265,7 +265,7 @@ def _self_check(
     artifact_ids: list[str],
     *,
     result: str = "passed",
-    defects: list | None = None,
+    **extra,
 ) -> dict:
     payload = {
         "schemaVersion": 1,
@@ -275,8 +275,7 @@ def _self_check(
         "artifactVersionIds": artifact_ids,
         "note": "author self-check against these versions",
     }
-    if defects:
-        payload["defects"] = defects
+    payload.update(extra)
     return artifacts.register(
         page_id,
         "self_check",

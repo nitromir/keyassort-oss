@@ -213,8 +213,10 @@ def _version_summary(meta: dict[str, Any]) -> dict[str, Any]:
             "commission",
             "result",
             "artifactVersionIds",
-            # Без этого ключа манифест экспорта всегда отдаёт пустые defects.
+            # Без этих ключей манифест экспорта всегда отдаёт пустые defects и
+            # молчит о причине блокировки.
             "defects",
+            "issues",
         )
     }
 
@@ -440,6 +442,8 @@ class ArtifactService:
             "defects": (
                 parsed.get("defects") if isinstance(parsed, dict) else None
             ),
+            # A refusal names its reasons the same way.
+            "issues": parsed.get("issues") if isinstance(parsed, dict) else None,
         }
         # meta.json is the commit marker: content is durable before the receipt.
         _atomic_json(meta_path, meta)

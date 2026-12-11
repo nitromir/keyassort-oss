@@ -393,8 +393,11 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         self.state = self._load_state()
         # Снапшот на старте: капы этапов не плывут внутри одного прогона.
         self._output_stats = self._load_output_stats()
-        # Снапшот правил отказов: recall не меняется внутри прогона.
+        # Стартовый срез правил отказов: счётчики живые, recall меняется в прогоне.
         self._failure_rules = self._load_failure_rules()
+        # Директивы, реально показанные модели на этапе: recall живой, меняется
+        # внутри прогона, поэтому провал считается по показанному, а не по старту.
+        self._recall_shown: dict[str, set[str]] = {}
         # Смешанный recall при резюме (файлы выросли между смертями задачи)
         # становится наблюдаемым, а не невидимым.
         memory_digest = _digest(_canonical([self._output_stats, self._failure_rules]))
@@ -650,8 +653,8 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         if isinstance(data, dict) and data.get("version") == FAILURE_RULES_VERSION:
             rules = data.get("rules")
             if isinstance(rules, dict):
-                # Базлайн счётчиков на старте: отказы этого прогона не считают
-                # провалами после recall внутри той же задачи.
+                # Стартовый срез счётчиков: повтор уже известного на старте кода
+                # считается провалом recall и без новой директивы в промпте.
                 self._failure_rules_baseline = {
                     stage: {
                         code: int((record or {}).get("count") or 0)
@@ -689,7 +692,10 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
             record["count"] = int(record.get("count") or 0) + 1
             # Новый отказ возвращает код в recall немедленно.
             record["clean"] = 0
-            if type(known) is int and known > 0:
+            # Провал recall: директива этого кода была в промпте, который модель видела.
+            if code in self._recall_shown.get(stage, set()) or (
+                type(known) is int and known > 0
+            ):
                 record["afterRecall"] = int(record.get("afterRecall") or 0) + 1
             try:
                 _atomic_json(self.root / "failure-rules.json", self._failure_rules)
@@ -706,18 +712,21 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         """
         rules = (self._failure_rules.get("rules") or {}).get(stage) or {}
         lines = []
+        shown: set[str] = set()
         for code, _pattern, directive in REFUSAL_RULE_CODES:
             record = rules.get(code)
             if not isinstance(record, dict) or int(record.get("count") or 0) <= 0:
                 continue
             if int(record.get("clean") or 0) >= RECALL_CLEAN_RUNS:
                 continue
+            shown.add(code)
             note = (
                 " (this exact refusal happened before; comply exactly)"
                 if int(record.get("afterRecall") or 0) > 0
                 else ""
             )
             lines.append(f"- {code}{note}: {directive}.")
+        self._recall_shown[stage] = shown
         if not lines:
             return ""
         return (

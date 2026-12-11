@@ -1451,6 +1451,26 @@ def test_failure_rules_classify_refusals_and_are_recalled(project) -> None:
     assert "comply exactly" in reopened._failure_recall("select_evidence")
 
 
+def test_after_recall_counts_a_repeat_inside_one_run(project) -> None:
+    """Recall живой: повтор после показанной в этом же прогоне директивы — провал."""
+    page_id = _page_with_candidates(project, "https://example.com/after-recall-shown")
+    task = _capture(project, page_id, "brief")
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    refused = (
+        "select_evidence: newEvidence conditions 'free plan' do not resolve "
+        "in the source card 'Get Pro'"
+    )
+    pipeline._record_failure_rule("select_evidence", refused)
+    rules = pipeline._failure_rules["rules"]["select_evidence"]
+    # Стартовый срез пуст: первый отказ — не после recall.
+    assert rules["conditions-not-in-card"]["afterRecall"] == 0
+    # Директива ушла в промпт этого же прогона: повтор за ней считается.
+    assert "conditions-not-in-card" in pipeline._failure_recall("select_evidence")
+    pipeline._record_failure_rule("select_evidence", refused)
+    record = rules["conditions-not-in-card"]
+    assert record["count"] == 2 and record["afterRecall"] == 1
+
+
 def test_recall_decays_after_clean_passes_and_returns_on_refusal(project) -> None:
     """Правило живёт в recall, только пока отказ повторяется."""
     page_id = _page_with_candidates(project, "https://example.com/failure-rules-decay")

@@ -35,6 +35,7 @@ from .content_dispose import DisposeStage
 from .content_corpus import CorpusStage
 from .content_writing import WritingStage
 from .content_review import ReviewStage
+from .content_reach import ReachStage
 from .content_reading_stage import ReadingStage
 from .content_sources import SourceError, SourceStore
 from .content_authoring_common import (  # noqa: F401
@@ -252,6 +253,18 @@ def _render_run_report(report: dict, events: list | None = None) -> str:
             )
         )
 
+    reach = report.get("reach") or {}
+    if reach:
+        lines.append(
+            "Reach: запросов %d, страниц %d, улик %d, отказов %d"
+            % (
+                int(reach.get("queries") or 0),
+                int(reach.get("pages") or 0),
+                int(reach.get("evidence") or 0),
+                int(reach.get("refusals") or 0),
+            )
+        )
+
     if events:
         lines.append("События отказов (последние %d):" % len(events))
         for item in events:
@@ -409,7 +422,9 @@ def repair_groups(
     return groups
 
 
-class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, ReadingStage):
+class AuthoringPipeline(
+    ReviewStage, WritingStage, CorpusStage, DisposeStage, ReadingStage, ReachStage
+):
     """Reading -> evidence -> outline/brief -> sections -> self-check."""
 
     def __init__(
@@ -647,6 +662,7 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
             "density": metrics.get("density") or {},
             "pageType": self.state.get("pageType") or {},
             "water": metrics.get("water") or {},
+            "reach": metrics.get("reach") or {},
             "floorLifts": metrics.get("floorLifts") or {},
             "refusals": {
                 stage: {
@@ -1651,6 +1667,20 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         # the self-check, the artifact ids and the receipts on one binding
         # instead of overwriting an edit and then failing the version check.
         if self._registered_brief_view() is None:
+            # text-quality 3.2: голодный план добирает факты до брифа.
+            # Новые вызовы только здесь: в базовом сценарии поиск пуст.
+            if (self.task.get("plan") or {}).get("executionMode") == "auto":
+                self.reach(self.outline())
+                if int(
+                    ((self.state.get("runMetrics") or {}).get("reach") or {}).get(
+                        "pages"
+                    )
+                    or 0
+                ):
+                    # План строится заново уже с новым корпусом.
+                    self.state.pop("outline", None)
+                    self.state.pop("map", None)
+                    self._save()
             map_payload, brief_text = self.brief()
             self.artifacts.register(
                 self.page_id,

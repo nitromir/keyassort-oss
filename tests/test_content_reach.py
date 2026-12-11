@@ -1,0 +1,162 @@
+"""text-quality 3.2: reach добирает факты по разрывам плана."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from keyassort.content import ContentService
+from keyassort.content_authoring import AuthoringBlocked, AuthoringPipeline
+from keyassort.content_llm import FakeChatTransport
+from test_content_authoring import (
+    _capture,
+    _outline,
+    _page_with_candidates,
+    _reading,
+)
+
+
+def _pipeline(project):
+    page_id = _page_with_candidates(project, "https://example.com/reach")
+    task = _capture(project, page_id, "brief")
+    snapshot = ContentService(project).latest_snapshot(page_id)
+    pipeline = AuthoringPipeline(
+        project,
+        task,
+        transport=FakeChatTransport(
+            [_reading() for _ in range(5)] + [_outline(snapshot)]
+        ),
+    )
+    pipeline.read_all()
+    return pipeline
+
+
+def _hungry_payload():
+    return {
+        "sections": [
+            {
+                "sectionId": "s1",
+                "heading": "Pricing",
+                "keys": ["pricing", "plans"],
+                "evidenceIds": [],
+                "targetWords": 300,
+            }
+        ],
+        "evidenceSelections": [
+            {"sectionId": "s1", "evidenceIds": [], "gaps": ["no pricing facts"]}
+        ],
+    }
+
+
+def test_queries_come_from_gaps_and_keys_without_a_model_call(project) -> None:
+    pipeline = _pipeline(project)
+    queries = pipeline._reach_queries(_hungry_payload())
+    assert queries == ["no pricing facts", "pricing plans"]
+    # Ни одного вызова модели: запросы формулируются детерминированно.
+    assert len(pipeline.transport.calls) == 5
+
+
+def test_reach_merges_evidence_with_origin_reach(project, monkeypatch) -> None:
+    pipeline = _pipeline(project)
+    monkeypatch.setattr(
+        pipeline, "_reach_urls", lambda queries: ["https://new.example/pricing"]
+    )
+    monkeypatch.setattr(
+        pipeline, "_capture_reach", lambda urls: ["new-source-id"]
+    )
+    monkeypatch.setattr(pipeline, "_read_reach_sources", lambda added: len(added))
+    pipeline.state["evidence"].append(
+        {
+            "evidenceId": "e99",
+            "sourceVersionId": "new-source-id",
+            "quote": "The free plan is $0.",
+            "claimType": "source_claim",
+        }
+    )
+    pipeline.reach(_hungry_payload())
+    added = [
+        item
+        for item in pipeline.state["evidence"]
+        if item["sourceVersionId"] == "new-source-id"
+    ]
+    assert added and all(item["origin"] == "reach" for item in added)
+    metrics = pipeline.state["runMetrics"]["reach"]
+    assert metrics["queries"] == 2
+    assert metrics["pages"] == 1
+    assert metrics["evidence"] == 1
+
+
+def test_an_empty_search_leaves_the_section_for_the_cut(project, monkeypatch) -> None:
+    pipeline = _pipeline(project)
+    monkeypatch.setattr(pipeline, "_reach_urls", lambda queries: [])
+    payload = _hungry_payload()
+    pipeline.reach(payload)
+    assert pipeline.state["runMetrics"]["reach"]["pages"] == 0
+    # Секция осталась без улик: единственная секция плана уходит под срез, а
+    # план без секций — честный отказ, а не пустая статья.
+    with pytest.raises(AuthoringBlocked, match="no evidence for any section"):
+        pipeline._drop_empty_sections(payload)
+
+
+def test_the_budget_is_not_exceeded(project, monkeypatch) -> None:
+    pipeline = _pipeline(project)
+    payload = _hungry_payload()
+    payload["evidenceSelections"][0]["gaps"] = [f"gap {index}" for index in range(20)]
+    queries = pipeline._reach_queries(payload)
+    assert len(queries) <= 6
+
+    # Бюджет страниц проверяется на настоящем _reach_urls: сборщик отдаёт
+    # девять ссылок, конвейер берёт не больше REACH_PAGES.
+    monkeypatch.setenv("XMLRIVER_USER", "user")
+    monkeypatch.setenv("XMLRIVER_KEY", "key")
+
+    class _Collector:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def collect_serp(self, phrases, engine, top, *, errors=None):
+            return {
+                phrase: [f"https://n{index}.test" for index in range(9)]
+                for phrase in phrases
+            }
+
+    monkeypatch.setattr("keyassort.collect.XmlRiverCollector", _Collector)
+    urls = pipeline._reach_urls(queries)
+    assert len(urls) == 3
+
+
+def test_a_vendor_claim_from_reach_keeps_its_attribution(project, monkeypatch) -> None:
+    pipeline = _pipeline(project)
+    monkeypatch.setattr(pipeline, "_reach_urls", lambda queries: [])
+    # Улика вендора приходит с claimType product_fact: reach не поднимает её
+    # до установленного факта и не меняет тип.
+    pipeline.state["evidence"].append(
+        {
+            "evidenceId": "e100",
+            "sourceVersionId": "vendor-source",
+            "quote": "We offer unlimited bookings.",
+            "claimType": "product_fact",
+            "origin": "reading",
+        }
+    )
+    pipeline._mark_reach_evidence(["vendor-source"])
+    item = next(
+        entry
+        for entry in pipeline.state["evidence"]
+        if entry["sourceVersionId"] == "vendor-source"
+    )
+    assert item["claimType"] == "product_fact"
+    assert item["origin"] == "reach"
+
+
+def test_the_board_carries_a_reach_line(project, monkeypatch) -> None:
+    pipeline = _pipeline(project)
+    monkeypatch.setattr(pipeline, "_reach_urls", lambda queries: [])
+    pipeline.reach(_hungry_payload())
+    pipeline._write_run_report()
+    report = json.loads(
+        (pipeline.root / "run-report.json").read_text(encoding="utf-8")
+    )
+    assert report["reach"]["queries"] == 2
+    assert "Reach:" in (pipeline.root / "run-report.md").read_text(encoding="utf-8")

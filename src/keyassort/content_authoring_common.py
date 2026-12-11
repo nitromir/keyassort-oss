@@ -838,6 +838,8 @@ STOPWORDS = frozenset(
     " most other some such only own same than also about into over under"
     " again once during before after above below up down out off".split()
 )
+REACH_PAGES = 3  # новых страниц за прогон
+REACH_CALLS = 6  # поисковых запросов за прогон
 WORDS_PER_EVIDENCE = 150  # слов секции на одно подтверждённое утверждение
 WORDS_FLOOR = 80  # меньше — раздел не раздел
 RETRIEVE_CHUNKS_MAX = 3  # чанков на секцию

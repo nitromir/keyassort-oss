@@ -279,7 +279,7 @@ def test_second_repair_sees_the_first_accepted_repair(project) -> None:
 # --- 6.2 два ключа и зависимости --------------------------------------------
 
 
-def test_fact_key_is_local_and_independent_section_is_not_rechecked(project) -> None:
+def test_fact_key_is_local_and_unchanged_sections_are_not_rechecked(project) -> None:
     page_id, task, outline, bodies, prefix = _auto_fixture(
         project, "https://example.com/fact-key-split"
     )
@@ -297,8 +297,7 @@ def test_fact_key_is_local_and_independent_section_is_not_rechecked(project) -> 
         prefix
         + [blocked if sid == "s4" else PASSED for sid in PUBLICATION]
         + [json.dumps({"text": repaired})]
-        + [PASSED] * 3
-        + [PASSED]
+        + [PASSED] * 2
     )
     transport = FakeChatTransport(responses)
     pipeline = AuthoringPipeline(project, task, transport=transport)
@@ -306,59 +305,16 @@ def test_fact_key_is_local_and_independent_section_is_not_rechecked(project) -> 
     assert result["checks"]["result"] == "passed"
     facts = _stage(transport, "fact_check")
     counts = _counts(facts)
-    # Первый проход проверяет всю статью; второй получает только работу.
-    assert counts["s1"] == 1
-    assert counts["s2"] == 1  # независимый: прежний принятый фактчек переиспользован
-    assert counts["s3"] == 2  # зависимый: сосед по структуре с изменённым s4
-    assert counts["s4"] == 2  # новое тело
-    assert counts["s5"] == 2  # зависимый: второй сосед изменённого s4
-    for sid in PUBLICATION[5:]:
-        assert counts[sid] == 1  # проверен в первом проходе, во втором переиспользован
-    assert len(facts) == 11
-    s2_prompts = [prompt for prompt in facts if "SECTION ID: s2\n" in prompt]
-    assert repaired not in s2_prompts[0]
-    s3_prompts = [prompt for prompt in facts if "SECTION ID: s3\n" in prompt]
-    assert repaired in s3_prompts[-1]
-
-
-def test_dependencies_follow_product_tariff_value_and_structure(project) -> None:
-    page_id = _page_with_candidates(project, "https://example.com/dependency-signals")
-    task = _capture(project, page_id, "draft")
-    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
-    publication = [
-        {
-            "sectionId": sid,
-            "heading": f"Heading {sid}",
-            "level": 2,
-            "evidenceIds": ["e1"],
-        }
-        for sid in ("s1", "s2", "s3", "s4", "s5", "s6")
-    ]
-    records = {
-        "s1": {"text": "The $9 price applies to the standard tier only."},
-        "s2": {"text": "Calendar keeps appointments in order for a solo barber."},
-        "s3": {"text": "Setmore Free is cheaper than the paid tier for one chair."},
-        "s4": {"text": "Setmore Free costs $9 and caps appointments at 50."},
-        "s5": {"text": "Cancellation rules are described in this part."},
-        "s6": {"text": "Booking steps for one barber stay in one calendar."},
-    }
-    changed = {"s4": "Setmore Free costs $9 and caps appointments at 200."}
-    previous = {"s4": "Setmore Free costs $9 and caps appointments at 50."}
-    result = pipeline._dependent_sections(
-        changed, previous, publication, records, checked={"s1", "s2", "s3", "s5", "s6"}
-    )
-    assert set(result["s1"]) == {"s4"}  # то же значение ($9), не сосед
-    assert set(result["s3"]) == {"s4"}  # тот же тариф и сравнение
-    assert set(result["s5"]) == {"s4"}  # структурная связь
-    assert "s2" not in result  # общий evidenceId сам по себе не зависимость
-    assert "s6" not in result
-
-    # Непроверенный раздел сверяется со всеми изменениями этой сборки.
-    fresh = pipeline._dependent_sections(
-        changed, previous, publication, records, checked={"s1"}
-    )
-    assert set(fresh["s2"]) == {"s4"}
-    assert set(fresh["s6"]) == {"s4"}
+    # Первый проход проверяет всю статью; второй получает только новое тело:
+    # принятый фактчек неизменённого раздела переиспользован.
+    assert counts["s4"] == 2
+    for sid in PUBLICATION:
+        if sid != "s4":
+            assert counts[sid] == 1, sid
+    assert len(facts) == 9
+    prompts = [prompt for prompt in facts if "SECTION ID: s2\n" in prompt]
+    assert repaired not in prompts[0]
+    assert not any("DEPENDENT SECTIONS" in prompt for prompt in facts)
 
 
 def test_editor_needs_a_complete_fact_sweep(project) -> None:
@@ -399,8 +355,7 @@ def test_local_block_keeps_obtained_results_and_reviews_the_rest(project) -> Non
         + [PASSED, s2_blocked]
         + [PASSED] * (len(PUBLICATION) - 2)
         + [json.dumps({"text": repaired})]
-        + [PASSED] * 3
-        + [PASSED]
+        + [PASSED] * 2
     )
     transport = FakeChatTransport(responses)
     pipeline = AuthoringPipeline(project, task, transport=transport)
@@ -408,14 +363,14 @@ def test_local_block_keeps_obtained_results_and_reviews_the_rest(project) -> Non
     facts = _stage(transport, "fact_check")
     counts = _counts(facts)
     assert counts["s2"] == 2
-    # s5 проверен в первом проходе, несмотря на отказ s2, и переиспользован во
-    # втором; s1 и s3 перепроверены как соседи по структуре.
+    # Остаток статьи проверен в первом проходе, несмотря на отказ s2, и
+    # переиспользован во втором: повторно спрашивают только новое тело s2.
     assert counts["s5"] == 1
-    assert counts["s1"] == 2
+    assert counts["s1"] == 1
     order = [_counts([prompt]) for prompt in facts]
     assert order[: len(PUBLICATION)] == [{sid: 1} for sid in PUBLICATION]
-    assert order[len(PUBLICATION)] == {"s1": 1}  # новый проход после правки s2
-    assert len(facts) == len(PUBLICATION) + 3
+    assert order[len(PUBLICATION)] == {"s2": 1}  # новый проход после правки s2
+    assert len(facts) == len(PUBLICATION) + 1
     assert result["checks"]["result"] == "passed"
 
 

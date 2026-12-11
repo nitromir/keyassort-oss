@@ -2452,7 +2452,7 @@ def test_a_second_repair_round_runs_after_the_first_one_changed_the_draft(
     assert "automatic repair already attempted" not in json.dumps(result["checks"])
 
 
-def test_auto_repair_rechecks_dependencies_and_reviews_the_new_article(project: KapProject) -> None:
+def test_auto_repair_reviews_only_the_new_body_and_the_whole_article(project: KapProject) -> None:
     page_id = _page_with_candidates(project, "https://example.com/auto-review-repair")
     task = _capture(project, page_id, "draft")
     task["plan"] = {**task["plan"], "executionMode": "auto"}
@@ -2468,9 +2468,10 @@ def test_auto_repair_rechecks_dependencies_and_reviews_the_new_article(project: 
               f"The section {sid} explains its evidence without inventing product claims. "
               f"Its closing sentence remains specific to {sid}." for sid in publication}
     repaired = bodies["s4"] + " The plan limitation is now attributed to its source."
+    sentence = "The section s4 explains its evidence without inventing product claims."
     passed = json.dumps({"result": "passed", "note": "checked", "issues": []})
     blocked = json.dumps({"result": "blocked", "note": "checked", "issues": [
-        {"sectionId": "s4", "problem": "Attribute the plan limitation."}
+        {"sectionId": "s4", "problem": "Attribute the plan limitation.", "sentence": sentence}
     ]})
     responses = ([_intent_response(snapshot)] + [_reading()] * 5
                  + [json.dumps(outline), _grouped(snapshot, outline["queries"])]
@@ -2486,9 +2487,9 @@ def test_auto_repair_rechecks_dependencies_and_reviews_the_new_article(project: 
     assert all(pipeline.state["sections"][sid]["text"] == bodies[sid] for sid in publication if sid != "s4")
     facts = [call[-1]["content"] for call in transport.calls
              if call[-1]["content"].startswith("Stage: fact_check\n")]
-    # Вся статья проверена в первом проходе, затем только работа: зависимые s3,
-    # и s5, новое тело s4. Независимый s2 переиспользован.
-    assert len(facts) == 8 + 3
+    # Вся статья проверена в первом проходе, затем только новое тело s4:
+    # принятые фактчеки неизменённых разделов переиспользованы.
+    assert len(facts) == 8 + 1
     assert "A recommendation or a selection criterion is not a fact" in facts[0]
     # Сводный раздел опирается на доказанное в статье, а не на чужую цитату.
     assert "may rest a fact another section of this article already supports" in facts[0]
@@ -2496,7 +2497,7 @@ def test_auto_repair_rechecks_dependencies_and_reviews_the_new_article(project: 
         "SECTION ID: s2\n" in prompt and repaired in prompt for prompt in facts
     )
     related = [prompt for prompt in facts if "SECTION ID: s3\n" in prompt]
-    assert len(related) == 2 and repaired in related[-1]
+    assert len(related) == 1 and repaired not in related[0]
     # Независимый s8 проверен до правки и не перепроверяется: его вердикт
     # держится, а согласие всей статьи — работа редакционной вычитки ниже.
     related = [prompt for prompt in facts if "SECTION ID: s8\n" in prompt]

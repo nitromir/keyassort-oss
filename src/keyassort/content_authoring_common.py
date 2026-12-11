@@ -907,68 +907,6 @@ _PRODUCT_PROMISE_RE = re.compile(
     r"предостав|позволя|помога|включа|гарантиру)",
     re.IGNORECASE,
 )
-_CLAIM_TERM_RE = re.compile(r"[^\W\d_]{5,}")
-_VALUE_TOKEN_RE = re.compile(
-    r"(?:[$\u20ac\u00a3\u20bd]\s?\d+(?:[.,]\d+)?"
-    r"|\d+(?:[.,]\d+)?\s?(?:%|gb|mb|tb|users?|seats?|chairs?|days?|months?|years?|usd|eur|rub)"
-    r"|\d{2,})",
-    re.IGNORECASE,
-)
-_COMPARISON_RE = re.compile(
-    r"\b(?:than|versus|vs\.?|compared\s+(?:with|to)|cheaper|pricier|"
-    r"more\s+expensive|less\s+expensive|better\s+than|worse\s+than)\b",
-    re.IGNORECASE,
-)
-_CAPITAL_WORD_RE = re.compile(r"[^\W\d_][\w-]*")
-_CAPITAL_STOPWORDS = frozenset(
-    "The This That These Those There Their They When What Where Which While With "
-    "Without Your You Our We Its It But And For From Into Over Under Only Also "
-    "Every Each Some Most Many Much Other Another Both Because Before After "
-    "A An One Two Aa".split()
-)
-_DEP_STOPWORDS = frozenset(
-    "about above after again against because before being below between both "
-    "could during every should their there these thing things those through "
-    "under until using value where which while would write writes written your "
-    "section part parts sentence reader readers answers answer explains explain "
-    "evidence without inventing product product claims claim closing remains "
-    "specific distinct question another other within".split()
-)
-def _claim_terms(text: str) -> set[str]:
-    return {
-        match.group(0).casefold() for match in _CLAIM_TERM_RE.finditer(text or "")
-    } - _DEP_STOPWORDS
-def _value_tokens(text: str) -> set[str]:
-    return {
-        re.sub(r"\s+", "", match.group(0)).casefold()
-        for match in _VALUE_TOKEN_RE.finditer(text or "")
-    }
-def _product_terms(text: str) -> set[str]:
-    return {
-        word.casefold()
-        for word in _CAPITAL_WORD_RE.findall(text or "")
-        if word[:1].isupper() and word not in _CAPITAL_STOPWORDS
-    }
-def _dependency_signals(
-    own: str, changed: str, previous: str, *, adjacent: bool
-) -> list[str]:
-    """Почему раздел зависит от изменённого: структура, вывод, значение, тариф."""
-    signals = ["structure"] if adjacent else []
-    diff = (_claim_terms(changed) - _claim_terms(previous)) | (
-        _claim_terms(previous) - _claim_terms(changed)
-    )
-    if diff & _claim_terms(own):
-        signals.append("conclusion")
-    own_values, changed_values = _value_tokens(own), _value_tokens(changed)
-    if own_values & changed_values:
-        signals.append("value")
-    if (_product_terms(own) & _product_terms(changed)) and (
-        own_values & changed_values
-        or _COMPARISON_RE.search(own or "")
-        or _COMPARISON_RE.search(changed or "")
-    ):
-        signals.append("tariff")
-    return signals
 class AuthoringVersionMismatch(AuthoringError):
     """Локальная проверка версий требует пересчёта до любой платной операции."""
 

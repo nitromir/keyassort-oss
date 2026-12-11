@@ -27,7 +27,6 @@ from .content_authoring_common import (
     _PRODUCT_PROMISE_RE,
     _SENTENCE_SPLIT_RE,
     _canonical,
-    _dependency_signals,
     _digest,
     _evidence_owner,
     _input_bytes,
@@ -101,44 +100,6 @@ class ReviewStage:
             for eid in section.get("evidenceIds") or []
             if eid in by_id
         ]
-
-    def _dependent_sections(
-        self,
-        changed: Mapping[str, str],
-        previous: Mapping[str, str],
-        publication: list[dict[str, Any]],
-        records: Mapping[str, Any],
-        *,
-        checked: set[str],
-    ) -> dict[str, list[str]]:
-        """Разделы, чьи выводы может затронуть изменение, и причина этого."""
-        order = [str(section.get("sectionId") or "") for section in publication]
-        changed_ids = [sid for sid in order if sid in changed]
-        result: dict[str, list[str]] = {}
-        for index, sid in enumerate(order):
-            if sid in changed:
-                continue
-            body = str((records.get(sid) or {}).get("text") or "")
-            if not body.strip():
-                continue
-            related: list[str] = []
-            for other in changed_ids:
-                if sid not in checked:
-                    # Результата ещё никогда не получали: он обязателен и
-                    # сверяется со всеми изменениями сборки.
-                    related.append(other)
-                    continue
-                adjacent = any(
-                    0 <= index + step < len(order) and order[index + step] == other
-                    for step in (-1, 1)
-                )
-                if _dependency_signals(
-                    body, changed[other], previous.get(other, ""), adjacent=adjacent
-                ):
-                    related.append(other)
-            if related:
-                result[sid] = related
-        return result
 
     # --- совместимость версий ---------------------------------------------
 
@@ -242,7 +203,6 @@ class ReviewStage:
         brief = str(self.state.get("briefText") or "")
         attempt = self.state.get("repairAttempt") or {}
         changed: dict[str, str] = {}
-        previous_bodies: dict[str, str] = {}
         if attempt.get("inputArtifactIds") == artifact_ids[:2] and attempt.get(
             "draftDigest"
         ) == _digest(draft):
@@ -250,11 +210,6 @@ class ReviewStage:
                 sid: records[sid]["text"]
                 for sid in attempt.get("sectionIds") or []
                 if sid in records
-            }
-            previous_bodies = {
-                str(sid): str(text)
-                for sid, text in (attempt.get("previous") or {}).items()
-                if sid in changed
             }
         deterministic = self._deterministic_checks()
         binding = _digest(
@@ -399,9 +354,6 @@ class ReviewStage:
 
         requirements = self._fact_requirements(brief, intent)
         checked = {str(sid) for sid in self.state.get("factChecked") or []}
-        dependencies = self._dependent_sections(
-            changed, previous_bodies, sections, records, checked=checked
-        )
         fact_results: list[dict[str, Any]] = []
         # Проход не обрывается на первой блокировке: обрыв открывал по одной
         # находке за раунд, и третья находка всегда оставалась без ремонта.
@@ -415,13 +367,12 @@ class ReviewStage:
             if not isinstance(ids, list) or any(eid not in by_id for eid in ids):
                 raise AuthoringBlocked(f"section {sid} refers to missing evidence")
             fact_inputs = self._fact_inputs(section, by_id)
-            related = [
-                {"sectionId": other, "body": changed[other]}
-                for other in dependencies.get(sid) or []
-            ]
-            # 6.2: локальный ключ — проверенные входы H2 и зависимые выводы.
-            # Версий артефактов здесь нет: правка одного H2 не меняет ключ
-            # независимого раздела с тем же принятым фактчеком.
+            # 6.2: локальный ключ — проверенные входы H2. Правка другого H2 не
+            # меняет вердикт раздела с тем же текстом: повторный вопрос судье
+            # по «зависимости» (соседство, общие слова темы) перепроверял всю
+            # статью каждый раунд и бросал кубик заново (r5-mem5: 11 повторов
+            # неизменённого текста, 0 настоящих находок, 2 ложные блокировки).
+            # Согласие статьи — работа editor_review.
             key = _digest(
                 _canonical(
                     self._review_common()
@@ -435,7 +386,6 @@ class ReviewStage:
                         },
                         requirements,
                         fact_inputs,
-                        related,
                     ]
                 )
             )
@@ -447,8 +397,7 @@ class ReviewStage:
                     instruction
                     + " Check only this section against the addressed quotations."
                     + editorial_rules
-                    + " Compare the conclusions with the dependent sections when "
-                    "provided. All findings must address this section.",
+                    + " All findings must address this section.",
                     "READER INTENT:\n"
                     + _canonical(intent)
                     + "\nSECTION ID: "
@@ -460,9 +409,7 @@ class ReviewStage:
                     + "\nSECTION BODY:\n"
                     + body
                     + "\nADDRESSED EVIDENCE:\n"
-                    + _canonical(fact_inputs)
-                    + "\nDEPENDENT SECTIONS TO COMPARE:\n"
-                    + _canonical(related),
+                    + _canonical(fact_inputs),
                     expected_sid=sid,
                 )
             checked.add(sid)

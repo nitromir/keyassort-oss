@@ -15,6 +15,8 @@ from .content_authoring_common import (
     DISPOSE_CALL_BUDGET,
     DISPOSE_STALL_ROUNDS,
     INTENT_GROUPS_VERSION,
+    WORDS_FLOOR,
+    WORDS_PER_EVIDENCE,
     _intent_groups,
     _keep_batch_units,
     _meaningful_words,
@@ -296,10 +298,68 @@ class DisposeStage:
                 {**section, "evidenceIds": selection["evidenceIds"]}
                 for section, selection in zip(payload["sections"], selections)
             ]
+            self._drop_empty_sections(payload)
         self.state["outline"] = payload
         self.state["map"] = self._map_payload(payload)
         self._save()
         return payload
+
+    def _drop_empty_sections(self, payload: dict[str, Any]) -> None:
+        """text-quality 3.1: секция без улик не пишется, длина идёт от фактажа."""
+        sections = payload.get("sections") or []
+        empty = [
+            str(section.get("sectionId") or "")
+            for section in sections
+            if not (section.get("evidenceIds") or [])
+        ]
+        for section in sections:
+            count = len(section.get("evidenceIds") or [])
+            if count:
+                section["targetWords"] = min(
+                    int(section.get("targetWords") or WORDS_FLOOR),
+                    max(WORDS_FLOOR, WORDS_PER_EVIDENCE * count),
+                )
+        if not empty:
+            return
+        kept = [
+            section
+            for section in sections
+            if str(section.get("sectionId") or "") not in set(empty)
+        ]
+        if not kept:
+            raise AuthoringBlocked("no evidence for any section")
+        payload["sections"] = kept
+        payload["evidenceSelections"] = [
+            selection
+            for selection in payload.get("evidenceSelections") or []
+            if str(selection.get("sectionId") or "") not in set(empty)
+        ]
+        payload["writeOrder"] = [
+            section_id
+            for section_id in payload.get("writeOrder") or []
+            if section_id not in set(empty)
+        ] or [section["sectionId"] for section in kept]
+        # Запросы снятых секций уходят в excluded с причиной.
+        for query in payload.get("queries") or []:
+            disposition = str(query.get("disposition") or "")
+            if disposition.startswith("section:") and disposition[8:] in set(empty):
+                query["disposition"] = "excluded"
+                query["reason"] = "no confirmed evidence for the section"
+        limits = list(payload.get("limitations") or [])
+        limits.append(
+            {
+                "kind": "empty-section",
+                "reason": "no confirmed evidence for the section",
+                "sections": empty,
+            }
+        )
+        payload["limitations"] = limits
+        metrics = self.state.setdefault("runMetrics", {}).setdefault(
+            "planFixes", {}
+        )
+        metrics["emptySections"] = int(metrics.get("emptySections") or 0) + len(
+            empty
+        )
 
     def _row_units(
         self, rows: list[dict[str, Any]], intent: Mapping[str, Any]

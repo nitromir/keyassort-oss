@@ -838,6 +838,8 @@ STOPWORDS = frozenset(
     " most other some such only own same than also about into over under"
     " again once during before after above below up down out off".split()
 )
+WORDS_PER_EVIDENCE = 150  # слов секции на одно подтверждённое утверждение
+WORDS_FLOOR = 80  # меньше — раздел не раздел
 RETRIEVE_CHUNKS_MAX = 3  # чанков на секцию
 RETRIEVE_CHARS = 4000  # символов чанков на секцию
 RETRIEVE_WINDOW = 800  # окно вокруг найденного слова, символы

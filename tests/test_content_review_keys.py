@@ -1038,3 +1038,34 @@ def test_water_enrich_for_section_without_evidence(project) -> None:
     findings = pipeline._water_findings(watery, [section], records)
     assert [finding["decision"] for finding in findings] == ["enrich"]
     assert "no evidence covers this topic" in findings[0]["problem"]
+
+
+def test_brief_and_section_prompt_carry_source_bodies(project) -> None:
+    """Мясо вместо крошек: тела — в бриф, в промпт секции и в факт-чек."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/source-bodies"
+    )
+    transport = FakeChatTransport(prefix + [PASSED] * 9)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    pipeline.run()
+    brief = pipeline.state["briefText"]
+    assert "## Source bodies" in brief
+    assert "- URL:" in brief
+    prompts = _stage(transport, "section")
+    assert prompts and "Source bodies" in prompts[0]
+    facts = _stage(transport, "fact_check")
+    assert facts and "SOURCE BODIES:" in facts[0]
+
+
+def test_source_bodies_truncate_to_budget(project) -> None:
+    """Корпус сверх бюджета режется поровну с меткой усечения."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/feed-budget"
+    )
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    pipeline._body = lambda sid: "word " * 40000
+    fed = pipeline._source_bodies_in_budget()
+    assert fed
+    share = max(2000, 60000 // len(fed))
+    assert all(len(body) <= share + 20 for _t, _u, body in fed)
+    assert all(body.endswith("...[truncated]") for _t, _u, body in fed)

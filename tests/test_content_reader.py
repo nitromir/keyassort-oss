@@ -193,6 +193,40 @@ def test_jina_success_keeps_raw_and_clean(monkeypatch) -> None:
     assert "test-key" not in json.dumps(result)
 
 
+
+
+def test_jina_reader_requests_main_content_only(monkeypatch) -> None:
+    _public_dns(monkeypatch)
+    seen: dict[str, str] = {}
+    payload = {
+        "code": 200,
+        "status": 20000,
+        "data": {
+            "title": "Example",
+            "url": "https://example.com/",
+            "finalUrl": "https://example.com/",
+            "content": "# Example\n\nBody",
+            "httpStatus": 200,
+            "usage": {"tokens": 12},
+        },
+    }
+
+    def fake_urlopen(request, timeout):
+        seen.update(request.headers)
+        return _Response(payload)
+
+    monkeypatch.setattr(
+        "keyassort.content_reader.urllib.request.urlopen", fake_urlopen
+    )
+    provider = JinaReaderProvider("test-key", timeout=5)
+    result = provider.capture("https://example.com/")
+    assert result["status"] == "ok"
+    header = {key.lower(): value for key, value in seen.items()}.get(
+        "x-remove-selector"
+    )
+    assert header == "nav, footer, aside"
+
+
 def test_jina_denied_and_timeout_are_distinct(monkeypatch) -> None:
     _public_dns(monkeypatch)
     error = urllib.error.HTTPError(

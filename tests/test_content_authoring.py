@@ -404,7 +404,7 @@ def test_draft_pipeline_starts_sections_without_brief_approval(
         if call[-1]["content"].startswith("Stage: section")
     ]
     assert section_prompts and all(
-        "Only the quotes under Evidence addresses authorize factual claims" in prompt
+        "The source bodies in the brief and the quotes under Evidence" in prompt
         and "assigned key verbatim in the body" in prompt
         for prompt in section_prompts
     )

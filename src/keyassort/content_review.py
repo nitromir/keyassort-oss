@@ -21,6 +21,7 @@ from .content_authoring_common import (
     READING_VERSION,
     REVIEW_RULE_VERSION,
     SECTION_ATTEMPTS,
+    SOURCE_FEED_CHARS,
     STOPWORDS,
     WATER_DENSITY_TOLERANCE,
     WATER_MIN_WORDS,
@@ -556,6 +557,10 @@ class ReviewStage:
             return result
 
         requirements = self._fact_requirements(brief, intent)
+        # text-quality 4.4: факт-чек сверяет по полным телам, а не по реестру.
+        source_bodies = "\n\n".join(
+            self._body(sid) for sid in self.source_ids
+        )[:SOURCE_FEED_CHARS]
         checked = {str(sid) for sid in self.state.get("factChecked") or []}
         fact_results: list[dict[str, Any]] = []
         # Проход не обрывается на первой блокировке: обрыв открывал по одной
@@ -598,7 +603,9 @@ class ReviewStage:
                     key,
                     "fact_check",
                     instruction
-                    + " Check only this section against the addressed quotations."
+                    + " Check only this section; a claim supported by the SOURCE "
+                    "BODIES below is supported even when it is not among the "
+                    "addressed quotations: verify it by its body."
                     + editorial_rules
                     + " All findings must address this section.",
                     "READER INTENT:\n"
@@ -612,7 +619,9 @@ class ReviewStage:
                     + "\nSECTION BODY:\n"
                     + body
                     + "\nADDRESSED EVIDENCE:\n"
-                    + _canonical(fact_inputs),
+                    + _canonical(fact_inputs)
+                    + "\nSOURCE BODIES:\n"
+                    + source_bodies,
                     expected_sid=sid,
                 )
             checked.add(sid)

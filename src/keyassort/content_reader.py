@@ -146,6 +146,8 @@ class JinaReaderProvider:
             headers={
                 "Accept": "application/json",
                 "X-Return-Format": "markdown",
+                # text-quality 4.5: основной контент без обвязки страниц.
+                "X-Remove-Selector": "nav, footer, aside",
                 "X-Timeout": str(int(self.timeout)),
                 "Authorization": f"Bearer {self.api_key}",
                 "User-Agent": "keyassort-oss-content-reader/1",

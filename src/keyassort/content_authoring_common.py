@@ -810,6 +810,7 @@ BRIEF_GLOBAL_BLOCKS = (
     "Page identity",
     "Answer-first and style rules",
     "Page type rules",
+    "Source bodies",
     "Product boundaries",
 )
 BRIEF_OPTIONAL_BLOCKS = ("Open questions", "Limitations")
@@ -837,6 +838,8 @@ STOPWORDS = frozenset(
     " most other some such only own same than also about into over under"
     " again once during before after above below up down out off".split()
 )
+SOURCE_FEED_CHARS = 60000  # тела источников в писательском брифе, ~15K токенов
+
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\(\s*([^)\s]+)")
 _HEADING_LINE_RE = re.compile(r"^#{1,6}\s+(.*\S)\s*$", re.MULTILINE)
 _LEADING_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)[ \t]*$", re.MULTILINE)

@@ -22,6 +22,7 @@ from .content_authoring_common import (
     BRIEF_OPTIONAL_BLOCKS,
     BRIEF_SECTION_BLOCK,
     FRAGMENT_CHARS,
+    SOURCE_FEED_CHARS,
     SECTION_ATTEMPTS,
     _HEADING_LINE_RE,
     _LEADING_HEADING_RE,
@@ -112,6 +113,19 @@ class WritingStage:
                 add("")
                 add(rules)
             add("")
+
+        # text-quality 4.1/4.2: писателя кормят телами, а не дистиллятом.
+        fed_bodies = self._source_bodies_in_budget()
+        if fed_bodies:
+            add("## Source bodies")
+            add("")
+            for title, url, body in fed_bodies:
+                add(f"### {title}")
+                add("")
+                add(f"- URL: {url}")
+                add("")
+                add(body)
+                add("")
 
         add("## Selected sources")
         add("")
@@ -232,12 +246,50 @@ class WritingStage:
         self._save()
         return map_payload, text
 
+    def _source_bodies_in_budget(self) -> list[tuple[str, str, str]]:
+        """Тела источников в бюджете; comparable — по краям порядка."""
+        comparable: list[tuple[str, str, str]] = []
+        rest: list[tuple[str, str, str]] = []
+        for source_id in self.source_ids:
+            meta = self._source_meta(source_id)
+            aggregate = (
+                (self.state["assessments"].get(source_id) or {}).get("aggregate")
+                or {}
+            )
+            record = (
+                str(meta.get("title") or "untitled"),
+                str(meta.get("finalUrl") or meta.get("requestedUrl") or "unknown"),
+                self._body(source_id),
+            )
+            if aggregate.get("comparable") is True:
+                comparable.append(record)
+            else:
+                rest.append(record)
+        # lost-in-the-middle: сравнимые тела — первым и последним.
+        ordered = comparable[:1] + rest + comparable[1:]
+        if not ordered:
+            return []
+        share = max(2000, SOURCE_FEED_CHARS // len(ordered))
+        result: list[tuple[str, str, str]] = []
+        for title, url, body in ordered:
+            if len(body) > share:
+                body = body[:share].rstrip() + "\n...[truncated]"
+            result.append((title, url, body))
+        return result
+
     def _allowed_links(self) -> set[str]:
         plan = self.task.get("plan") or {}
         allowed = {str(url) for url in plan.get("selectedUrls") or []}
         target = str(self.page.get("targetUrl") or "")
         if target:
             allowed.add(target)
+        # text-quality 4: читателю разрешены ссылки на скачанные источники.
+        for source_id in self.source_ids:
+            meta = self._source_meta(source_id)
+            for key in ("finalUrl", "requestedUrl"):
+                url = str(meta.get(key) or "")
+                if url and url not in ("unknown", "None"):
+                    allowed.add(url)
         return allowed
 
     def _outline_anchors(self) -> set[str]:
@@ -510,10 +562,9 @@ class WritingStage:
                 "Write only the markdown body of this one section. Lead with the "
                 "direct answer and cover the keys naturally. Include at least one "
                 "assigned key verbatim in the body so its lexical coverage is explicit. "
-                "Only the quotes under "
-                "Evidence addresses authorize factual claims; reopened source fragments "
-                "provide context, not additional allowed facts. Omit unsupported "
-                "sentences even when they appear in a fragment. Do not add a heading "
+                "The source bodies in the brief and the quotes under Evidence "
+                "addresses authorize factual claims: use any fact stated there and "
+                "name its source page. Do not invent facts beyond them. Do not add a heading "
                 "for this section. Do not reuse a full sentence from accepted "
                 "previous sections; avoid restating their explanations. Do not invent "
                 "product facts, prices, links or first-hand experience. Return "

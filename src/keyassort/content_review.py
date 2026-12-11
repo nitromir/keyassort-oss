@@ -1021,14 +1021,18 @@ class ReviewStage:
                     payload = self._call(
                         "section_repair",
                         "Fix only this section using the supplied findings and "
-                        "evidence. Preserve the rest of the article; do not invent "
-                        "facts, prices or "
+                        "evidence. Change only what the findings require and copy "
+                        "every other sentence verbatim: a rewrite that adds a new "
+                        "claim returns as the next round's finding. Preserve the "
+                        "rest of the article; do not invent facts, prices or "
                         # Спор источников решается их же расхождением: выбрать одну
                         # сторону значит вернуть то же замечание следующим раундом.
-                        "experience. Resolve a contradiction by stating the "
-                        "difference in the source and the plan detail it depends "
-                        "on, never by dropping the topic or by picking one side "
-                        "silently. "
+                        # Причину расхождения называть нельзя: её нет в цитатах, и
+                        # вычитка отказывает такому объяснению (r5-mem5, s10 и s11).
+                        "experience. Resolve a contradiction by stating what each "
+                        "source says and which plan detail it describes, never by "
+                        "explaining why the sources differ, dropping the topic or "
+                        "picking one side silently. "
                         # Цитата может говорить «its» или «this tool»: продукт
                         # называет предложение вокруг неё, иначе вычитка не отнесёт.
                         "Name the product of every evidence line you use in the "

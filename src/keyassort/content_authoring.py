@@ -351,7 +351,12 @@ def repair_groups(
             raise AuthoringError("unknown section in finding")
         if not isinstance(message, str) or not message.strip():
             raise AuthoringError("empty finding")
-        groups.setdefault(sid, []).append(message.strip())
+        finding = message.strip()
+        sentence = str(issue.get("sentence") or "").strip()
+        if sentence:
+            # Точный адрес предложения: правка меняет его, а не раздел целиком.
+            finding += f' Sentence at fault: "{sentence}"'
+        groups.setdefault(sid, []).append(finding)
     return groups
 
 

@@ -2181,6 +2181,22 @@ def test_unsafe_review_cannot_trigger_automatic_repair(review: dict) -> None:
         repair_groups(review, {"s1", "s4"})
 
 
+def test_repair_groups_carry_the_sentence_at_fault() -> None:
+    """Правка получает точный адрес предложения, а не только описание проблемы."""
+    from keyassort.content_authoring import repair_groups
+
+    groups = repair_groups(
+        {"result": "blocked", "issues": [
+            {"sectionId": "s4", "problem": "Attribute the plan limitation.",
+             "sentence": " The plan lacks a source. "},
+        ]},
+        {"s4"},
+    )
+    assert groups == {
+        "s4": ['Attribute the plan limitation. Sentence at fault: "The plan lacks a source."']
+    }
+
+
 def test_review_repairs_only_the_addressed_section(project: KapProject, monkeypatch) -> None:
     """One finding changes s4 only; the verdict covers the new draft."""
     from keyassort import content_authoring as module
@@ -2306,8 +2322,9 @@ def test_a_resumed_run_repairs_the_draft_its_previous_run_already_repaired(
                if call[-1]["content"].startswith("Stage: section_repair\n")]
     assert len(repairs) == 1
     assert first in repairs[0]
-    # Спор источников правка решает их расхождением, а не выбором одной стороны.
-    assert "Resolve a contradiction by stating the difference" in repairs[0]
+    # Спор источников правка описывает словами каждого источника, а не выбором
+    # одной стороны и не объяснением причины расхождения.
+    assert "Resolve a contradiction by stating what each source says" in repairs[0]
 
 
 def test_a_stored_body_that_repeats_its_heading_is_rendered_once(project: KapProject) -> None:
@@ -2498,6 +2515,11 @@ def test_auto_repair_reviews_only_the_new_body_and_the_whole_article(project: Ka
     )
     related = [prompt for prompt in facts if "SECTION ID: s3\n" in prompt]
     assert len(related) == 1 and repaired not in related[0]
+    # Правка получает точное предложение и меняет только необходимое.
+    repair = [call[-1]["content"] for call in transport.calls
+              if call[-1]["content"].startswith("Stage: section_repair\n")][0]
+    assert f'Sentence at fault: "{sentence}"' in repair
+    assert "copy every other sentence verbatim" in repair
     # Независимый s8 проверен до правки и не перепроверяется: его вердикт
     # держится, а согласие всей статьи — работа редакционной вычитки ниже.
     related = [prompt for prompt in facts if "SECTION ID: s8\n" in prompt]

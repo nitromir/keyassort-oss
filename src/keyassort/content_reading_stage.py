@@ -452,9 +452,21 @@ class ReadingStage:
             )
         if not fits_call(profile, count, output):
             return False
-        payload = self._call(
-            "reading_overview", instruction, data, max_output_tokens=output
-        )
+        payload = None
+        for attempt in range(READING_ATTEMPTS):
+            try:
+                payload = self._call(
+                    "reading_overview", instruction, data, max_output_tokens=output
+                )
+                break
+            except AuthoringResponseError as exc:
+                # Обрезанный обзор — не повод терять прогон: пол капа растёт
+                # по числовой тени, и второй вызов получает уже больший запас.
+                if "truncated" not in str(exc) or attempt + 1 >= READING_ATTEMPTS:
+                    raise
+                output = self._output_limit(
+                    1200 * len(sources) + 2400, "reading_overview"
+                )
         answers = payload.get("sources")
         if not isinstance(answers, list):
             raise AuthoringResponseError("reading_overview: sources are missing")

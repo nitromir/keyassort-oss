@@ -173,7 +173,7 @@ def stage_input_digest(prompt_version: str, messages: list[dict[str, str]]) -> s
     return _digest(_canonical([str(prompt_version), messages]))
 
 
-def _render_run_report(report: dict) -> str:
+def _render_run_report(report: dict, events: list | None = None) -> str:
     """Автопромпт диагноста: табло числами, готовое к передаче в разбор."""
 
     def per_stage(prefix: str, values: dict) -> str:
@@ -203,6 +203,20 @@ def _render_run_report(report: dict) -> str:
         per_stage("Подъёмы капов:", report.get("floorLifts") or {}),
         per_stage("Salvage:", report.get("salvage") or {}),
         per_stage("Отказы (код=счёт):", flat_refusals),
+    ]
+    if events:
+        lines.append("События отказов (последние %d):" % len(events))
+        for item in events:
+            detail = ", ".join(
+                f"{key}={value}"
+                for key, value in item.items()
+                if key not in ("stage", "reason") and value
+            )
+            lines.append(
+                f"- [{item.get('stage')}] {item.get('reason')}"
+                + (f" | {detail}" if detail else "")
+            )
+    lines += [
         "",
         "Диагносту: найди этап с максимумом обрезок/отказов/подъёмов и предложи, "
         "как снизить их цену при том же критерии победы (реестр без лжи, "
@@ -586,7 +600,9 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         try:
             _atomic_json(self.root / "run-report.json", report)
             (self.root / "run-report.md").write_text(
-                _render_run_report(report), encoding="utf-8", newline="\n"
+                _render_run_report(report, (self.state.get("refusalEvents") or [])[-10:]),
+                encoding="utf-8",
+                newline="\n",
             )
         except Exception:
             pass
@@ -648,6 +664,12 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
                 return {"version": FAILURE_RULES_VERSION, "rules": rules}
         self._failure_rules_baseline = {}
         return {"version": FAILURE_RULES_VERSION, "rules": {}}
+
+    def _refusal_event(self, stage: str, reason: str, **fields: Any) -> None:
+        """Журнал отказов для разбора: что именно ответила модель (ограничен)."""
+        events = self.state.setdefault("refusalEvents", [])
+        events.append({"stage": stage, "reason": str(reason)[:300], **fields})
+        del events[:-50]
 
     def _record_failure_rule(self, stage: str, reason: str) -> None:
         """Верифицированный отказ гейта -> счётчик стабильного кода.

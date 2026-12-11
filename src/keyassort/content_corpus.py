@@ -295,7 +295,20 @@ class CorpusStage:
                     # уходит вместе с ним: верифицированная, но никем не
                     # процитированная запись — сирота, реестр её не копит.
                     del pending[staged_before:]
-                    self._record_failure_rule("select_evidence", str(exc))
+                    reason = str(exc)
+                    # Опора пропала из-за уже записанного отказа newEvidence:
+                    # следствие не считается второй раз.
+                    caused = "empty-support" in reason and isinstance(claim, dict) and bool(
+                        claim.get("droppedEvidence")
+                    )
+                    if not caused:
+                        self._record_failure_rule("select_evidence", reason)
+                    self._refusal_event(
+                        "select_evidence",
+                        reason,
+                        section=sid,
+                        claim=str(claim.get("claim") or "")[:240] if isinstance(claim, dict) else "",
+                    )
                     salvage = (
                         self.state.setdefault("runMetrics", {}).setdefault("salvage", {})
                     )
@@ -826,6 +839,14 @@ class CorpusStage:
             except AuthoringResponseError as exc:
                 notes.append(str(exc))
                 refused.append(entry)
+                self._refusal_event(
+                    "select_evidence",
+                    str(exc),
+                    quote=str(entry.get("quote") or "")[:160],
+                    product=str(entry.get("product") or "")[:80],
+                    conditions=str(entry.get("conditions") or "")[:80],
+                    speaker=str(entry.get("speaker") or "")[:80],
+                )
         if refused:
             new_ids.extend(
                 self._clarify_refused_evidence(refused, shown=shown, pending=pending)

@@ -129,6 +129,12 @@ def test_foreign_corpus_quote_is_rejected_without_registration(project) -> None:
         pipeline.outline()
     assert not any(item.get("paragraphId") for item in pipeline.state["evidence"])
     assert not pipeline.state.get("map")
+    # Причина (чужая цитата) записана один раз; следствие (пустая опора) — нет.
+    rules = pipeline._failure_rules["rules"]["select_evidence"]
+    assert "quote-not-verbatim" in rules and "empty-support" not in rules
+    events = pipeline.state["refusalEvents"]
+    assert any(event.get("quote") == "Free plan costs nothing" for event in events)
+    assert events[-1]["section"] == "s1"
 
 
 def test_product_fact_candidate_is_demoted(project) -> None:
@@ -541,6 +547,15 @@ def test_claim_level_refusal_is_dropped_not_fatal(project) -> None:
     assert rules["claim-speaker-mismatch"]["count"] == 1
     salvage = pipeline.state["runMetrics"]["salvage"]
     assert salvage["claimsDropped"] == 1
+    # Журнал называет ответ модели и попадает в табло текстом, не числами JSON.
+    event = pipeline.state["refusalEvents"][-1]
+    assert event["section"] == "s1"
+    assert event["claim"].startswith("A review reports a 200 appointment limit")
+    pipeline._write_run_report()
+    text = (pipeline.root / "run-report.md").read_text(encoding="utf-8")
+    assert "События отказов" in text and "A review reports a 200 appointment limit" in text
+    raw = (pipeline.root / "run-report.json").read_text(encoding="utf-8")
+    assert "refusalEvents" not in raw and "200 appointment limit" not in raw
 
 
 def test_run_report_is_numbers_only(project) -> None:
@@ -565,6 +580,7 @@ def test_run_report_is_numbers_only(project) -> None:
     )
     text = (pipeline.root / "run-report.md").read_text(encoding="utf-8")
     assert "Вызовы:" in text and "Отказы" in text
+    assert "События отказов" not in text  # без отказов журнал не печатается
 
 
 def test_mixed_memory_digest_is_traced(project) -> None:

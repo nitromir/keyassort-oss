@@ -92,6 +92,31 @@ REFUSAL_RULE_CODES = (
         "the quote must be a verbatim substring of that paragraph's text; "
         "copy it exactly or omit newEvidence",
     ),
+    (
+        "claim-speaker-mismatch",
+        "unsupported speaker",
+        "a claim may only speak with the voice of the evidence it cites; copy "
+        "the speaker from the cited evidence, or pass null and let the "
+        "evidence carry the attribution",
+    ),
+    (
+        "claim-product-mismatch",
+        "unsupported product",
+        "a claim may only speak for the product of the evidence it cites; "
+        "copy the product from the cited evidence, or pass null",
+    ),
+    (
+        "unknown-evidence-id",
+        "invalid evidence IDs",
+        "every evidenceId must exist in the evidence registry shown in this "
+        "request; never invent an id",
+    ),
+    (
+        "empty-support",
+        "empty-support",
+        "return only claims you can support with existing evidenceIds or "
+        "verifiable newEvidence; omit every claim you cannot support",
+    ),
 )
 
 

@@ -123,9 +123,9 @@ def test_foreign_corpus_quote_is_rejected_without_registration(project) -> None:
         _first_source(project, task),
     )
     pipeline.read_all()
-    # Отказ гейта больше не роняет прогон: отказанный кандидат дропается,
-    # у claim без собственной опоры отказ честно доходит до нулевых ids.
-    with pytest.raises(AuthoringResponseError, match="invalid evidence IDs"):
+    # Отказ гейта не роняет прогон: claim без опоры дропается, вся секция
+    # без единой опоры падает честно с классифицированным кодом.
+    with pytest.raises(AuthoringResponseError, match="empty-support"):
         pipeline.outline()
     assert not any(item.get("paragraphId") for item in pipeline.state["evidence"])
     assert not pipeline.state.get("map")
@@ -458,7 +458,9 @@ def test_tariff_from_a_neighbouring_card_is_refused(project) -> None:
             _tariff_selection(claims),
         ]
     )
-    with pytest.raises(AuthoringResponseError, match="invalid evidence IDs"):
+    # Claim-level гейт больше не вешает прогон: claim дропается с правилом,
+    # секция без единой опоры падает честно с кодом empty-support.
+    with pytest.raises(AuthoringResponseError, match="empty-support"):
         pipeline.outline()
     assert pipeline.state["evidence"] == before
 
@@ -482,7 +484,9 @@ def test_substituted_speaker_is_refused(project) -> None:
             _tariff_selection(claims),
         ]
     )
-    with pytest.raises(AuthoringResponseError, match="invalid evidence IDs"):
+    # Claim-level гейт больше не вешает прогон: claim дропается с правилом,
+    # секция без единой опоры падает честно с кодом empty-support.
+    with pytest.raises(AuthoringResponseError, match="empty-support"):
         pipeline.outline()
     assert pipeline.state["evidence"] == before
 
@@ -508,6 +512,87 @@ def test_known_refusals_are_recalled_into_the_selection_prompt(project) -> None:
     assert prompts
     assert all("KNOWN REFUSALS OF THIS STAGE" in prompt for prompt in prompts)
     assert all("conditions-not-in-card" in prompt for prompt in prompts)
+
+
+def test_claim_level_refusal_is_dropped_not_fatal(project) -> None:
+    """Claim с чужим speaker дропается, секция живёт на остальных claim'ах."""
+    page_id = _page_with_candidates(project, "https://example.com/y-claim-salvage")
+    pipeline, _task, snapshot, plan, vendor, _review = _tariff_setup(project, page_id)
+    good = _free_claim(vendor, [_card_line(4, "$0", vendor)])
+    bad = {
+        "claim": "A review reports a 200 appointment limit on the free plan.",
+        "product": None,
+        "speaker": "EmailTooltester",
+        "conditions": None,
+        "evidenceIds": ["e1"],
+        "newEvidence": [],
+    }
+    result = _tariff_outline(
+        pipeline,
+        snapshot,
+        plan,
+        [_tariff_selection([bad, good]), _selection("s2", "e1")],
+    )
+    entries = [item for item in pipeline.state["evidence"] if item.get("paragraphId")]
+    assert [item["quote"] for item in entries] == ["$0"]
+    sections = {item["sectionId"]: item["evidenceIds"] for item in result["sections"]}
+    assert sections["s1"] and sections["s2"]
+    rules = pipeline._failure_rules["rules"]["select_evidence"]
+    assert rules["claim-speaker-mismatch"]["count"] == 1
+    salvage = pipeline.state["runMetrics"]["salvage"]
+    assert salvage["claimsDropped"] == 1
+
+
+def test_run_report_is_numbers_only(project) -> None:
+    """Табло: run-report.json/md числа, salvage и полы видны."""
+    page_id = _page_with_candidates(project, "https://example.com/y-run-report")
+    pipeline, _task, snapshot, plan, vendor, _review = _tariff_setup(project, page_id)
+    claim = _free_claim(vendor, [_card_line(4, "$0", vendor)])
+    _tariff_outline(
+        pipeline, snapshot, plan, [_tariff_selection([claim]), _selection("s2", "e1")]
+    )
+    pipeline._save()
+    report = json.loads(
+        (pipeline.root / "run-report.json").read_text(encoding="utf-8")
+    )
+    assert report["calls"]["select_evidence"] == 2
+    assert report["calls"]["reading"] >= 1
+    assert report["outTokens"]["select_evidence"] > 0
+    assert report["seconds"]["select_evidence"] >= 0
+    assert (
+        report["refusals"].get("select_evidence", {}).get("claim-speaker-mismatch")
+        is None
+    )
+    text = (pipeline.root / "run-report.md").read_text(encoding="utf-8")
+    assert "Вызовы:" in text and "Отказы" in text
+
+
+def test_mixed_memory_digest_is_traced(project) -> None:
+    """Резюме с подросшей памятью пишется в трассу, а не остаётся невидимым."""
+    page_id = _page_with_candidates(project, "https://example.com/y-mixed-memory")
+    pipeline, _task, _snapshot, _plan, _vendor, _review = _tariff_setup(
+        project, page_id
+    )
+    pipeline._save()
+    assert "memoryDigest" in pipeline.state
+    first = pipeline.state["memoryDigest"]
+    # Память выросла между смертями задачи: резюме честно фиксирует смесь.
+    pipeline._record_failure_rule(
+        "select_evidence",
+        "select_evidence: newEvidence conditions 'free' do not resolve "
+        "in the source card 'Get Pro'",
+    )
+    reopened = AuthoringPipeline(
+        project, pipeline.task, transport=FakeChatTransport([])
+    )
+    # Инициализация видит подросшие файлы против дайджеста в state задачи —
+    # и честно пишет смесь в трассу, а не тащит невидимый сдвиг.
+    assert reopened.state["memoryDigest"] != first
+    memory = [
+        item for item in reopened.state.get("stageTrace") or [] if item.get("mixed")
+    ]
+    assert memory and memory[0]["atStart"] == first
+    assert reopened._failure_rules["rules"]["select_evidence"]["conditions-not-in-card"]
 
 
 def test_a_claim_with_a_null_speaker_keeps_the_evidence_voice(project) -> None:

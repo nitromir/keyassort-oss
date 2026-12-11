@@ -104,6 +104,8 @@ STAGE_TRACE_LIMIT = 200
 OUTPUT_STATS_VERSION = 1
 # Правила отказов: счётчики верифицированных отказов переживают задачу.
 FAILURE_RULES_VERSION = 1
+# Табло прогона: только числа (run-report.json/md).
+RUN_REPORT_VERSION = 1
 # One answer cannot hold an outline plus a disposition for every result row of a
 # real set; above this many rows the rows are disposed in separate batches.
 OUTLINE_ROW_BUDGET = 60
@@ -167,6 +169,44 @@ def stage_input_digest(prompt_version: str, messages: list[dict[str, str]]) -> s
     instead of reusing somebody else's answer.
     """
     return _digest(_canonical([str(prompt_version), messages]))
+
+
+def _render_run_report(report: dict) -> str:
+    """Автопромпт диагноста: табло числами, готовое к передаче в разбор."""
+
+    def per_stage(prefix: str, values: dict) -> str:
+        if not values:
+            return prefix + " -"
+        flat = prefix + " " + ", ".join(f"{k} {v}" for k, v in sorted(values.items()))
+        return flat
+
+    flat_refusals = {
+        stage + "/" + code: count
+        for stage, codes in (report.get("refusals") or {}).items()
+        for code, count in (codes or {}).items()
+    }
+    lines = [
+        "# Отчёт прогона",
+        "taskId: %s pageId: %s prompt: %s"
+        % (
+            report.get("taskId"),
+            report.get("pageId"),
+            report.get("promptVersion"),
+        ),
+        per_stage("Вызовы:", report.get("calls") or {}),
+        per_stage("Токены in:", report.get("inTokens") or {}),
+        per_stage("Токены out:", report.get("outTokens") or {}),
+        per_stage("Секунды:", report.get("seconds") or {}),
+        per_stage("Обрезки (finish=length):", report.get("truncated") or {}),
+        per_stage("Подъёмы капов:", report.get("floorLifts") or {}),
+        per_stage("Salvage:", report.get("salvage") or {}),
+        per_stage("Отказы (код=счёт):", flat_refusals),
+        "",
+        "Диагносту: найди этап с максимумом обрезок/отказов/подъёмов и предложи, "
+        "как снизить их цену при том же критерии победы (реестр без лжи, "
+        "blocked != passed).",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def _atomic_json(path: Path, payload: Any) -> None:
@@ -339,6 +379,13 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         self._output_stats = self._load_output_stats()
         # Снапшот правил отказов: recall не меняется внутри прогона.
         self._failure_rules = self._load_failure_rules()
+        # Смешанный recall при резюме (файлы выросли между смертями задачи)
+        # становится наблюдаемым, а не невидимым.
+        memory_digest = _digest(_canonical([self._output_stats, self._failure_rules]))
+        previous = self.state.get("memoryDigest")
+        if previous is not None and previous != memory_digest:
+            self._trace("memory", mixed=True, atStart=previous, now=memory_digest)
+        self.state["memoryDigest"] = memory_digest
 
     def _source_ids(self) -> list[str]:
         result = []
@@ -409,6 +456,7 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
             raise AuthoringSaveFailed(
                 f"cannot save authoring checkpoint: {exc}", self.state
             ) from exc
+        self._write_run_report()
 
     def _body(self, source_id: str) -> str:
         path = self.sources.root / source_id / "clean.md"
@@ -432,7 +480,12 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         if isinstance(ceiling, int) and ceiling > 0:
             value = min(value, ceiling)
             if stage is not None:
-                value = max(value, self._output_floor(stage, ceiling))
+                floor = self._output_floor(stage, ceiling)
+                if floor > value:
+                    # Подъём капа полом — число в табло, не невидимая магия.
+                    lifts = self.state.setdefault("runMetrics", {}).setdefault("floorLifts", {})
+                    lifts[stage] = int(lifts.get(stage) or 0) + 1
+                value = max(value, floor)
             return value
         return value
 
@@ -468,6 +521,56 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         del samples[:-50]
         try:
             _atomic_json(self.root / "output-stats.json", self._output_stats)
+        except Exception:
+            pass
+
+    def _bump_metrics(self, stage: str, seconds: float, result: Any) -> None:
+        """Табло прогона: только числа, копятся в state на каждом вызове."""
+        metrics = self.state.setdefault("runMetrics", {})
+        calls = metrics.setdefault("calls", {})
+        calls[stage] = int(calls.get(stage) or 0) + 1
+        for key, value in (
+            ("inTokens", getattr(result, "input_tokens", None)),
+            ("outTokens", getattr(result, "output_tokens", None)),
+        ):
+            if type(value) is int:
+                bucket = metrics.setdefault(key, {})
+                bucket[stage] = int(bucket.get(stage) or 0) + value
+        secs = metrics.setdefault("seconds", {})
+        secs[stage] = round(float(secs.get(stage) or 0) + float(seconds or 0), 3)
+        if getattr(result, "finish_reason", None) == "length":
+            truncated = metrics.setdefault("truncated", {})
+            truncated[stage] = int(truncated.get(stage) or 0) + 1
+
+    def _write_run_report(self) -> None:
+        """Табло: run-report.json для агрегации по задачам, .md — автопромпт."""
+        metrics = self.state.get("runMetrics") or {}
+        report = {
+            "version": RUN_REPORT_VERSION,
+            "taskId": self.task_id,
+            "pageId": self.page_id,
+            "promptVersion": self.prompt_version,
+            "calls": metrics.get("calls") or {},
+            "inTokens": metrics.get("inTokens") or {},
+            "outTokens": metrics.get("outTokens") or {},
+            "seconds": metrics.get("seconds") or {},
+            "truncated": metrics.get("truncated") or {},
+            "salvage": metrics.get("salvage") or {},
+            "floorLifts": metrics.get("floorLifts") or {},
+            "refusals": {
+                stage: {
+                    code: int((record or {}).get("count") or 0)
+                    for code, record in (codes or {}).items()
+                    if isinstance(record, dict)
+                }
+                for stage, codes in (self._failure_rules.get("rules") or {}).items()
+            },
+        }
+        try:
+            _atomic_json(self.root / "run-report.json", report)
+            (self.root / "run-report.md").write_text(
+                _render_run_report(report), encoding="utf-8", newline="\n"
+            )
         except Exception:
             pass
 
@@ -547,7 +650,7 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
             # провал после recall: считаем отдельно (Soft-HURT из Barney).
             known = (self._failure_rules_baseline or {}).get(stage, {}).get(code)
             record["count"] = int(record.get("count") or 0) + 1
-            if isinstance(known, dict) and int(known.get("count") or 0) > 0:
+            if type(known) is int and known > 0:
                 record["afterRecall"] = int(record.get("afterRecall") or 0) + 1
             try:
                 _atomic_json(self.root / "failure-rules.json", self._failure_rules)
@@ -703,6 +806,7 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         entry["out"] = result.output_tokens
         entry["finish"] = result.finish_reason
         self._record_output_stat(stage, result.output_tokens, result.finish_reason)
+        self._bump_metrics(stage, entry.get("seconds") or 0.0, result)
         if operation is not None:
             # KA-AUTO-06: keep the received answer itself before the risky
             # ledger write.  A failed settle used to leave only the cost, so

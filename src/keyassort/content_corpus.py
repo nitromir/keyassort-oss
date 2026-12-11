@@ -221,64 +221,88 @@ class CorpusStage:
                 return merged
 
             for claim in claims:
-                if (
-                    not isinstance(claim, dict)
-                    or not isinstance(claim.get("claim"), str)
-                    or not claim["claim"].strip()
-                ):
-                    raise AuthoringResponseError("select_evidence: empty claim")
-                new_ids = self._salvage_new_evidence(
-                    claim, shown=shown, pending=pending
+                try:
+                    if (
+                        not isinstance(claim, dict)
+                        or not isinstance(claim.get("claim"), str)
+                        or not claim["claim"].strip()
+                    ):
+                        raise AuthoringResponseError("select_evidence: empty claim")
+                    new_ids = self._salvage_new_evidence(
+                        claim, shown=shown, pending=pending
+                    )
+                    staked = {**by_id, **{entry["evidenceId"]: entry for entry in pending}}
+                    cited = claim.get("evidenceIds") or []
+                    if (
+                        not isinstance(cited, list)
+                        or len(cited) != len(set(cited))
+                        or any(not isinstance(eid, str) for eid in cited)
+                    ):
+                        raise AuthoringResponseError(
+                            "select_evidence: invalid evidence IDs"
+                        )
+                    # A cached selection already merged its registered candidate id
+                    # into evidenceIds; the same id may come back via newEvidence.
+                    ids = list(dict.fromkeys(cited + new_ids))
+                    if any(eid not in staked for eid in ids):
+                        raise AuthoringResponseError(
+                            "select_evidence: invalid evidence IDs"
+                        )
+                    if not ids:
+                        # Нулевая опора: неподдержанный claim в статью не идёт,
+                        # отказ классифицируется и уезжает в правила.
+                        raise AuthoringResponseError(
+                            "select_evidence: empty-support: the claim has no evidence"
+                        )
+                    # A claim must speak for the product and the voice of the
+                    # evidence it cites, and case is not attribution.  Conditions
+                    # are the claim's own wording: the evidence carries its own
+                    # verified conditions, and those are what the article uses.
+                    for field in ("product", "speaker"):
+                        value = claim.get(field)
+                        if field not in claim or (
+                            value is not None
+                            and (not isinstance(value, str) or not value.strip())
+                        ):
+                            raise AuthoringResponseError(
+                                f"select_evidence: unsupported {field} {value!r}"
+                            )
+                        wanted = (value or "").casefold()
+                        stated = [
+                            item.casefold()
+                            for item in (staked[eid].get(field) for eid in ids)
+                            if isinstance(item, str)
+                        ]
+                        # Контракт шаблона допускает "speaker":null:Claim не
+                        # утверждает голос, атрибуция остаётся в доказательстве.
+                        if value is not None and (
+                            any(item != wanted for item in stated)
+                            or wanted not in stated
+                        ):
+                            raise AuthoringResponseError(
+                                f"select_evidence: unsupported {field} {value!r} "
+                                f"against {stated[:3]!r}"
+                            )
+                    ids = sorted(ids, key=staged_order().__getitem__)
+                    selected.update(ids)
+                    normalized.append({**claim, "evidenceIds": ids})
+                except AuthoringResponseError as exc:
+                    # Гейт claim-левел не вешает прогон: claim дропается, отказ
+                    # уезжает в правила (recall на следующей задаче), конвейер
+                    # идёт дальше. Уже зарегистрированная этим claim-ом
+                    # newEvidence остаётся: она верифицирована гейтом.
+                    self._record_failure_rule("select_evidence", str(exc))
+                    salvage = (
+                        self.state.setdefault("runMetrics", {}).setdefault("salvage", {})
+                    )
+                    salvage["claimsDropped"] = int(salvage.get("claimsDropped") or 0) + 1
+                    continue
+            if claims and not normalized:
+                # Вся секция без единой опоры: честная смерть прогона; отказ
+                # уже в правилах — recall на следующем резюме снизит повтор.
+                raise AuthoringResponseError(
+                    "select_evidence: empty-support: every claim was refused"
                 )
-                staked = {**by_id, **{entry["evidenceId"]: entry for entry in pending}}
-                cited = claim.get("evidenceIds") or []
-                if (
-                    not isinstance(cited, list)
-                    or len(cited) != len(set(cited))
-                    or any(not isinstance(eid, str) for eid in cited)
-                ):
-                    raise AuthoringResponseError(
-                        "select_evidence: invalid evidence IDs"
-                    )
-                # A cached selection already merged its registered candidate id
-                # into evidenceIds; the same id may come back via newEvidence.
-                ids = list(dict.fromkeys(cited + new_ids))
-                if not ids or any(eid not in staked for eid in ids):
-                    raise AuthoringResponseError(
-                        "select_evidence: invalid evidence IDs"
-                    )
-                # A claim must speak for the product and the voice of the
-                # evidence it cites, and case is not attribution.  Conditions
-                # are the claim's own wording: the evidence carries its own
-                # verified conditions, and those are what the article uses.
-                for field in ("product", "speaker"):
-                    value = claim.get(field)
-                    if field not in claim or (
-                        value is not None
-                        and (not isinstance(value, str) or not value.strip())
-                    ):
-                        raise AuthoringResponseError(
-                            f"select_evidence: unsupported {field} {value!r}"
-                        )
-                    wanted = (value or "").casefold()
-                    stated = [
-                        item.casefold()
-                        for item in (staked[eid].get(field) for eid in ids)
-                        if isinstance(item, str)
-                    ]
-                    # Контракт шаблона допускает "speaker":null:Claim не
-                    # утверждает голос, атрибуция остаётся в доказательстве.
-                    if value is not None and (
-                        any(item != wanted for item in stated)
-                        or wanted not in stated
-                    ):
-                        raise AuthoringResponseError(
-                            f"select_evidence: unsupported {field} {value!r} "
-                            f"against {stated[:3]!r}"
-                        )
-                ids = sorted(ids, key=staged_order().__getitem__)
-                selected.update(ids)
-                normalized.append({**claim, "evidenceIds": ids})
             final_order = staged_order()
             if pending:
                 registry = self.state.setdefault("evidence", [])
@@ -801,6 +825,10 @@ class CorpusStage:
         if notes:
             # Отказанное не попадает в реестр; след остаётся на claim для вычитки.
             claim["droppedEvidence"] = notes
+            salvage = self.state.setdefault("runMetrics", {}).setdefault("salvage", {})
+            salvage["newEvidenceRefusals"] = (
+                int(salvage.get("newEvidenceRefusals") or 0) + len(notes)
+            )
             for note in notes:
                 # Верифицированный отказ -> правило отказа (принудительный recall
                 # на следующих задачах).
@@ -821,6 +849,8 @@ class CorpusStage:
         clarify only loses the refused items, never the run.
         """
         index = self._paragraph_index()
+        salvage = self.state.setdefault("runMetrics", {}).setdefault("salvage", {})
+        salvage["clarifyCalls"] = int(salvage.get("clarifyCalls") or 0) + 1
         blocks = []
         for entry in refused:
             paragraph = ""

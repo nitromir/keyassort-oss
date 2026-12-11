@@ -2197,6 +2197,36 @@ def test_repair_groups_carry_the_sentence_at_fault() -> None:
     }
 
 
+@pytest.mark.parametrize("only_bad", [False, True])
+def test_reader_intent_drops_an_example_with_an_unknown_row(
+    project: KapProject, only_bad: bool
+) -> None:
+    """Негодная строка в примере не стоит всего прогона: пример отбрасывается."""
+    page_id = _page_with_candidates(project, "https://example.com/intent-unknown-row")
+    task = _capture(project, page_id, "draft")
+    task["plan"] = {**task["plan"], "executionMode": "auto"}
+    responses = _responses(project, page_id, draft=True, auto=True)
+    intent = json.loads(responses[0])
+    intent["examples"] = [{"number": 999, "decision": "include", "reason": "ghost row"}]
+    if not only_bad:
+        row_id = ContentService(project).latest_snapshot(page_id)["rows"][0]["rowId"]
+        intent["examples"].insert(
+            0, {"rowId": row_id, "decision": "include", "reason": "client work"}
+        )
+    responses[0] = json.dumps(intent)
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport(responses))
+    if only_bad:
+        # Ни одного годного примера при наличии строк — как раньше, отказ.
+        with pytest.raises(AuthoringResponseError, match="examples are missing"):
+            pipeline.run()
+        return
+    result = pipeline.run()
+    assert result["checks"]["result"] == "passed"
+    kept = pipeline.state["readerIntent"]["examples"]
+    assert [item["reason"] for item in kept] == ["client work"]
+    assert pipeline.state["refusalEvents"][-1]["stage"] == "reader_intent"
+
+
 def test_review_repairs_only_the_addressed_section(project: KapProject, monkeypatch) -> None:
     """One finding changes s4 only; the verdict covers the new draft."""
     from keyassort import content_authoring as module

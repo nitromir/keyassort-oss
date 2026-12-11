@@ -988,31 +988,22 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         by_number = {item["number"]: item["rowId"] for item in numbers}
         row_ids = {row.get("rowId") for row in rows}
         neighbour_ids = {page.get("pageId") for page in neighbours}
+        kept: list[dict[str, Any]] = []
         for item in examples:
-            # The model only ever sees local numbers; the raw snapshot id is
-            # restored here, so a correct answer is never judged "unknown row".
-            if isinstance(item, dict) and "number" in item and "rowId" not in item:
-                number = item.get("number")
-                if type(number) is not int or number not in by_number:
-                    raise AuthoringResponseError(
-                        "reader_intent: example has an unknown number"
-                    )
-                item["rowId"] = by_number[number]
-            if not isinstance(item, dict) or item.get("rowId") not in row_ids:
-                raise AuthoringResponseError(
-                    "reader_intent: example has an unknown row"
+            try:
+                kept.append(
+                    self._intent_example(item, by_number, row_ids, neighbour_ids)
                 )
-            if (
-                item.get("decision") not in ("include", "exclude")
-                or not str(item.get("reason") or "").strip()
-            ):
-                raise AuthoringResponseError("reader_intent: invalid example decision")
-            if (
-                item.get("neighborPageId")
-                and item["neighborPageId"] not in neighbour_ids
-            ):
-                raise AuthoringResponseError("reader_intent: unknown neighbouring page")
-        intent = dict(payload)
+            except AuthoringResponseError as exc:
+                # Пример служебный, а вопрос, действие и граница уже получены:
+                # одна негодная строка не стоит всего прогона (r5-mem5: первая
+                # попытка умерла здесь и была начата заново вручную).
+                self._refusal_event(
+                    "reader_intent", str(exc), example=str(item)[:200]
+                )
+        if rows and not kept:
+            raise AuthoringResponseError("reader_intent: examples are missing")
+        intent = {**payload, "examples": kept}
         if payload.get("groups") is not None:
             intent["groups"] = _intent_groups(
                 payload["groups"],
@@ -1023,6 +1014,28 @@ class AuthoringPipeline(ReviewStage, WritingStage, CorpusStage, DisposeStage, Re
         self.state["readerIntent"] = intent
         self._save()
         return intent
+
+    @staticmethod
+    def _intent_example(
+        item: Any, by_number: dict[int, str], row_ids: set, neighbour_ids: set
+    ) -> dict[str, Any]:
+        """One example of the reader intent, its local number mapped to the row."""
+        # The model only ever sees local numbers; the raw snapshot id is
+        # restored here, so a correct answer is never judged "unknown row".
+        if isinstance(item, dict) and "number" in item and "rowId" not in item:
+            number = item.get("number")
+            if type(number) is not int or number not in by_number:
+                raise AuthoringResponseError("reader_intent: example has an unknown number")
+            item["rowId"] = by_number[number]
+        if not isinstance(item, dict) or item.get("rowId") not in row_ids:
+            raise AuthoringResponseError("reader_intent: example has an unknown row")
+        if item.get("decision") not in ("include", "exclude") or not str(
+            item.get("reason") or ""
+        ).strip():
+            raise AuthoringResponseError("reader_intent: invalid example decision")
+        if item.get("neighborPageId") and item["neighborPageId"] not in neighbour_ids:
+            raise AuthoringResponseError("reader_intent: unknown neighbouring page")
+        return item
 
     def _source_meta(self, source_id: str) -> dict[str, Any]:
         try:

@@ -16,6 +16,11 @@ from test_content_authoring import (
 )
 
 
+def test_a_raw_newline_inside_a_json_string_is_accepted() -> None:
+    answer = '{"text":"first line\nsecond line"}'
+    assert _json_object(answer, "section") == {"text": "first line\nsecond line"}
+
+
 def test_retrieve_lines_are_stripped_before_the_json_is_parsed() -> None:
     answer = 'RETRIEVE: pricing table\nRETRIEVE: booking limits\n{"text":"body"}'
     assert _json_object(answer, "section") == {"text": "body"}

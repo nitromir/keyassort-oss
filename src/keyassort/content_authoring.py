@@ -339,7 +339,9 @@ def _json_object(text: str, stage: str) -> dict[str, Any]:
             value = value[4:].lstrip()
         value = value.rstrip("`").strip()
     try:
-        payload, end = json.JSONDecoder().raw_decode(value)
+        # Модель кладёт сырые переводы строк внутри строки JSON: strict=False
+        # их принимает, а строгий разбор убивал прогон на готовом разделе.
+        payload, end = json.JSONDecoder(strict=False).raw_decode(value)
     except json.JSONDecodeError as exc:
         raise AuthoringResponseError(
             f"{stage}: LLM response is not JSON: {exc}"

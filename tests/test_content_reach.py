@@ -67,7 +67,15 @@ def test_reach_merges_evidence_with_origin_reach(project, monkeypatch) -> None:
     monkeypatch.setattr(
         pipeline, "_capture_reach", lambda urls: ["new-source-id"]
     )
-    monkeypatch.setattr(pipeline, "_read_reach_sources", lambda added: len(added))
+    def fake_read(added):
+        # Чтение дошло до конца: чекпоинт полный, источник остаётся в корпусе.
+        for source_id in added:
+            pipeline.state.setdefault("checkpoints", {})[source_id] = {
+                "complete": True
+            }
+        return len(added)
+
+    monkeypatch.setattr(pipeline, "_read_reach_sources", fake_read)
     pipeline.state["evidence"].append(
         {
             "evidenceId": "e99",
@@ -208,6 +216,37 @@ def test_the_vendor_domain_already_in_the_corpus_is_not_fetched_again(
     monkeypatch.setattr("keyassort.collect.XmlRiverCollector", _Collector)
     urls = pipeline._reach_urls(["anything"])
     assert urls == ["https://independent.test/review"]
+
+
+def test_an_unread_reach_source_leaves_the_corpus(project, monkeypatch) -> None:
+    pipeline = _pipeline(project)
+    monkeypatch.setattr(
+        pipeline, "_reach_urls", lambda queries: ["https://new.example/pricing"]
+    )
+    monkeypatch.setattr(pipeline, "_capture_reach", lambda urls: ["new-source-id"])
+
+    def failing_read(added):
+        # Чтение упало: чекпоинта нет, источник в корпусе остаться не может.
+        raise AuthoringBlocked("reading of new-source-id chunk 0 was not accepted")
+
+    monkeypatch.setattr(pipeline, "_read_reach_sources", failing_read)
+    pipeline.state["evidence"].append(
+        {
+            "evidenceId": "e99",
+            "sourceVersionId": "new-source-id",
+            "quote": "The free plan is $0.",
+            "claimType": "source_claim",
+        }
+    )
+    pipeline.reach(_hungry_payload())
+    assert "new-source-id" not in pipeline.source_ids
+    assert all(
+        item["sourceVersionId"] != "new-source-id"
+        for item in pipeline.state["evidence"]
+    )
+    # План строится: чекпоинт есть на каждый источник корпуса.
+    assert len(pipeline.state["checkpoints"]) >= len(pipeline.source_ids)
+    assert pipeline.state["runMetrics"]["reach"]["refusals"] == 1
 
 
 def test_the_board_carries_a_reach_line(project, monkeypatch) -> None:

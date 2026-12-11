@@ -202,5 +202,32 @@ class ReachStage:
             except AuthoringBlocked:
                 # Разрыв не закрыт — секция уйдёт под срез правилом 3.1.
                 metrics["refusals"] = int(metrics.get("refusals") or 0) + 1
+            # Непрочитанный источник в корпусе ломает план: outline требует
+            # чекпоинт на каждый источник и отказывает всему прогону.
+            self._drop_unread_reach(added)
         metrics["evidence"] = int(metrics.get("evidence") or 0) + evidence
         return payload
+
+    def _drop_unread_reach(self, added: list[str]) -> None:
+        """Убрать из корпуса источники reach без полного чекпоинта чтения."""
+        checkpoints = self.state.get("checkpoints") or {}
+        unread = [
+            source_id
+            for source_id in added
+            if (checkpoints.get(source_id) or {}).get("complete") is not True
+        ]
+        if not unread:
+            return
+        for source_id in unread:
+            if source_id in self.source_ids:
+                self.source_ids.remove(source_id)
+            checkpoints.pop(source_id, None)
+            (self.state.get("assessments") or {}).pop(source_id, None)
+            (self.state.get("sourceMaps") or {}).pop(source_id, None)
+        evidence = self.state.get("evidence") or []
+        self.state["evidence"] = [
+            item
+            for item in evidence
+            if str(item.get("sourceVersionId") or "") not in set(unread)
+        ]
+        self._save()

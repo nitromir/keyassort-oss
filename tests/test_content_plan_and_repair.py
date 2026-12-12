@@ -9,8 +9,9 @@ from keyassort.content_authoring import (
     AuthoringPipeline,
     AuthoringResponseError,
 )
+from keyassort.content_authoring_common import _drop_source_bodies
 from keyassort.content_llm import FakeChatTransport
-from test_content_authoring import _capture, _outline
+from test_content_authoring import _capture, _outline, _reading
 from test_content_plan_overview import _overview, _profile, _stages
 from test_content_tasks import _page_with_candidates
 
@@ -100,6 +101,42 @@ def test_an_accepted_repair_is_visible_to_the_next_repair_after_restart(project)
     prompt = transport.calls[0][-1]["content"]
     assert "Accepted fixed s4 body." in prompt
     assert "Old s4 body." not in prompt
+
+
+def _readings() -> list[str]:
+    return [_reading() for _ in range(5)]
+
+
+def test_body_headings_stay_data_inside_their_brief_block(project) -> None:
+    """«##» внутри тела — данные блока, а не рубрики брифа: блок тел
+    вырезается целиком, срез ремонта не получает весь бриф (rX-r2g)."""
+    page_id = _page_with_candidates(project, "https://example.com/body-headings")
+    task = _capture(project, page_id, "brief")
+    snapshot = ContentService(project).latest_snapshot(page_id)
+    pipeline = AuthoringPipeline(
+        project, task, transport=FakeChatTransport(_readings() + [_outline(snapshot)])
+    )
+    pipeline.read_all()
+    source_id = pipeline.source_ids[0]
+    path = pipeline.sources.root / source_id / "clean.md"
+    path.write_text(
+        "# Real page title\n\n## Join the sales experts\n\n"
+        "Big vendor body with pricing 42.\n",
+        encoding="utf-8",
+    )
+    _map_payload, brief = pipeline.brief()
+    # Заголовки тела не стали рубриками брифа.
+    assert "\n## Join the sales experts" not in brief
+    assert "> ## Join the sales experts" in brief
+    # Блок тел вырезается из ремонта целиком, вместе с телом.
+    stripped = _drop_source_bodies(brief)
+    assert "Join the sales experts" not in stripped
+    assert "Big vendor body with pricing 42." not in stripped
+    # Срез секции не решает, что встретил ручную рубрику, и не тащит весь бриф.
+    heading = (pipeline.state.get("outline") or {})["sections"][0]["heading"]
+    assert "Big vendor body with pricing 42." not in pipeline._brief_slice(
+        heading, stripped
+    )
 
 
 def test_repair_prompt_drops_the_source_bodies_block(project) -> None:

@@ -130,7 +130,15 @@ class WritingStage:
                 add("")
                 add(f"- URL: {url}")
                 add("")
-                add(body)
+                # «##» внутри тела — данные блока, а не рубрики брифа: без
+                # экранирования они рвут блок, срез ремонта получает весь
+                # бриф, и гвард окна убивает правку до вызова (rX-r2g).
+                add(
+                    "\n".join(
+                        "> " + line if line.startswith("#") else line
+                        for line in body.splitlines()
+                    )
+                )
                 add("")
 
         add("## Selected sources")

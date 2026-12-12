@@ -414,6 +414,7 @@ class ReviewStage:
             density_findings
             + _leak_findings(draft, sections, records)
             + self._structure_findings(draft, sections)
+            + self._repetition_findings(sections, records)
             + self._water_findings(draft, sections, records)
         )
         if deterministic.get("issues"):
@@ -1080,22 +1081,6 @@ class ReviewStage:
         headings = [_slug(str(item.get("heading") or "")) for item in sections]
         if len(headings) != len(set(headings)):
             issues.append("section headings repeat")
-        # Repetition: одна и та же длинная фраза в разных разделах.
-        seen: set[str] = set()
-        repeated = False
-        for text in bodies:
-            for sentence in _SENTENCE_SPLIT_RE.split(text):
-                needle = sentence.strip().casefold()
-                if len(needle) < 40:
-                    continue
-                if needle in seen:
-                    repeated = True
-                    break
-                seen.add(needle)
-            if repeated:
-                break
-        if repeated:
-            issues.append("a long sentence is repeated across sections")
         corpus = "\n".join(self._body(source_id) for source_id in self.source_ids)
         issues.extend(self._invented(corpus, draft))
         issues.extend(self._product_promises(draft))
@@ -1171,6 +1156,44 @@ class ReviewStage:
                 ),
             }
         ]
+
+    def _repetition_findings(
+        self, sections: list[dict[str, Any]], records: Mapping[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Повтор длинной фразы между разделами — чинимый дефект, не отказ.
+
+        Дубль адресуется второму вхождению: первый раздел фразой владеет
+        (rX-r2j: blocked на повторе при repairable=False).
+        """
+        seen: dict[str, str] = {}
+        reported: set[str] = set()
+        findings: list[dict[str, Any]] = []
+        for section in sections:
+            sid = str(section.get("sectionId") or "")
+            text = str((records.get(sid) or {}).get("text") or "")
+            for sentence in _SENTENCE_SPLIT_RE.split(text):
+                needle = sentence.strip().casefold()
+                if len(needle) < 40:
+                    continue
+                first = seen.get(needle)
+                if first is None:
+                    seen[needle] = sid
+                elif needle not in reported:
+                    reported.add(needle)
+                    findings.append(
+                        {
+                            "sectionId": sid,
+                            "kind": "repetition",
+                            "evidenceIds": [],
+                            "sentence": sentence.strip(),
+                            "problem": (
+                                "This long sentence already appears in section "
+                                f"{first}: keep it there only and reword or remove "
+                                "the duplicate here."
+                            ),
+                        }
+                    )
+        return findings
 
     def _water_findings(
         self, draft: str, sections: list[dict[str, Any]], records: Mapping[str, Any]

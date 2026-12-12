@@ -569,13 +569,17 @@ def test_density_stays_visible_when_the_preflight_blocks(project) -> None:
     )
     word = _spam_word(outline)
     spam = " " + " ".join([word] * 12)
-    prefix[-3] = json.dumps({"text": bodies["s3"] + spam})
+    # Пречек блокирует выдуманной ценой: повтор фразы между секциями теперь
+    # находка для ремонта, а не блокировщик (rX-r2j).
+    prefix[-3] = json.dumps(
+        {"text": bodies["s3"] + spam + " The invented plan costs $999 monthly."}
+    )
     prefix[-7] = json.dumps({"text": bodies["s4"] + spam})
     transport = FakeChatTransport(prefix)
     pipeline = AuthoringPipeline(project, task, transport=transport)
     result = pipeline.run()
-    # Пречек блокирует (одинаковый хвост-«предложение» в s3 и s4), но плотность
-    # посчитана ДО него: находки в вердикте, числа на табло, манифест не молчит.
+    # Пречек блокирует, но плотность посчитана ДО него: находки в вердикте,
+    # числа на табло, манифест не молчит.
     assert result["checks"]["result"] == "blocked"
     assert result["checks"]["note"] == "deterministic preflight"
     assert result["checks"]["issues"]
@@ -586,6 +590,31 @@ def test_density_stays_visible_when_the_preflight_blocks(project) -> None:
     assert _stage(transport, "fact_check") == []
     text = (pipeline.root / "run-report.md").read_text(encoding="utf-8")
     assert "Тошнота" in text and word in text
+
+
+def test_a_repeated_long_sentence_becomes_a_repairable_finding(project) -> None:
+    """rX-r2j: повтор фразы между секциями — находка для ремонта, не блок."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/repetition-finding"
+    )
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    records = {sid: {"text": bodies[sid]} for sid in PUBLICATION}
+    duplicate = "This CRM keeps every client conversation in one place."
+    records["s3"] = {"text": bodies["s3"] + " " + duplicate}
+    records["s4"] = {"text": bodies["s4"] + " " + duplicate}
+    findings = pipeline._repetition_findings(outline["sections"], records)
+    assert findings
+    assert findings[0]["kind"] == "repetition"
+    assert findings[0]["sectionId"] == "s4"
+    assert "section s3" in findings[0]["problem"]
+    # Пречек больше не блокирует повтором: вердикт остаётся ремонтопригодным.
+    pipeline.state["sections"] = records
+    pipeline.state["outline"] = outline
+    pipeline.state["draft"] = "\n\n".join(
+        records[sid]["text"] for sid in PUBLICATION
+    )
+    issues = pipeline._draft_checks(outline)
+    assert not any("repeated across sections" in issue for issue in issues)
 
 
 def test_run_report_carries_keyword_density(project) -> None:

@@ -200,10 +200,17 @@ class ReachStage:
         # запросами (rX-r3d: 12 = 6+6). Удачный заход не повторяется; после
         # внешнего отказа (страниц 0) повтор разрешён — 429 у захвата преходящ.
         digest = _digest(_canonical(queries))
+        # Источники в reachSources закрывают заход и при другом наборе
+        # запросов: корпус, выросший от самого reach, меняет сущности и
+        # запросы, и без этого условия каждый рестарт добирает новые
+        # страницы (rX-r2j: 6+6, Capterra → bigin).
         if (
             queries
-            and self.state.get("reachQueryDigest") == digest
             and int(metrics.get("pages") or 0) > 0
+            and (
+                self.state.get("reachSources")
+                or self.state.get("reachQueryDigest") == digest
+            )
         ):
             return payload
         if queries:

@@ -319,6 +319,26 @@ class _RestartReader:
         }
 
 
+def test_a_restart_does_not_reach_again_after_a_successful_pass(
+    project, monkeypatch
+) -> None:
+    pipeline = _pipeline(project)
+    # Рестарт после удачного захода: источники уже в корпусе, а набор запросов
+    # мог измениться вместе с выросшим корпусом — повторный поиск не нужен.
+    pipeline.state["reachSources"] = ["reach-source-id"]
+    pipeline.state["runMetrics"] = {
+        "reach": {"queries": 6, "pages": 1, "evidence": 0, "refusals": 0}
+    }
+    searches: list[list[str]] = []
+    monkeypatch.setattr(
+        pipeline, "_reach_urls", lambda queries: searches.append(queries) or []
+    )
+    pipeline.reach(_hungry_payload())
+    assert searches == []
+    # Счётчик запросов не вырос: новый поиск не запускался.
+    assert pipeline.state["runMetrics"]["reach"]["queries"] == 6
+
+
 def test_a_reach_source_survives_a_process_restart(project, monkeypatch) -> None:
     pipeline = _pipeline(project)
     monkeypatch.setattr(

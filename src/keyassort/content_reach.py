@@ -167,6 +167,10 @@ class ReachStage:
             if source_id and source_id not in self.source_ids:
                 self.source_ids.append(source_id)
                 added.append(source_id)
+                # Источник должен пережить рестарт: попытки здесь нет в
+                # task.attempts, поэтому он регистрируется в state сразу.
+                self.state.setdefault("reachSources", []).append(source_id)
+                self._save()
         return added
 
     def _read_reach_sources(self, added: list[str]) -> int:
@@ -240,6 +244,9 @@ class ReachStage:
         for source_id in unread:
             if source_id in self.source_ids:
                 self.source_ids.remove(source_id)
+            sources = self.state.get("reachSources") or []
+            if source_id in sources:
+                sources.remove(source_id)
             checkpoints.pop(source_id, None)
             (self.state.get("assessments") or {}).pop(source_id, None)
             (self.state.get("sourceMaps") or {}).pop(source_id, None)

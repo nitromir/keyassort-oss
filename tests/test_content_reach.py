@@ -300,3 +300,73 @@ def test_the_same_queries_do_not_repeat_after_a_successful_pass(
     pipeline.reach(payload)
     assert len(searches) == 3
     assert pipeline.state["runMetrics"]["reach"]["queries"] == 3
+
+
+class _RestartReader:
+    """Читатель для тестов рестарта: одна успешная страница."""
+
+    name = "jina"
+
+    def capture(self, url):
+        return {
+            "status": "ok",
+            "text": "Independent review body with pricing facts.",
+            "raw_text": "Independent review body with pricing facts.",
+            "title": "Independent review",
+            "truncated": False,
+            "finalUrl": url,
+            "httpStatus": 200,
+        }
+
+
+def test_a_reach_source_survives_a_process_restart(project, monkeypatch) -> None:
+    pipeline = _pipeline(project)
+    monkeypatch.setattr(
+        pipeline, "_reach_urls", lambda queries: ["https://new.example/pricing"]
+    )
+    monkeypatch.setattr(
+        "keyassort.content_reach.JinaReaderProvider.from_env",
+        classmethod(lambda cls: _RestartReader()),
+    )
+
+    def fake_read(added):
+        # Чтение дошло до конца: чекпоинт полный, источник остаётся в корпусе.
+        for source_id in added:
+            pipeline.state.setdefault("checkpoints", {})[source_id] = {
+                "complete": True
+            }
+        return len(added)
+
+    monkeypatch.setattr(pipeline, "_read_reach_sources", fake_read)
+    pipeline.reach(_hungry_payload())
+    source_id = pipeline.state["reachSources"][0]
+    assert source_id in pipeline.source_ids
+    # Рестарт процесса: попытки reach нет в task.attempts, источник
+    # восстанавливается из state — карта и корпус остаются совместимы
+    # (rX-r2i: registered map evidence address does not resolve).
+    restart = AuthoringPipeline(
+        project, pipeline.task, transport=FakeChatTransport([])
+    )
+    assert source_id in restart.source_ids
+
+
+def test_an_unread_reach_source_is_not_restored_by_a_restart(
+    project, monkeypatch
+) -> None:
+    pipeline = _pipeline(project)
+    before = list(pipeline.source_ids)
+    monkeypatch.setattr(
+        pipeline, "_reach_urls", lambda queries: ["https://new.example/pricing"]
+    )
+    monkeypatch.setattr(
+        "keyassort.content_reach.JinaReaderProvider.from_env",
+        classmethod(lambda cls: _RestartReader()),
+    )
+    monkeypatch.setattr(pipeline, "_read_reach_sources", lambda added: len(added))
+    pipeline.reach(_hungry_payload())
+    # Чтение не дошло до конца: источник выброшен и из корпуса, и из state.
+    assert pipeline.state.get("reachSources") == []
+    restart = AuthoringPipeline(
+        project, pipeline.task, transport=FakeChatTransport([])
+    )
+    assert restart.source_ids == before

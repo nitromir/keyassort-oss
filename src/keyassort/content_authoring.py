@@ -458,10 +458,12 @@ class AuthoringPipeline(
         )
         self.page = self.content.get_page(self.page_id)
         self.snapshot = self.content.read_snapshot(self.snapshot_id)
-        self.source_ids = self._source_ids()
         self.root = Path(str(project.path) + ".content") / "authoring"
         self.path = self.root / f"{self.task_id}.json"
         self.state = self._load_state()
+        # Reach-источники восстанавливаются из state, поэтому корпус
+        # строится после загрузки состояния.
+        self.source_ids = self._source_ids()
         # Снапшот на старте: капы этапов не плывут внутри одного прогона.
         self._output_stats = self._load_output_stats()
         # Стартовый срез правил отказов: счётчики живые, recall меняется в прогоне.
@@ -485,6 +487,14 @@ class AuthoringPipeline(
                 or (attempt.get("result") or {}).get("sourceVersionId")
                 or ""
             )
+            if source_id and source_id not in result:
+                result.append(source_id)
+        # Попытки reach не попадают в task.attempts: захват пишет SourceStore
+        # напрямую, поэтому источник регистрируется в state. Без слияния
+        # рестарт восстанавливает корпус без reach-источников и гвард карты
+        # отказывает прогону (rX-r2i: registered map evidence address does
+        # not resolve).
+        for source_id in self.state.get("reachSources") or []:
             if source_id and source_id not in result:
                 result.append(source_id)
         return result

@@ -881,21 +881,23 @@ def render_parts(sections: list[dict[str, Any]], records: Mapping[str, Any]) -> 
 
 
 def _unique_links(text: str) -> str:
-    """Внешняя ссылка живёт в статье один раз: повторы остаются текстом.
+    """Внешняя ссылка живёт в статье один раз; повтор убирается целиком.
 
-    Люди не повторяют одну и ту же ссылку в каждом блоке текста
-    (rX-r2k: 64 ссылки на 4 источника).
+    Люди не повторяют одну и ту же ссылку в каждом блоке текста и не
+    оставляют от повтора якорь-цитату (rX-r2k: 64 ссылки на 4 источника).
     """
     seen: set[str] = set()
 
     def _keep(match: re.Match[str]) -> str:
         url = match.group(2)
         if url in seen:
-            return match.group(1)
+            return ""
         seen.add(url)
         return match.group(0)
 
-    return re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", _keep, text)
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", _keep, text)
+    # Убитый повтор внутри «([страница](url))» не оставляет пустых скобок.
+    return re.sub(r"\s*\(\s*\)+", "", text)
 def _now() -> str:
     from datetime import datetime, timezone
 

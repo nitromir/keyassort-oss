@@ -3264,13 +3264,15 @@ def test_one_external_link_is_rendered_once_per_article() -> None:
         "s1": {"text": "See [HubSpot](https://www.hubspot.com/products/crm) plans."},
         "s2": {
             "text": (
-                "Again [HubSpot](https://www.hubspot.com/products/crm) "
-                "and [Zoho](https://www.zoho.com/crm/)."
+                "Claims ([HubSpot page](https://www.hubspot.com/products/crm)) "
+                "stay, and [Zoho](https://www.zoho.com/crm/) appears once."
             )
         },
     }
     text = render_parts(sections, records)
     assert text.count("](https://www.hubspot.com/products/crm)") == 1
     assert text.count("](https://www.zoho.com/crm/)") == 1
-    # Повтор стал текстом якоря, а не ссылкой.
-    assert "Again HubSpot and" in text
+    # Повтор убран целиком: ни ссылки, ни якоря, пустых скобок нет.
+    assert "HubSpot page" not in text
+    assert "Claims stay," in text
+    assert "()" not in text

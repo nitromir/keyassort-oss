@@ -877,7 +877,25 @@ def render_parts(sections: list[dict[str, Any]], records: Mapping[str, Any]) -> 
             raise AuthoringError(f"section {sid} is missing")
         heading = "#" * int(section.get("level") or 2) + " " + section["heading"]
         parts.append(heading + "\n\n" + record["text"])
-    return "\n\n".join(parts)
+    return _unique_links("\n\n".join(parts))
+
+
+def _unique_links(text: str) -> str:
+    """Внешняя ссылка живёт в статье один раз: повторы остаются текстом.
+
+    Люди не повторяют одну и ту же ссылку в каждом блоке текста
+    (rX-r2k: 64 ссылки на 4 источника).
+    """
+    seen: set[str] = set()
+
+    def _keep(match: re.Match[str]) -> str:
+        url = match.group(2)
+        if url in seen:
+            return match.group(1)
+        seen.add(url)
+        return match.group(0)
+
+    return re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", _keep, text)
 def _now() -> str:
     from datetime import datetime, timezone
 

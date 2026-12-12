@@ -3249,3 +3249,28 @@ def test_local_rejection_before_dispatch_settles_zero(
     assert ledger["used"] == 0
     assert ledger["held"] == 0
     assert ledger["unknown"] == 0
+
+
+def test_one_external_link_is_rendered_once_per_article() -> None:
+    """Внешняя ссылка живёт в статье один раз: люди не повторяют её в каждом
+    блоке текста (rX-r2k: 64 ссылки на 4 источника)."""
+    from keyassort.content_authoring_common import render_parts
+
+    sections = [
+        {"sectionId": "s1", "heading": "First", "level": 2},
+        {"sectionId": "s2", "heading": "Second", "level": 2},
+    ]
+    records = {
+        "s1": {"text": "See [HubSpot](https://www.hubspot.com/products/crm) plans."},
+        "s2": {
+            "text": (
+                "Again [HubSpot](https://www.hubspot.com/products/crm) "
+                "and [Zoho](https://www.zoho.com/crm/)."
+            )
+        },
+    }
+    text = render_parts(sections, records)
+    assert text.count("](https://www.hubspot.com/products/crm)") == 1
+    assert text.count("](https://www.zoho.com/crm/)") == 1
+    # Повтор стал текстом якоря, а не ссылкой.
+    assert "Again HubSpot and" in text

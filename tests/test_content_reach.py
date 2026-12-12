@@ -274,7 +274,7 @@ def test_the_board_carries_a_reach_line(project, monkeypatch) -> None:
     assert "Reach:" in (pipeline.root / "run-report.md").read_text(encoding="utf-8")
 
 
-def test_the_same_queries_do_not_search_twice_after_a_resume(
+def test_the_same_queries_do_not_repeat_after_a_successful_pass(
     project, monkeypatch
 ) -> None:
     pipeline = _pipeline(project)
@@ -282,11 +282,21 @@ def test_the_same_queries_do_not_search_twice_after_a_resume(
     monkeypatch.setattr(
         pipeline, "_reach_urls", lambda queries: searches.append(queries) or []
     )
+    monkeypatch.setattr(pipeline, "_read_reach_sources", lambda added: len(added))
+    captured: list[list[str]] = []
+    monkeypatch.setattr(
+        pipeline, "_capture_reach", lambda urls: captured.pop(0) if captured else []
+    )
     payload = _hungry_payload()
     pipeline.reach(payload)
-    # Resume до регистрации брифа зовёт reach снова: запросы детерминированы
-    # и те же, дайджест в state гасит повтор (rX-r3d: 12 запросов вместо 6).
+    # Внешний отказ (страниц 0): тот же запрос на resume повторяется —
+    # 429 у захвата преходящ, отказ не должен заморозить разрыв навсегда.
     pipeline.reach(payload)
-    assert len(searches) == 1
-    metrics = pipeline.state["runMetrics"]["reach"]
-    assert metrics["queries"] == 1
+    assert len(searches) == 2
+    captured.append(["new-source-id"])
+    pipeline.reach(payload)
+    assert pipeline.state["runMetrics"]["reach"]["pages"] == 1
+    # Удачный заход теми же запросами не повторяется (rX-r3d: 12 = 6+6).
+    pipeline.reach(payload)
+    assert len(searches) == 3
+    assert pipeline.state["runMetrics"]["reach"]["queries"] == 3

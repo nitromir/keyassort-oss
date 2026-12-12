@@ -126,6 +126,29 @@ def test_repair_prompt_drops_the_source_bodies_block(project) -> None:
     assert "Vendor body quote 42." not in prompt
     assert "Manual requirement" in prompt
 
+
+def test_repair_with_full_bodies_fits_the_model_window(project) -> None:
+    """rX-r2f: срез ремонта с телами упирался в окно и гвард убивал правку
+    (input=104449); без тел вызов проходит под профилем."""
+    page_id = _page_with_candidates(project, "https://example.com/repair-window")
+    task, _snapshot, outline = _repair_setup(project, page_id)
+    transport = FakeChatTransport([json.dumps({"text": "Fixed s4 body."})])
+    transport.profile = _profile(window=20000)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    pipeline.state["outline"] = outline
+    pipeline.state["sections"] = {
+        "s4": {"text": "Old s4 body.", "bindingDigest": "x"},
+        "s8": {"text": "Old s8 body.", "bindingDigest": "x"},
+    }
+    pipeline.state["briefText"] = (
+        "## Source bodies\n\n### Body title\n\n"
+        + "Vendor body quote. " * 3000
+        + "\n\n## Sections\n\n### Heading s4\n\n- Manual requirement\n"
+    )
+    pipeline._save()
+    pipeline._repair_draft({"s4": ["fix the limit"]}, ["artifact"])
+    assert _stages(transport) == ["Stage: section_repair"]
+
 def test_one_unchanged_repair_does_not_block_the_other_sections(project) -> None:
     """Отказ одной секции не срывает принятые правки остальных."""
     from keyassort.content_authoring import AuthoringBlocked

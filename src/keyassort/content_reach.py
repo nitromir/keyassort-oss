@@ -192,10 +192,15 @@ class ReachStage:
             "reach", {"queries": 0, "pages": 0, "evidence": 0, "refusals": 0}
         )
         queries = self._reach_queries(payload)
-        # Resume до регистрации брифа повторяет reach теми же детерминированными
-        # запросами (rX-r3d: 12 = 6+6): дайджест в state гасит второй заход.
+        # Resume до регистрации брифа зовёт reach теми же детерминированными
+        # запросами (rX-r3d: 12 = 6+6). Удачный заход не повторяется; после
+        # внешнего отказа (страниц 0) повтор разрешён — 429 у захвата преходящ.
         digest = _digest(_canonical(queries))
-        if queries and self.state.get("reachQueryDigest") == digest:
+        if (
+            queries
+            and self.state.get("reachQueryDigest") == digest
+            and int(metrics.get("pages") or 0) > 0
+        ):
             return payload
         if queries:
             self.state["reachQueryDigest"] = digest

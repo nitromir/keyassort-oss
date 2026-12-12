@@ -550,6 +550,18 @@ def test_cyrillic_participles_are_not_first_hand_experience(project) -> None:
     assert pipeline._invented("", "я протестировал сервис на своих данных")
 
 
+def test_a_price_from_a_body_outside_the_evidence_registry_passes(project) -> None:
+    """text-quality 4.6: факт из тела источника вне реестра цитат — не выдумка."""
+    page_id = _page_with_candidates(project, "https://example.com/body-fact")
+    task = _capture(project, page_id, "brief")
+    pipeline = AuthoringPipeline(project, task, transport=FakeChatTransport([]))
+    body = "The Pro plan is billed at $29 per month per user."
+    draft = "The Pro plan costs $29 per month."
+    assert pipeline._invented(body, draft) == []
+    # Без тела в корпусе та же цена — выдумка: проверка не слепа.
+    assert any("invented price" in issue for issue in pipeline._invented("", draft))
+
+
 def test_density_stays_visible_when_the_preflight_blocks(project) -> None:
     """rX-r3c: пречек-блокировка не прячет плотность с табло и из манифеста."""
     page_id, task, outline, bodies, prefix = _auto_fixture(

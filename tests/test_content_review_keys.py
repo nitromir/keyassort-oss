@@ -1055,6 +1055,8 @@ def test_brief_and_section_prompt_carry_source_bodies(project) -> None:
     assert prompts and "Source bodies" in prompts[0]
     facts = _stage(transport, "fact_check")
     assert facts and "SOURCE BODIES:" in facts[0]
+    # text-quality 4.6: факт из тела вне реестра адресов проходит.
+    assert "supported even when it is not among the addressed quotations" in facts[0]
 
 
 def test_source_bodies_truncate_to_budget(project) -> None:

@@ -13,6 +13,7 @@ import re
 
 from .content_authoring_common import (
     _drop_rules_block,
+    _drop_source_bodies,
     ANSWER_FIRST_MIN_CHARS,
     AuthoringBlocked,
     AuthoringError,
@@ -778,7 +779,11 @@ class WritingStage:
         outline = self.state.get("outline") or {}
         # Правила типа — контракт писателя: ревьюеру они не нужны, а контекст
         # вычитки не должен пересекать границу куска из-за них.
-        brief_text = _drop_rules_block(str(self.state.get("briefText") or ""))
+        # Тела подтверждает факт-чек своими SOURCE BODIES: в контексте
+        # ручной вычитки они лишь дублируют цитаты и рвут байтовый лимит.
+        brief_text = _drop_rules_block(
+            _drop_source_bodies(str(self.state.get("briefText") or ""))
+        )
         lines = [
             "ARTICLE UNDER REVIEW:",
             subject or "(empty)",

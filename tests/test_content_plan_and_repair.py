@@ -101,6 +101,31 @@ def test_an_accepted_repair_is_visible_to_the_next_repair_after_restart(project)
     assert "Accepted fixed s4 body." in prompt
     assert "Old s4 body." not in prompt
 
+
+def test_repair_prompt_drops_the_source_bodies_block(project) -> None:
+    """Правке хватает цитат находок: блок тел объёмом SOURCE_FEED_CHARS
+    переполняет окно ремонта (rX-r2f: input=104449)."""
+    page_id = _page_with_candidates(project, "https://example.com/repair-bodies")
+    task, _snapshot, outline = _repair_setup(project, page_id)
+    transport = FakeChatTransport([json.dumps({"text": "Fixed s4 body."})])
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    pipeline.state["outline"] = outline
+    pipeline.state["sections"] = {
+        "s4": {"text": "Old s4 body.", "bindingDigest": "x"},
+        "s8": {"text": "Old s8 body.", "bindingDigest": "x"},
+    }
+    pipeline.state["briefText"] = (
+        "## Page identity\n\n- Page: pricing\n\n"
+        "## Source bodies\n\n### Body title\n\n"
+        "- URL: https://example.com/x\n\nVendor body quote 42.\n\n"
+        "## Sections\n\n### Heading s4\n\n- Manual requirement\n"
+    )
+    pipeline._save()
+    pipeline._repair_draft({"s4": ["fix the limit"]}, ["artifact"])
+    prompt = transport.calls[0][-1]["content"]
+    assert "Vendor body quote 42." not in prompt
+    assert "Manual requirement" in prompt
+
 def test_one_unchanged_repair_does_not_block_the_other_sections(project) -> None:
     """Отказ одной секции не срывает принятые правки остальных."""
     from keyassort.content_authoring import AuthoringBlocked

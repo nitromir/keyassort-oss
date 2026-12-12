@@ -965,24 +965,37 @@ def _mentions(body: str, sentence: str) -> bool:
     folded_body = " ".join(body.split()).casefold()
     folded = " ".join(sentence.split()).casefold()
     return bool(folded) and folded in folded_body
-def _drop_rules_block(brief: str) -> str:
-    """Правила типа — контракт писателя: ревьюеру блок не нужен, а объём
-    съедает бюджет вычитки лишним куском (text-quality 1.2)."""
+def _drop_brief_block(brief: str, title: str) -> str:
+    """Вырезать рубрику брифа: заголовок и все строки до следующей ##."""
     kept: list[str] = []
-    in_rules = False
+    inside = False
     for line in brief.splitlines():
         if line.startswith("## "):
-            in_rules = line[3:].strip() == "Page type rules"
-        if in_rules:
+            inside = line[3:].strip() == title
+        if inside:
             continue
         kept.append(line)
     return "\n".join(kept)
 
 
+def _drop_rules_block(brief: str) -> str:
+    """Правила типа — контракт писателя: ревьюеру блок не нужен, а объём
+    съедает бюджет вычитки лишним куском (text-quality 1.2)."""
+    return _drop_brief_block(brief, "Page type rules")
+
+
+def _drop_source_bodies(brief: str) -> str:
+    """Тела — корм писателя и факт-чека (SOURCE BODIES в данных вызова):
+    ремонту, редактору и ручной вычитке хватает цитат, а блок объёмом
+    SOURCE_FEED_CHARS переполняет их окно (rX-r2f: input=104449)."""
+    return _drop_brief_block(brief, "Source bodies")
+
+
 def _review_brief(brief: str) -> str:
-    """Выборка доказательств развёрнута цитатами ниже: её JSON только дублирует их."""
+    """Тела подтверждает факт-чек, правила — контракт писателя, JSON выбора
+    доказательств дублирует цитаты ниже: без трёх блоков кусок лезет в окно."""
     return "\n".join(
         line
-        for line in _drop_rules_block(brief).splitlines()
+        for line in _drop_rules_block(_drop_source_bodies(brief)).splitlines()
         if not line.startswith("- Evidence selection: ")
     )

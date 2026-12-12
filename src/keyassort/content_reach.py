@@ -11,6 +11,8 @@ from .content_authoring_common import (
     REACH_CALLS,
     REACH_PAGES,
     AuthoringBlocked,
+    _canonical,
+    _digest,
 )
 from .content_reader import JinaReaderProvider, ReaderConfigError
 from .content_sources import SourceError
@@ -190,6 +192,14 @@ class ReachStage:
             "reach", {"queries": 0, "pages": 0, "evidence": 0, "refusals": 0}
         )
         queries = self._reach_queries(payload)
+        # Resume до регистрации брифа повторяет reach теми же детерминированными
+        # запросами (rX-r3d: 12 = 6+6): дайджест в state гасит второй заход.
+        digest = _digest(_canonical(queries))
+        if queries and self.state.get("reachQueryDigest") == digest:
+            return payload
+        if queries:
+            self.state["reachQueryDigest"] = digest
+            self._save()
         metrics["queries"] = int(metrics.get("queries") or 0) + len(queries)
         urls = self._reach_urls(queries)
         added = self._capture_reach(urls)

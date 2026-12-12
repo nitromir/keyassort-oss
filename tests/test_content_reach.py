@@ -272,3 +272,21 @@ def test_the_board_carries_a_reach_line(project, monkeypatch) -> None:
     )
     assert report["reach"]["queries"] == 1
     assert "Reach:" in (pipeline.root / "run-report.md").read_text(encoding="utf-8")
+
+
+def test_the_same_queries_do_not_search_twice_after_a_resume(
+    project, monkeypatch
+) -> None:
+    pipeline = _pipeline(project)
+    searches: list[list[str]] = []
+    monkeypatch.setattr(
+        pipeline, "_reach_urls", lambda queries: searches.append(queries) or []
+    )
+    payload = _hungry_payload()
+    pipeline.reach(payload)
+    # Resume до регистрации брифа зовёт reach снова: запросы детерминированы
+    # и те же, дайджест в state гасит повтор (rX-r3d: 12 запросов вместо 6).
+    pipeline.reach(payload)
+    assert len(searches) == 1
+    metrics = pipeline.state["runMetrics"]["reach"]
+    assert metrics["queries"] == 1

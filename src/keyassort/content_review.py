@@ -35,6 +35,7 @@ from .content_authoring_common import (
     _SENTENCE_SPLIT_RE,
     _canonical,
     _digest,
+    _drop_source_bodies,
     _evidence_owner,
     _input_bytes,
     _mentions,
@@ -1465,8 +1466,14 @@ class ReviewStage:
                         + "):\n"
                         + "\n".join(order.values())
                         + "\nBRIEF REQUIREMENTS:\n"
+                        # Тела не входят в срез ремонта: правке хватает
+                        # цитат находок, а блок объёмом SOURCE_FEED_CHARS
+                        # переполняет окно (rX-r2f: input=104449).
                         + self._brief_slice(
-                            section["heading"], str(self.state.get("briefText") or "")
+                            section["heading"],
+                            _drop_source_bodies(
+                                str(self.state.get("briefText") or "")
+                            ),
                         )
                         + "\nREST OF ARTICLE:\n"
                         + render_parts(other_sections, working),

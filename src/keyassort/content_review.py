@@ -1449,6 +1449,12 @@ class ReviewStage:
                         "source says and which plan detail it describes, never by "
                         "explaining why the sources differ, dropping the topic or "
                         "picking one side silently. "
+                        # rX-r2k: «ложные отрицания» — модель держит рамку
+                        # «not stated»; правка обязана заменить её фактом.
+                        "A finding that the sentence denies what a source "
+                        "describes (the provided text does not show or spell "
+                        "something out): replace the denial with the fact that "
+                        "source states, keeping the evidence address. "
                         # Тошнота лечится синонимами; точное слово запроса
                         # остаётся в заголовке статьи и одном H2 на запрос.
                         "An overused-keyword finding asks for fewer repeats, not "

@@ -617,6 +617,27 @@ def test_a_repeated_long_sentence_becomes_a_repairable_finding(project) -> None:
     assert not any("repeated across sections" in issue for issue in issues)
 
 
+def test_the_writer_prompt_forbids_source_denials(project) -> None:
+    """rX-r2k: «ложные отрицания» — писателю прямо запрещено писать, что
+    источник чего-то «не описывает» (контракт, content-authoring-9)."""
+    page_id, task, outline, bodies, prefix = _auto_fixture(
+        project, "https://example.com/no-denials"
+    )
+    transport = FakeChatTransport(list(prefix) + [PASSED] * 12)
+    pipeline = AuthoringPipeline(project, task, transport=transport)
+    pipeline.run()
+    section_texts = [
+        message["content"]
+        for call in transport.calls
+        if call[-1]["content"].startswith("Stage: section" + chr(10))
+        for message in call
+    ]
+    assert section_texts
+    assert any(
+        "does not describe, show or spell" in text for text in section_texts
+    )
+
+
 def test_run_report_carries_keyword_density(project) -> None:
     page_id, task, outline, bodies, prefix = _auto_fixture(
         project, "https://example.com/density-board"

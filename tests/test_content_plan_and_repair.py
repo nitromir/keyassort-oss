@@ -162,6 +162,8 @@ def test_repair_prompt_drops_the_source_bodies_block(project) -> None:
     prompt = transport.calls[0][-1]["content"]
     assert "Vendor body quote 42." not in prompt
     assert "Manual requirement" in prompt
+    # rX-r2k: директива против «ложных отрицаний» доходит до ремонта.
+    assert "replace the denial with the fact that" in prompt
 
 
 def test_repair_with_full_bodies_fits_the_model_window(project) -> None:

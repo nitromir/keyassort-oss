@@ -84,7 +84,7 @@ __all__ = [
     "write_authoring_checkpoint",
 ]
 
-PROMPT_VERSION = "content-authoring-8"
+PROMPT_VERSION = "content-authoring-9"
 # Контракты этапов версионируются отдельно от текста промптов: смена правил
 # вычитки не должна оплачивать повторное чтение источников.
 VERSION_STAGES = ("reading", "evidence", "ranking", "draft", "review")

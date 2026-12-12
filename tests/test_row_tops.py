@@ -7,7 +7,9 @@ reference is never touched.
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import Iterator
 
@@ -19,6 +21,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from keyassort import crypto  # noqa: E402
 from keyassort.kap import KapProject  # noqa: E402
+from keyassort.niche import NicheAnalysis  # noqa: E402
 from keyassort.web.app import create_app  # noqa: E402
 
 STATIC = Path(__file__).resolve().parents[1] / "src" / "keyassort" / "web" / "static"
@@ -319,3 +322,136 @@ def test_popup_markup_and_row_icon_wiring() -> None:
     assert '"/api/workspace/row-tops/phrases?"' in script
     assert "ka-row-tops-toggle" in script
     assert "ka-row-tops-table" in script
+
+
+def _plan(project: KapProject, call, params: tuple = ()):
+    """Result and query plan of the last statement ``call`` ran."""
+    captured: list[str] = []
+    project.connection.set_trace_callback(captured.append)
+    try:
+        result = call()
+    finally:
+        project.connection.set_trace_callback(None)
+    sql = captured[-1]
+    rows = project.connection.execute(
+        "EXPLAIN QUERY PLAN " + sql, params if "?" in sql else ()
+    )
+    return result, [str(row[3]) for row in rows]
+
+
+def _seed_group_urls(kap_path: Path) -> None:
+    shared = _add_url(kap_path, "https://plan.example/")
+    for text in ("crm for agency", "best crm for agencies"):
+        _add_hit(kap_path, _phrase_id(kap_path, text), shared, 3)
+
+
+def _add_vendor_serp_indexes(kap_path: Path) -> None:
+    """The three ``SprUrls`` indexes of a real KeyAssort project.
+
+    Without ``idxSS`` the planner picks a sane plan on a small synthetic KAP
+    and hides the regression: on a one-engine project that index matches
+    every row.
+    """
+    for name, column in (
+        ("idxIdP", "id_phrase"),
+        ("idxIdUSprUrls", "id_url"),
+        ("idxSS", "SearchSystem"),
+    ):
+        _execute(kap_path, f"CREATE INDEX {name} ON SprUrls ({column})")
+
+
+def test_group_scan_seeks_phrases_by_index_and_keeps_single_pass(
+    kap_path: Path,
+) -> None:
+    """Phrase list drives the lookup; it is never rescanned per SERP row.
+
+    A plain ``JOIN json_each`` costs SERP rows x phrases: on a one-engine
+    project the group tops window sat on «Загрузка…» for minutes.
+    """
+    group_id = _group_id(kap_path, "agency")
+    _seed_group_urls(kap_path)
+
+    with KapProject(str(kap_path), readonly=True) as project:
+        niche = NicheAnalysis(project)
+        ids = niche.resolve_group_phrases([group_id])
+        params = (json.dumps(ids), 2)
+        # Синтетический KAP без индекса id_phrase: один проход по списку.
+        plain, plain_plan = _plan(
+            project, lambda: niche.scan_urls(ids, "google"), params
+        )
+        plain_tops, _ = _plan(
+            project, lambda: niche.top_urls_with_phrases(group_id=group_id), params
+        )
+    assert any("LIST SUBQUERY" in line for line in plain_plan), plain_plan
+
+    _add_vendor_serp_indexes(kap_path)
+    with KapProject(str(kap_path), readonly=True) as project:
+        niche = NicheAnalysis(project)
+        ids = niche.resolve_group_phrases([group_id])
+        params = (json.dumps(ids), 2)
+        indexed, indexed_plan = _plan(
+            project, lambda: niche.scan_urls(ids, "google"), params
+        )
+        indexed_tops, tops_plan = _plan(
+            project, lambda: niche.top_urls_with_phrases(group_id=group_id), params
+        )
+
+    for plan in (indexed_plan, tops_plan):
+        # Внешний цикл — список фраз, внутренний — поиск по id_phrase.
+        assert any(
+            "SEARCH s USING INDEX" in line and "(id_phrase=?)" in line
+            for line in plan
+        ), plan
+        # Индекс движка не должен отдавать все строки проекта.
+        assert not any("idxSS" in line for line in plan), plan
+    assert indexed == plain
+    assert indexed_tops == plain_tops
+
+
+def test_large_group_scan_is_bounded_by_serp_rows_not_by_phrases(
+    kap_path: Path,
+) -> None:
+    """Страховка по поведению, а не по тексту плана: rows x phrases недопустимо."""
+    phrases, positions, base = 3000, 20, 900000
+    conn = sqlite3.connect(kap_path)
+    try:
+        conn.executemany(
+            "INSERT INTO UrlsAll (id, url, host, LocalPath, Protocol) "
+            "VALUES (?, ?, ?, '', 'https')",
+            [
+                (base + index, f"https://scale-{index}.example/", f"scale-{index}.example")
+                for index in range(phrases)
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO SprUrls (id_phrase, npp, id_url, Disabled, SearchSystem) "
+            "VALUES (?, ?, ?, 0, 2)",
+            [
+                (base + phrase, npp, base + phrase)
+                for phrase in range(phrases)
+                for npp in range(1, positions + 1)
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    ids = list(range(base, base + phrases))
+
+    def run() -> list[dict]:
+        with KapProject(str(kap_path), readonly=True) as project:
+            deadline = time.monotonic() + 10.0
+            project.connection.set_progress_handler(
+                lambda: 1 if time.monotonic() > deadline else 0, 20000
+            )
+            try:
+                return NicheAnalysis(project).scan_urls(ids, "google")
+            finally:
+                project.connection.set_progress_handler(None, 0)
+
+    # Без индексов — один проход; с индексами вендора — поиск по каждой фразе.
+    for indexed in (False, True):
+        if indexed:
+            _add_vendor_serp_indexes(kap_path)
+        rows = run()
+        assert len(rows) == phrases
+        assert all(row["phrases"] == 1 and row["cnt"] == positions for row in rows)

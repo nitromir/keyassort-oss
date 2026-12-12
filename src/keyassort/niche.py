@@ -38,6 +38,7 @@ Fidelity notes:
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Iterable
 
 from . import crypto, db
@@ -58,6 +59,37 @@ def _engine_id(engine: str | int) -> int:
         if value is not None:
             return value
     raise KapError(f"unknown search engine {engine!r}; expected 'yandex' or 'google'")
+
+
+def _phrase_join(conn: Any) -> tuple[str, str]:
+    """Return ``(FROM, WHERE)`` fragments binding a phrase set to ``SprUrls s``.
+
+    The first bound parameter is the JSON id list, the second the engine.
+    A plain ``JOIN json_each`` rescans the whole list for every SERP row: on a
+    one-engine project the engine index matches every row, so the cost is
+    rows x phrases and a request spins for minutes.  With an index on
+    ``id_phrase`` the list drives one index seek per phrase; ``CROSS JOIN``
+    pins that order and the unary ``+`` keeps the engine index out of the
+    plan.  Without the index the ``IN`` form stays a single pass over a
+    materialised list.
+    """
+    indexed = any(
+        re.search(r"\(\s*id_phrase\b", str(row[0] or ""), re.IGNORECASE)
+        for row in conn.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'index' AND tbl_name = 'SprUrls'"
+        )
+    )
+    if indexed:
+        return (
+            "json_each(?) pj CROSS JOIN SprUrls s ON s.id_phrase = pj.value "
+            "JOIN UrlsAll u ON u.id = s.id_url",
+            "+s.SearchSystem = ?",
+        )
+    return (
+        "SprUrls s JOIN UrlsAll u ON u.id = s.id_url",
+        "s.id_phrase IN (SELECT value FROM json_each(?)) AND s.SearchSystem = ?",
+    )
 
 
 class NicheAnalysis:
@@ -273,6 +305,7 @@ class NicheAnalysis:
         if not (db.table_exists(conn, "SprUrls") and db.table_exists(conn, "UrlsAll")):
             return []
         depth_sql = ""
+        scope_from, scope_where = _phrase_join(conn)
         params: list[Any] = [json.dumps(ids), _engine_id(engine)]
         if depth is not None:
             depth_sql = " AND s.npp BETWEEN 1 AND ?"
@@ -284,10 +317,8 @@ class NicheAnalysis:
             "  SELECT u.url AS url, s.id_phrase AS phrase_id, "
             "    MIN(s.npp) AS npp, COUNT(*) AS hits, "
             "    SUM(CASE WHEN s.npp <= 10 THEN 1 ELSE 0 END) AS top_hits "
-            "  FROM SprUrls s "
-            "  JOIN UrlsAll u ON u.id = s.id_url "
-            "  JOIN json_each(?) pj ON pj.value = s.id_phrase "
-            "  WHERE s.SearchSystem = ?" + depth_sql +
+            f"  FROM {scope_from} "
+            f"  WHERE {scope_where}" + depth_sql +
             "  AND s.Disabled = 0 AND u.url <> '' "
             "  GROUP BY u.url, s.id_phrase"
             ") GROUP BY url ORDER BY phrases DESC, url",
@@ -421,13 +452,12 @@ class NicheAnalysis:
             phrase_ids = self.resolve_cluster_phrases([cluster_id])
         if not phrase_ids:
             return []
+        scope_from, scope_where = _phrase_join(conn)
         rows = conn.execute(
             "SELECT u.url AS url, s.id_phrase AS phrase_id, s.npp AS npp, "
-            "p.Phrase AS cipher FROM SprUrls s "
-            "JOIN UrlsAll u ON u.id = s.id_url "
-            "JOIN json_each(?) pj ON pj.value = s.id_phrase "
+            "p.Phrase AS cipher FROM " + scope_from + " "
             "LEFT JOIN Phrases p ON p.Id = s.id_phrase "
-            "WHERE s.SearchSystem = ? AND s.npp BETWEEN 1 AND ? "
+            f"WHERE {scope_where} AND s.npp BETWEEN 1 AND ? "
             "AND s.Disabled = 0 AND u.url <> '' "
             "ORDER BY u.url, s.npp, s.id_phrase",
             (

@@ -249,6 +249,19 @@ def test_an_unread_reach_source_leaves_the_corpus(project, monkeypatch) -> None:
     assert pipeline.state["runMetrics"]["reach"]["refusals"] == 1
 
 
+def test_a_failed_capture_is_counted_as_a_refusal(project, monkeypatch) -> None:
+    pipeline = _pipeline(project)
+    # Поиск нашёл страницы, захват не дал источников (например, Jina 429).
+    monkeypatch.setattr(
+        pipeline, "_reach_urls", lambda queries: ["https://new.example/pricing"]
+    )
+    monkeypatch.setattr(pipeline, "_capture_reach", lambda urls: [])
+    pipeline.reach(_hungry_payload())
+    metrics = pipeline.state["runMetrics"]["reach"]
+    assert metrics["pages"] == 0
+    assert metrics["refusals"] == 1
+
+
 def test_the_board_carries_a_reach_line(project, monkeypatch) -> None:
     pipeline = _pipeline(project)
     monkeypatch.setattr(pipeline, "_reach_urls", lambda queries: [])

@@ -194,6 +194,10 @@ class ReachStage:
         urls = self._reach_urls(queries)
         added = self._capture_reach(urls)
         metrics["pages"] = int(metrics.get("pages") or 0) + len(added)
+        # Поиск нашёл страницы, а захват не дал источников: это отказ reach,
+        # иначе табло показывает ноль отказов при сорванном захвате.
+        if urls and not added:
+            metrics["refusals"] = int(metrics.get("refusals") or 0) + 1
         evidence = 0
         if added:
             try:
